@@ -45,6 +45,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -511,8 +512,9 @@ def prewait_loads(instructions, addresses, function="", relocations=None, functi
     return found
 
 
-def parse_listing(lines, relocations=None, entries=None, waiting_helpers=None) -> dict[str, set[str]]:
+def parse_listing(lines, relocations=None, entries=None, waiting_helpers=None, *, raw_names=False) -> dict[str, set[str]]:
     """Kernel name -> pre-wait origins. Relocations, when present, belong to this single CUDA image."""
+    key = (lambda name: name) if raw_names else stable_name
     kernels: dict[str, set[str]] = {}
     name, addresses, instructions = None, [], []
     has_wait = False
@@ -536,7 +538,7 @@ def parse_listing(lines, relocations=None, entries=None, waiting_helpers=None) -
             deferred.append((name, instructions, addresses))
         elif has_wait:
             # In a resolved image, a function without a relocation section has no relocated immediate.
-            kernels.setdefault(stable_name(name), set()).update(
+            kernels.setdefault(key(name), set()).update(
                 prewait_loads(instructions, addresses, name,
                               {GLOBAL_ADDRESSES: relocations.get(GLOBAL_ADDRESSES, {})}
                               if relocations is not None else None))
@@ -566,7 +568,7 @@ def parse_listing(lines, relocations=None, entries=None, waiting_helpers=None) -
         if name not in waits:
             continue
         origins = prewait_loads(instructions, addresses, name, relocations, functions)
-        kernels.setdefault(stable_name(name), set()).update(origins)
+        kernels.setdefault(key(name), set()).update(origins)
     return kernels
 
 
@@ -579,14 +581,50 @@ def dump_listing(cuobjdump: str, option: str, path: str, parser):
     return result
 
 
-def parse_entries(lines) -> set[str] | None:
-    """Read the entry-point flags when a wait may live in an out-of-line device function."""
+def parse_entries(lines) -> set[str]:
+    """cuobjdump 13.4 and 13.5 spell the STO_ENTRY field differently."""
     entries = set()
     for line in lines:
         fields = line.split()
-        if len(fields) == 4 and fields[0] == "STT_FUNC" and fields[2] == "STO_ENTRY":
-            entries.add(fields[3])
-    return entries or None
+        if "STO_ENTRY" in fields:
+            if len(fields) != 4 or fields[0] != "STT_FUNC" or fields[2] != "STO_ENTRY":
+                raise SystemExit(f"unsupported entry symbol: {line.strip()}")
+        elif "ENTRY" in fields:
+            if len(fields) != 5 or fields[0] != "FUNC" or fields[3] != "ENTRY":
+                raise SystemExit(f"unsupported entry symbol: {line.strip()}")
+        else:
+            continue
+        entries.add(fields[-1])
+    if not entries:
+        raise SystemExit("no recognized CUDA entry symbols for a delegated wait")
+    return entries
+
+
+def image_entries(path: str) -> set[str]:
+    """Cross-check the listing against defined ELF64 STT_FUNC symbols with STO_CUDA_ENTRY."""
+    image = read_image(path)
+    names = set()
+    for _, kind, _, _, offset, size, link, _, _, step in image.sections:
+        if kind == 2 and step >= 24:
+            for pos in range(offset, offset + size, step):
+                name, info, other, section = struct.unpack_from("<IBBH", image.data, pos)
+                if info & 15 == 2 and other & 16 and section:
+                    names.add(image.string(link, name))
+    return names
+
+
+def inventory(lines):
+    """Raw function and wait multiplicities before any name normalization."""
+    found = Counter()
+    name = None
+    for line in lines:
+        if "Function :" in line:
+            name = line.split("Function :", 1)[1].strip()
+            found[name, "function"] += 1
+        elif name is not None and WAIT in line and (match := INSTRUCTION.match(line)):
+            if Instruction(match.group(2)).base == WAIT:
+                found[name, "wait"] += 1
+    return found
 
 
 class Kernel(NamedTuple):
@@ -596,47 +634,56 @@ class Kernel(NamedTuple):
 
 def object_loads(job: tuple[str, str]) -> dict[str, Kernel]:
     cuobjdump, path = job
-    waiting_helpers = set()
-    kernels = dump_listing(cuobjdump, "-sass", path,
-                           lambda lines: parse_listing(lines, waiting_helpers=waiting_helpers))
-    layouts: dict[str, set[str]] = {}
-    # The images give every kernel's parameter layout, and relocations and disassembly matched within each image,
-    # even when a host object embeds several.
+    expected = dump_listing(cuobjdump, "-sass", path, inventory)
+    if not any(kind == "wait" for _, kind in expected):
+        return {}
+    found = Counter()
+    copies = []
     with tempfile.TemporaryDirectory() as directory:
         executable = shutil.which(cuobjdump) or cuobjdump
         if Path(executable).exists():
             executable = str(Path(executable).resolve())
         subprocess.run([executable, "-xelf", "all", str(Path(path).resolve())], cwd=directory,
                        stdout=subprocess.DEVNULL, check=True)
-        images = sorted(Path(directory).glob("*.cubin"))
-        for image in images:
-            for name, layout in image_parameter_layouts(str(image)).items():
-                layouts.setdefault(stable_name(name), set()).add(layout)
-        if images and (waiting_helpers or any("?control" in origins or "?absolute" in origins
-                                              for origins in kernels.values())):
-            resolved = {}
-            for image in images:
-                relocations = image_relocations(str(image))
-                entries = None
-                if waiting_helpers:
-                    entries = dump_listing(cuobjdump, "-symbols", str(image), parse_entries)
-                image_kernels = dump_listing(cuobjdump, "-sass", str(image),
-                                             lambda lines: parse_listing(lines, relocations, entries))
-                for name, origins in image_kernels.items():
-                    resolved.setdefault(name, set()).update(origins)
-            if kernels.keys() - waiting_helpers <= resolved.keys():
-                kernels = resolved
-                waiting_helpers = set()
-    if waiting_helpers:
-        # The kernels that wait only through a helper have no wait of their own, so only the images' pass finds
-        # them: without it they would go unchecked, and the check pass having checked nothing of them.
-        raise SystemExit(f"{path}: {', '.join(sorted(waiting_helpers))} wait for a PDL dependency inside a device "
-                         "function, and its kernels' relocatable images could not be read (cuobjdump -xelf): the "
-                         "kernels that call it are unchecked")
-    # An immediate the images did not resolve is still an address the trace cannot name.
-    return {name: Kernel(sorted({"?" if origin == "?absolute" else origin for origin in found}),
-                         " | ".join(sorted(layouts[name])) if name in layouts else None)
-            for name, found in kernels.items()}
+        for image in sorted(Path(directory).glob("*.cubin")):
+            lines = dump_listing(cuobjdump, "-sass", str(image), list)
+            symbols = inventory(lines)
+            found.update(symbols)
+            if any(n != 1 for (_, kind), n in symbols.items() if kind == "function"):
+                raise SystemExit(f"{image}: ambiguous raw function identity")
+            waiting = {name for name, kind in symbols if kind == "wait"}
+            if not waiting:
+                continue
+            relocations = image_relocations(str(image))
+            layouts = image_parameter_layouts(str(image))
+            helpers = set()
+            parse_listing(lines, waiting_helpers=helpers)
+            entries = None
+            if helpers:
+                entries = dump_listing(cuobjdump, "-symbols", str(image), parse_entries)
+                definitions = {name for name, kind in symbols if kind == "function"}
+                if entries != image_entries(str(image)) or not entries <= definitions:
+                    raise SystemExit(f"{image}: incomplete entry inventory for delegated wait")
+                reachable = set(entries)
+                while True:
+                    targets = {target for caller in reachable for target, kind, addend in relocations.get(caller, {}).values()
+                               if kind == "R_CUDA_ABS55_16_34" and addend == 0}
+                    if targets <= reachable:
+                        break
+                    reachable.update(targets)
+                if not waiting <= reachable:
+                    raise SystemExit(f"{image}: unresolved callers of waiting functions {sorted(waiting - reachable)}")
+            kernels = parse_listing(lines, relocations, entries, raw_names=True)
+            if not kernels or (entries is not None and not (waiting & entries) <= kernels.keys()):
+                raise SystemExit(f"{image}: no complete kernel inventory for waiting functions")
+            for raw, origins in kernels.items():
+                # One copy per raw symbol. Only normalize after binding its own layout.
+                copies.append({stable_name(raw): Kernel(sorted({"?" if o == "?absolute" else o for o in origins}),
+                                                       layouts.get(raw))})
+    if found != expected:
+        missing = sorted({name for name, _ in expected - found})
+        raise SystemExit(f"{path}: CUDA image inventory mismatch, unchecked functions {missing}")
+    return merge_kernels(copies)
 
 
 def kernel_loads(objects: list[Path], cuobjdump: str, jobs: int) -> dict[str, Kernel]:

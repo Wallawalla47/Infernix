@@ -17,6 +17,8 @@ bits) is no evidence, and the comparison is refused. Exit status 0 when every ke
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+import tempfile
 import difflib
 import hashlib
 import re
@@ -27,10 +29,35 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_cuda_stack import stable_name  # noqa: E402
+from check_pdl_wait import read_image  # noqa: E402
 
 ADDRESS = "/*"
 ENCODING = re.compile(r"/\*\s*(0x[0-9a-fA-F]+)\s*\*/")
 SEPARATOR = "  // "  # between an instruction's text and its encoded words
+
+
+def inventory(binary: Path, cuobjdump: str) -> Counter:
+    """Independent raw function multiplicity and byte lengths, including trailing padding."""
+    found = Counter()
+    with tempfile.TemporaryDirectory() as directory:
+        with binary.open("rb") as f:
+            cubin = f.read(4) == b"\x7fELF" and f.read(16)[14:16] == b"\xbe\x00"
+        if cubin:
+            images = [binary]
+        else:
+            executable = shutil.which(cuobjdump) or cuobjdump
+            subprocess.run([str(Path(executable).resolve()), "-xelf", "all", str(binary.resolve())],
+                           cwd=directory, stdout=subprocess.DEVNULL, check=True)
+            images = list(Path(directory).glob("*.cubin"))
+        for path in images:
+            image = read_image(str(path))
+            for name, kind, flags, _, _, size, *_ in image.sections:
+                if kind == 1 and flags & 4 and size:
+                    section = image.string(image.names, name)
+                    if not section.startswith(".text."):
+                        raise SystemExit(f"{binary}: unsupported executable section {section}")
+                    found[section[6:], size] += 1
+    return found
 
 
 def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[list[str]]]:
@@ -38,6 +65,7 @@ def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[list[str
     functions that share a key (nvcc's per-file ids are replaced by the file's name) stay two instances."""
     text = subprocess.run([cuobjdump, "-sass", str(binary)], capture_output=True, text=True, check=True).stdout
     out: dict[tuple[str, str], list[list[str]]] = {}
+    decoded = []
     arch, current = "", None
     name = ""
     incomplete: list[str] = []
@@ -58,8 +86,10 @@ def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[list[str
             arch, current = line[len("code for "):], None
         elif line.startswith("Function :"):
             settle()
-            name = stable_name(line[len("Function :"):].strip())
+            raw_name = line[len("Function :"):].strip()
+            name = stable_name(raw_name)
             current = []
+            decoded.append((raw_name, current))
             out.setdefault((arch, name), []).append(current)
         elif current is not None and line.startswith(ADDRESS):
             # `/*0040*/   IMAD R1, ... ;   /* 0x... */`: the instruction between the two comments.
@@ -70,6 +100,8 @@ def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[list[str
                 # The instruction's two 64-bit words are its machine code: the text, then both words (the second,
                 # which holds the control bits, is on the raw line that follows).
                 settle()
+                if not re.fullmatch(r"[0-9A-Fa-f]+", address) or int(address, 16) != 16 * len(current):
+                    raise SystemExit(f"{binary}: {name} ({arch}) invalid offset {address}, expected {16 * len(current):04x}")
                 current.append(body + SEPARATOR + " ".join(words))
                 pending = address
             elif words and current:
@@ -87,6 +119,9 @@ def kernels(binary: Path, cuobjdump: str) -> dict[tuple[str, str], list[list[str
     if incomplete:
         shown = "; ".join(incomplete[:5]) + (f" and {len(incomplete) - 5} more" if len(incomplete) > 5 else "")
         raise SystemExit(f"{binary}: incomplete encodings, machine code cannot be compared: {shown}")
+    sizes = Counter((raw, 16 * len(code)) for raw, code in decoded)
+    if sizes != inventory(binary, cuobjdump):
+        raise SystemExit(f"{binary}: disassembly does not cover the CUDA image function inventory")
     return out
 
 

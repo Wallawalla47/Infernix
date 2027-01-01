@@ -315,6 +315,12 @@ small-T router S1 stay serialized launches, and so does the head of the groupwis
 When a launch becomes a programmatic dependent, list its successors' pre-wait loads (the SASS audit and
 the transitive chain check of candidates XB-05) against the new upstream set.
 
+The SASS comparison checks function-local 16-byte instruction offsets and matches decoded
+function sizes and multiplicities to the embedded CUDA code sections. For PDL review, every
+raw symbol uses its own image's parameter layout. When a device helper waits on behalf of an
+entry point, the entry listing must agree with the ELF entry symbols and the relocations
+must account for the caller.
+
 `infernix_pdl_wait_check` keeps that audit: `tools/cuda_stack/check_pdl_wait.py` reads the SASS of every CUDA
 object of `infernix_ops` and `infernix_core`, follows each waiting kernel's control-flow
 paths until they execute `ACQBULK`, and lists global loads on those paths with the parameter each address traces

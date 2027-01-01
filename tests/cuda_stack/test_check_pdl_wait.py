@@ -259,6 +259,54 @@ def main() -> int:
     finally:
         tool.dump_listing, tool.subprocess.run = original_dump, original_run
 
+    from unittest.mock import patch
+
+    def object_copies(images, symbols=(), relocs=None, combined=None):
+        def extract(*args, cwd, **kwargs):
+            for i in range(len(images)):
+                (Path(cwd) / f"{i}.cubin").touch()
+
+        def dump(tool_name, option, path, parser):
+            if option == "-symbols":
+                return parser(symbols)
+            if path.endswith(".obj"):
+                return parser(combined or [line for lines, _ in images for line in lines])
+            return parser(images[int(Path(path).stem)][0])
+
+        def parameters(path):
+            return images[int(Path(path).stem)][1]
+
+        with patch.object(tool, "dump_listing", dump), patch.object(tool.subprocess, "run", extract), \
+                patch.object(tool, "image_parameter_layouts", parameters), \
+                patch.object(tool, "image_entries", lambda path: {"caller"}), \
+                patch.object(tool, "image_relocations", lambda path: relocs or {}):
+            return tool.object_loads(("cuobjdump", "ops.cu.obj"))
+
+    def refused(*args, **kwargs):
+        try:
+            object_copies(*args, **kwargs)
+        except SystemExit:
+            return
+        raise AssertionError("a partial image inventory cannot establish PDL wait coverage")
+
+    load = listing({"k": ["LDC.64 R2, c[0x0][0x380]", "LDG.E R5, desc[UR4][R2.64]", "ACQBULK", "EXIT"]})
+    known = (load, {"k": "0x0:8"})
+    for images in ([known, (load, {})], [(load, {}), known]):
+        found = object_copies(images)
+        assert found["k"] == tool.Kernel(["p+0x0"], None)
+        assert tool.check(found, {"k": {"parameters": "0x0:8", "origins": ["p+0x0"]}})
+    clear = (listing({"k": ["ACQBULK", "EXIT"]}), {})
+    assert object_copies([known, clear])["k"].parameters == "0x0:8"
+    assert object_copies([known, (load, {"k": "0x8:8"})])["k"].parameters == "0x0:8 | 0x8:8"
+    refused([known], combined=load + load)
+    refused([(load + load, {"k": "0x0:8"})])
+    images = [(helper_wait, {"caller": "0x0:8"})]
+    old, new = "STT_FUNC STB_GLOBAL STO_ENTRY caller", "FUNC GLOBAL DEFAULT ENTRY caller"
+    for symbol in (old, new):
+        assert object_copies(images, [symbol], helper_relocations)["caller"] == tool.Kernel(["p+0x0"], "0x0:8")
+    for symbols in ([], [old + " extra"], [old, old + " extra"], [old.replace("caller", "other")]):
+        refused(images, symbols, helper_relocations)
+    refused(images, [old], {})
     layout = "0x0:8 0x8:8 0x10:8 0x18:8 0x20:8 0x28:4"
     found = {name: tool.Kernel(sorted(origins), layout) for name, origins in kernels.items()}
     allowed = {name: {"parameters": layout, "origins": origins} for name, origins in {

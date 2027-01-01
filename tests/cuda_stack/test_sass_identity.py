@@ -2,6 +2,8 @@
 a listing whose functions hold no decoded instruction (a header and raw encodings only) compares nothing and fails."""
 
 import contextlib
+import re
+from collections import Counter
 import io
 import sys
 import types
@@ -25,8 +27,14 @@ def listing(**kernels: list[str]) -> str:
     return "".join(out)
 
 
-def run(before: str, after: str) -> tuple[int, str]:
+def run(before: str, after: str, complete=None) -> tuple[int, str]:
     listings = iter((before, after))
+    original = tool.inventory
+    def sizes(path, _):
+        text = complete or (before if str(path) == "BEFORE" else after)
+        parts = re.split(r"Function : (\S+)", text)
+        return Counter((name, 16 * len(re.findall(r"/\*[0-9a-f]+\*/", body))) for name, body in zip(parts[1::2], parts[2::2]))
+    tool.inventory = sizes
     real, tool.subprocess.run = tool.subprocess.run, lambda *a, **k: types.SimpleNamespace(stdout=next(listings))
     saved, sys.argv = sys.argv, ["sass_identity.py", "BEFORE", "AFTER"]
     out = io.StringIO()
@@ -39,6 +47,7 @@ def run(before: str, after: str) -> tuple[int, str]:
                 out.write(str(exit_.code))
     finally:
         tool.subprocess.run, sys.argv = real, saved
+        tool.inventory = original
     return code, out.getvalue()
 
 
@@ -85,6 +94,12 @@ def main() -> int:
     code, text = run(orphan, orphan)
     assert code != 0 and "follow no instruction" in text, (code, text)
     assert run(exit_, exit_)[0] == 0
+    full = listing(k_a=["MOV R1, R2", "NOP", "EXIT"], k_b=["EXIT"])
+    middle = next(line for line in full.splitlines(True) if "NOP" in line) + RAW
+    for bad in (full.replace(middle, ""), full.replace("0010", "0020"), full.replace("0010", "0011"),
+                full.replace("0010", "junk"), listing(k_a=["MOV R1, R2", "NOP"], k_b=["EXIT"]),
+                listing(k_a=["MOV R1, R2", "NOP", "EXIT"])):
+        assert run(bad, bad, full)[0] != 0
     print("sass_identity: ok")
     return 0
 
