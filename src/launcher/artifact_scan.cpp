@@ -815,6 +815,43 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
             // A file that could not be opened (a sharing lock, say) is read again by the next scan, not remembered.
             if (!facts.unreadable) { seen[id] = facts; }
             if (facts.issue) { scan.issues.push_back({path, *facts.issue}); }
+            // Check the current continuation files even on a cache hit, before deduplication.
+            std::vector<std::string> missing_files;
+            std::vector<std::filesystem::path> part_files;
+            if (facts.model || facts.drafter) {
+                const auto& key = facts.model ? facts.model->key : facts.drafter->key;
+                const auto& file_name = facts.model ? facts.model->file_name : facts.drafter->file_name;
+                if (facts.truncated) { missing_files.push_back(file_name + " (incomplete)"); }
+                std::size_t part_index = 0;
+                for (const auto& [part, expected] : facts.parts) {
+                    ++part_index; // continuation files are numbered from 1 in their headers
+                    if (!safe_relative(part) || utf8_path(part).has_parent_path()) { // the reader takes a plain name
+                        // Never looked at, counted or deleted with the model's files.
+                        missing_files.push_back(part + " (outside the artifact's folder)");
+                        continue;
+                    }
+                    const std::filesystem::path part_path = path.parent_path() / utf8_path(part);
+                    const std::uint64_t actual             = file_size_or_zero(part_path);
+                    const bool belongs = actual != 0 && continuation_belongs(part_path, part_index, key);
+                    if (actual != expected) {
+                        missing_files.push_back(part + (actual == 0 ? " (missing)" : " (incomplete)"));
+                    } else if (!belongs) {
+                        // The right size is not enough: the reader refuses a file that is another artifact's (or another
+                        // shard's) at load, after the running model has been stopped.
+                        missing_files.push_back(part + " (not this artifact's file)");
+                    }
+                    // Deleting the model deletes these: a file that is another artifact's is not one of them, whatever
+                    // this directory calls it. One of its own that is cut short is.
+                    if (belongs) {
+                        part_files.push_back(part_path);
+                    }
+                }
+                if (!missing_files.empty()) {
+                    scan.issues.push_back({path, "missing or incomplete parts: " +
+                                                     std::to_string(missing_files.size())});
+                }
+            }
+            const bool complete = missing_files.empty();
             if (facts.model) {
                 ScannedModel model = *facts.model;
                 model.path      = path;
@@ -833,35 +870,8 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                         model.own_ngram_volume = volume;
                     }
                 }
-                // A short entry file is a model that cannot load, as a missing continuation is.
-                if (facts.truncated) { model.missing_files.push_back(model.file_name + " (incomplete)"); }
-                std::size_t part_index = 0;
-                for (const auto& [part, expected] : facts.parts) {
-                    ++part_index; // continuation files are numbered from 1 in their headers
-                    if (!safe_relative(part) || utf8_path(part).has_parent_path()) { // the reader takes a plain name
-                        // Never looked at, counted or deleted with the model's files.
-                        model.missing_files.push_back(part + " (outside the artifact's folder)");
-                        continue;
-                    }
-                    const std::filesystem::path part_path = path.parent_path() / utf8_path(part);
-                    const std::uint64_t actual             = file_size_or_zero(part_path);
-                    if (actual != expected) {
-                        model.missing_files.push_back(part + (actual == 0 ? " (missing)" : " (incomplete)"));
-                    } else if (!continuation_belongs(part_path, part_index, model.key)) {
-                        // The right size is not enough: the reader refuses a file that is another artifact's (or another
-                        // shard's) at load, after the running model has been stopped.
-                        model.missing_files.push_back(part + " (not this artifact's file)");
-                    }
-                    // Deleting the model deletes these: a file that is another artifact's is not one of them, whatever
-                    // this directory calls it. One of its own that is cut short is.
-                    if (actual != 0 && continuation_belongs(part_path, part_index, model.key)) {
-                        model.part_files.push_back(part_path);
-                    }
-                }
-                if (!model.missing_files.empty()) {
-                    scan.issues.push_back({path, "missing or incomplete parts: " +
-                                                     std::to_string(model.missing_files.size())});
-                }
+                model.missing_files = std::move(missing_files);
+                model.part_files = std::move(part_files);
                 ++dir.models;
                 auto existing = std::find_if(scan.models.begin(), scan.models.end(),
                                              [&](const ScannedModel& m) { return m.key == model.key; });
@@ -878,7 +888,7 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
             }
             // A truncated one is an issue (above), not a drafter: it would become the default drafter (the newest file
             // does) and hide a whole copy elsewhere.
-            if (facts.drafter && !facts.truncated) {
+            if (facts.drafter && complete) {
                 ++dir.drafters;
                 if (!scan.drafter(facts.drafter->key)) {
                     ScannedDrafter drafter = *facts.drafter;
@@ -886,9 +896,11 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                     scan.drafters.push_back(std::move(drafter));
                 }
             }
-            if (facts.volume && facts.volume->bytes < facts.volume->expected_bytes) {
-                scan.issues.push_back({path, "incomplete n-gram volume: " + format_bytes(facts.volume->bytes) +
-                                                 " of " + format_bytes(facts.volume->expected_bytes)});
+            if (facts.volume && facts.volume->bytes != facts.volume->expected_bytes) {
+                scan.issues.push_back({path, std::string(facts.volume->bytes < facts.volume->expected_bytes
+                                                     ? "incomplete n-gram volume: " : "overlong n-gram volume: ") +
+                                                 std::to_string(facts.volume->bytes) + " bytes, expected " +
+                                                 std::to_string(facts.volume->expected_bytes)});
             } else if (facts.volume) {
                 ++dir.ngram_volumes;
                 const bool duplicate = std::any_of(scan.ngram_volumes.begin(), scan.ngram_volumes.end(),
@@ -932,7 +944,7 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
         const auto sibling = g_cache.find(path_utf8(std::filesystem::weakly_canonical(*model.own_ngram_volume, ignored)));
         // ...and a whole file: a truncated one (its header intact) is not usable, and must not hide a usable volume elsewhere.
         if (sibling == g_cache.end() || !sibling->second.volume || ngram_rank(model, *sibling->second.volume) != 0 ||
-            file_size_or_zero(*model.own_ngram_volume) < sibling->second.volume->expected_bytes) {
+            file_size_or_zero(*model.own_ngram_volume) != sibling->second.volume->expected_bytes) {
             model.own_ngram_volume.reset();
         }
     }

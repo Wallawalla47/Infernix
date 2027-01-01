@@ -1346,8 +1346,28 @@ void test_scan_caches() {
         write_entry(dir / "b" / "Drafter.infernix", drafter, 40, 5000);
         const LibraryScan both = scan_library({dir}, 1);
         check(both.drafters.size() == 1 && both.drafters[0].path == dir / "b" / "Drafter.infernix", "...and does not hide a whole copy");
-        fs::remove_all(dir / "a");
+        auto split = drafter;
+        split["files"].push_back({{"path", "draft.part"}, {"payload_bytes", 2000}});
+        const auto part = dir / "a" / "draft.part";
+        write_entry(dir / "a" / "Drafter.infernix", split, 40, 5000);
+        const auto incomplete = [&] {
+            const auto inventory = scan_library({dir}, 1);
+            check(inventory.drafters.size() == 1 && inventory.drafters[0].path == dir / "b" / "Drafter.infernix" &&
+                  std::any_of(inventory.issues.begin(), inventory.issues.end(), [&](const ScanIssue& issue) {
+                      return issue.path == dir / "a" / "Drafter.infernix";
+                  }), "an incomplete split drafter must not hide the good copy");
+        };
+        incomplete();
+        write_part(part, 1, 40, 6095);
+        incomplete();
+        write_part(part, 1, 41, 6096);
+        incomplete();
+        write_part(part, 2, 40, 6096);
+        incomplete();
         fs::remove_all(dir / "b");
+        write_part(part, 1, 40, 6096);
+        check(scan_library({dir}, 1).drafters.size() == 1, "repaired drafter discovered on rescan");
+        fs::remove_all(dir / "a");
     }
 
     // DR-558: a continuation of the right size that belongs to another artifact.
@@ -1378,7 +1398,17 @@ void test_scan_caches() {
     scan  = scan_library({dir}, 1);
     model = find_model(scan, key_of(1));
     check(model != nullptr && model->own_ngram_volume.has_value(), "DR-829: a volume added beside a cached model is found by the next scan");
-    write_text(sibling, volume_file(8, own_id, 4000));
+    write_text(sibling, volume_file(8, own_id, 8193));
+    const auto alternative = dir / "complete.ngram";
+    write_text(alternative, volume_file(8, own_id, 8192));
+    scan = scan_library({dir}, 1);
+    model = find_model(scan, key_of(1));
+    check(model && !model->own_ngram_volume && scan.ngram_volumes.size() == 1 &&
+          scan.ngram_volumes.front().path == alternative, "trailing bytes exclude a sibling before deduplication");
+    fs::remove(alternative);
+    write_text(sibling, volume_file(8, own_id, 8192));
+    check(scan_library({dir}, 1).ngram_volumes.size() == 1, "corrected sibling discovered on rescan");
+    write_text(sibling, volume_file(8, own_id, 8191));
     scan  = scan_library({dir}, 1);
     model = find_model(scan, key_of(1));
     check(model != nullptr && !model->own_ngram_volume.has_value(), "DR-828: a truncated volume is not the model's own");
