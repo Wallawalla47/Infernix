@@ -548,6 +548,9 @@ private:
     void record_long_phase(DurationCounter& counter, const char* phase, const char* step, std::uint64_t step_ns,
                            std::uint64_t own, const ActiveExposureSet& exposed, bool report) noexcept;
 
+    void report_long_phase(const char* phase, const char* step, std::uint64_t step_ns, std::uint64_t own,
+                           const ActiveExposureSet& exposed) noexcept;
+
     void record_program_timing(runtime::ExecutionTiming timing,
                                const ActiveExposureSet& exposed) noexcept;
 

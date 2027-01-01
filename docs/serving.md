@@ -3236,7 +3236,7 @@ occupied share (KV pages holding requests' tokens, prefix-cache space holding en
 | `workspace` | the activation workspace, with the frames the expert cache lends a prompt while lent | | |
 | `cuda_graphs` | CUDA Graph executables, as measured when they were prepared | | |
 | `reserved` | not allocated: VRAM the server's plan keeps for what it allocates later (Inkling 2: the CUDA Graph allowance its graphs have not taken), at most `free_bytes` less `headroom_bytes`; free on the card, so outside `process_bytes` | | |
-| `staging` | expert-miss staging and the expert cache's tables | the pinned upload ring and the Program's pinned buffers | |
+| `staging` | expert-miss staging, the expert cache's tables and Muse streamed vision buffers | the pinned upload ring and the Program's pinned buffers | |
 | `ngram` | | the Qwen4 family's n-gram table in RAM, or its row cache (`--ngram-residency volume`; `used_bytes`: the rows it holds) | the table's rows not in the row cache, read from its volume on use (`--ngram-residency volume`) |
 | `ngram_archive` | | the n-gram drafter's conversation archive (`--ngram-archive-mib`): what its sources hold | |
 
@@ -3673,8 +3673,11 @@ The JSONL `throughput.host_work` object is the aggregation authority: the Engine
 wall-time segment once, independent of batch size. `elapsed_seconds` contains the same five
 mutually exclusive Host phases and their `total`; `device_wait_seconds` is separate.
 `work_class_seconds` splits Host and Device-wait time into decode, prefill, and control classes.
-`detail_subset_seconds` and `detail_invocations` expose stats-publication work; these detail values
-are already contained in a top-level Host phase and must not be added to `total`.
+The `stats_publication` entry in `detail_subset_seconds` includes preparing the snapshot, waiting
+for the publication lock and copying the snapshot. The `stats_publication_wait` and
+`stats_publication_copy` entries break out the last two costs. These durations are already
+included in maintenance. Do not add them to the total. The current snapshot includes its
+own publication counters. Queued requests newer than the monitor timestamp show age zero.
 `long_phases` counts the interval's stretches of 20 ms (`from_seconds`) or more by phase, with their sum and the
 longest since the warm-up (`null` when the interval had none); the Engine also reports each as a Debug line, "host pause",
 that names the step which took most of it and the lanes that waited.

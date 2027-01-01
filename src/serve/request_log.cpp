@@ -527,6 +527,8 @@ infernix::RuntimeHostWorkStats host_work_delta(const infernix::RuntimeHostWorkSt
             monotonic_delta(previous.stats_publication_ns, current.stats_publication_ns),
         .stats_publication_invocations = monotonic_delta(previous.stats_publication_invocations,
                                                          current.stats_publication_invocations),
+        .stats_publication_wait_ns = monotonic_delta(previous.stats_publication_wait_ns, current.stats_publication_wait_ns),
+        .stats_publication_copy_ns = monotonic_delta(previous.stats_publication_copy_ns, current.stats_publication_copy_ns),
     };
 }
 
@@ -919,7 +921,9 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                  {"control_host", nanoseconds_to_seconds(host.control_host_ns)},
                  {"control_device_wait", nanoseconds_to_seconds(host.control_device_wait_ns)}}},
            {"detail_subset_seconds",
-            Json{{"stats_publication", nanoseconds_to_seconds(host.stats_publication_ns)}}},
+            Json{{"stats_publication", nanoseconds_to_seconds(host.stats_publication_ns)},
+                 {"stats_publication_wait", nanoseconds_to_seconds(host.stats_publication_wait_ns)},
+                 {"stats_publication_copy", nanoseconds_to_seconds(host.stats_publication_copy_ns)}}},
            {"detail_invocations", Json{{"stats_publication", host.stats_publication_invocations}}},
            {"units", Json{{"prefill", host.prefill_units}, {"control", host.control_units}}},
            {"long_phases",

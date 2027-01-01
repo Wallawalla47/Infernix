@@ -114,7 +114,12 @@ void EngineCore<Instance>::record_long_phase(DurationCounter& counter, const cha
                                              std::uint64_t step_ns, std::uint64_t own, const ActiveExposureSet& exposed,
                                              bool report) noexcept {
     counter.add(own);
-    if (!report) { return; }
+    if (report) { report_long_phase(phase, step, step_ns, own, exposed); }
+}
+
+template <class Instance>
+void EngineCore<Instance>::report_long_phase(const char* phase, const char* step, std::uint64_t step_ns,
+                                              std::uint64_t own, const ActiveExposureSet& exposed) noexcept {
     std::array<char, 4 * kMaximumConcurrency + 1> lanes{};
     std::size_t at = 0;
     for (std::size_t i = 0; i < exposed.size; ++i) {
@@ -153,7 +158,8 @@ void EngineCore<Instance>::finish_engine_phase(const HostPhaseMeasurement& measu
                               true);
             break;
         case EngineHostPhase::Maintenance:
-            record_long_phase(stats.long_maintenance, "publishing the statistics", nullptr, 0, own, measurement.exposed, true);
+            // publish_runtime_stats reports after releasing the readers' lock.
+            stats.long_maintenance.add(own);
             break;
         }
     }
@@ -279,7 +285,7 @@ void EngineCore<Instance>::publish_runtime_stats() {
         out.snapshot_restores      = request.snapshot_restores;
         out.replay_restores        = request.replay_restores;
         out.replayed_tokens        = request.replayed_tokens;
-        out.age_seconds            = std::chrono::duration<double>(now - request.submitted).count();
+        out.age_seconds            = elapsed_ns(request.submitted, now) * 1.0e-9;
         out.paused_seconds =
             static_cast<double>(request.paused_ns + (request.paused_at ? elapsed_ns(*request.paused_at, now) : 0)) * 1.0e-9;
         if (request.last_progress) {
@@ -353,16 +359,29 @@ void EngineCore<Instance>::publish_runtime_stats() {
         if (slots_[lane]->is_decode_ready()) { ++snapshot.decode_ready_requests; }
         if (slots_[lane]->terminal_reason) { ++snapshot.terminal_pending_requests; }
     }
-    detail_range.reset();
-    record_detail(&RuntimeHostWorkStats::stats_publication_ns,
-                  &RuntimeHostWorkStats::stats_publication_invocations, detail_started);
-    phase_range.reset();
-    finish_engine_phase(measurement, EngineHostPhase::Maintenance);
-    snapshot.host_work       = cumulative_stats_.host_work;
     live.no_progress_seconds = snapshot.no_progress_seconds;
-    std::lock_guard lock(stats_mutex_);
-    published_stats_ = snapshot;
-    std::swap(published_monitor_, monitor_spare_);
+    auto& host = cumulative_stats_.host_work;
+    const auto previous = host.engine_maintenance_ns;
+    const auto waiting = Clock::now();
+    {
+        std::lock_guard lock(stats_mutex_);
+        const auto copying = Clock::now();
+        published_stats_ = snapshot;
+        std::swap(published_monitor_, monitor_spare_);
+        const auto copied = Clock::now();
+        host.stats_publication_wait_ns += elapsed_ns(waiting, copying);
+        host.stats_publication_copy_ns += elapsed_ns(copying, copied);
+        detail_range.reset();
+        record_detail(&RuntimeHostWorkStats::stats_publication_ns,
+                      &RuntimeHostWorkStats::stats_publication_invocations, detail_started);
+        phase_range.reset();
+        finish_engine_phase(measurement, EngineHostPhase::Maintenance);
+        published_stats_.host_work = host;
+    }
+    const auto own = host.engine_maintenance_ns - previous;
+    if (own >= RuntimeHostWorkStats::kLongPhaseNs && measurement.exposed.size) [[unlikely]] {
+        report_long_phase("publishing the statistics", nullptr, 0, own, measurement.exposed);
+    }
 }
 
 template <class Instance>

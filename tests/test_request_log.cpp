@@ -1186,6 +1186,8 @@ int main() {
                                .control_units                 = 1,
                                .stats_publication_ns          = 250000,
                                .stats_publication_invocations = 5,
+                               .stats_publication_wait_ns = 100000,
+                               .stats_publication_copy_ns = 40000,
                                .long_boundary = {.count = 3, .total_ns = 400'000'000, .max_ns = 250'000'000},
                                .long_program  = {.count = 1, .total_ns = 30'000'000, .max_ns = 30'000'000},
     };
@@ -1279,6 +1281,10 @@ int main() {
                          .get<double>() -
                      50.0) < 1.0e-12,
         "throughput Host work deltas or normalization are incorrect");
+    const auto& publication = throughput_json.at("host_work").at("detail_subset_seconds");
+    failures += check(std::abs(publication.at("stats_publication_wait").get<double>() - 0.0001) < 1e-15 &&
+                      std::abs(publication.at("stats_publication_copy").get<double>() - 0.00004) < 1e-15,
+                      "publication reports lock wait and snapshot copying separately");
     const Json& long_phases = throughput_json.at("host_work").at("long_phases");
     failures += check(long_phases.at("from_seconds") == 0.02 &&
                           long_phases.at("engine_boundary") == Json{{"count", 2}, {"seconds", 0.25}, {"longest_seconds", 0.25}} &&

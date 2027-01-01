@@ -66,6 +66,9 @@ struct RuntimeHostWorkStats {
 
     std::uint64_t stats_publication_ns          = 0;
     std::uint64_t stats_publication_invocations = 0;
+    // Subsets of stats_publication_ns, not additional host phases.
+    std::uint64_t stats_publication_wait_ns = 0;
+    std::uint64_t stats_publication_copy_ns = 0;
     // Prefill units (of prefill_units) that ran in another lane's prompt call: a prefill group's companions
     // (engine-architecture "Prefill order"; Inkling 2).
     std::uint64_t prefill_shared_units = 0;
