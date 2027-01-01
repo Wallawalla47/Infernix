@@ -311,7 +311,14 @@ void ProgramImpl::measure_cpu_rate_settled(std::uint64_t record_stride) {
         decode_how = line;
     }
     // The team's run-time speed is read against the rates the decode split takes (CpuMissService::time_ratio).
-    if (cpu_service_) { cpu_service_->set_reference_rates(cpu_decode_expert_rate(), cpu_decode_column_rate()); }
+    if (cpu_service_) {
+        // Only work using the calibrated decode arithmetic can invalidate a saved decode rate.
+        const bool a8 = (cpu_ggml_a8() || cpu_narrow_a16() == moe::NarrowA16::kA8) &&
+                        !options_.fast_paths.a8_experts_prompts_only;
+        cpu_service_->set_reference_rates(cpu_decode_expert_rate(), cpu_decode_column_rate(),
+                                          c_.moe.a16_decode ? moe::CpuArithmetic::A16
+                                          : a8 ? moe::CpuArithmetic::A8 : moe::CpuArithmetic::Native);
+    }
     const std::string how =
         (measured ? rates.note + rates.readings_text() : std::string("reference: no expert records in RAM yet")) + decode_how;
     char kept[160];

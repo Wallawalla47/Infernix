@@ -364,6 +364,21 @@ void test_stalled_rounds() {
 // Rounds of two requests: one's copy is worth the round only where it gives more than the other loses by it, the deeper round only
 // where the copies reach it, and the rounds are timed by their depth.
 void test_two_rows() {
+    {
+        CopyPolicy policy, single;
+        CopyPolicy::Request shorter, longer, control;
+        for (int i = 0; i < 9; ++i) {
+            const double ms = i == 8 ? 20 : 10;
+            CopyPolicy::observe_ordinary_row(shorter, true, 1);
+            CopyPolicy::observe_ordinary_row(longer, false, 4);
+            policy.observe_ordinary_time(4, 1000, ms);
+            single.observe_ordinary(control, true, 4, 1, 1000, ms);
+        }
+        require(std::abs(policy.ordinary_rate(shorter, 1000) - 1 / 11.25) < 1e-9 &&
+                std::abs(policy.ordinary_rate(longer, 1000) - 4 / 11.25) < 1e-9 &&
+                policy.copy_rate(shorter, 20, 7, 1000) == single.copy_rate(control, 20, 7, 1000),
+                "pair timing uses one physical width and independent token counts");
+    }
     constexpr std::array<int, 3> kDepths{2, 4, 7};
     // `rounds` rounds of two rows whose copies are kept with `kept` tokens each (-1: the row has none). An ordinary round gives
     // `ordinary` tokens a row in 20 ms, a copy round takes 20 ms and `step` more a draft. The tokens a millisecond.
@@ -383,12 +398,13 @@ void test_two_rows() {
                 const int accepted = kept[i] < 0 ? 0 : std::min(depth, kept[i]);
                 tokens += depth == 0 ? ordinary : 1 + accepted;
                 if (depth == 0) {
-                    policy.observe_ordinary(requests[i], kept[i] >= 0, 0, ordinary, 1000, took);
+                    CopyPolicy::observe_ordinary_row(requests[i], kept[i] >= 0, ordinary);
                 } else {
                     CopyPolicy::observe_kept(requests[i], 20, kept[i] < 0 ? 0 : depth, accepted);
                 }
             }
             if (depth != 0) { policy.observe_copy_time(depth, 1000, took); }
+            else { policy.observe_ordinary_time(0, 1000, took); }
             ms += took;
         }
         return std::pair{tokens / ms, chosen};

@@ -14,6 +14,9 @@
 
 namespace infernix::ops::offloaded_moe {
 
+// The service's normal arithmetic or a per-job override.
+enum class CpuArithmetic { Native, A8, A16, Mixed };
+
 class CpuSpeed {
 public:
     // Predicted work pooled into the estimate, and the least before it reads as anything but 1.
@@ -22,9 +25,12 @@ public:
 
     // Rates in experts and expert columns per second for the whole team (non-positive: no estimate, 1). Any thread;
     // the pooled history restarts.
-    void set_reference(double expert_rate, double column_rate) noexcept {
+    void set_reference(double expert_rate, double column_rate, CpuArithmetic arithmetic = CpuArithmetic::Native) noexcept {
+        arithmetic_.store(arithmetic, std::memory_order_relaxed);
         expert_seconds_.store(expert_rate > 0.0 ? 1.0 / expert_rate : 0.0, std::memory_order_relaxed);
         column_seconds_.store(column_rate > 0.0 ? 1.0 / column_rate : 0.0, std::memory_order_relaxed);
+        ratio_.store(1.0, std::memory_order_relaxed);
+        whole_.store(1.0, std::memory_order_relaxed);
         generation_.fetch_add(1, std::memory_order_release);
     }
 
@@ -38,11 +44,12 @@ public:
     }
 
     // One served request: its jobs' column counts and the seconds the team took. One thread calls it.
-    void add(std::span<const int> columns, double seconds) noexcept {
+    void add(std::span<const int> columns, double seconds, CpuArithmetic arithmetic = CpuArithmetic::Native) noexcept {
         if (const auto generation = generation_.load(std::memory_order_acquire); generation != seen_) {
             seen_     = generation;
             observed_ = expected_ = work_ = 0.0;
         }
+        if (arithmetic != arithmetic_.load(std::memory_order_relaxed)) { return; }
         const double expected = predicted(columns);
         if (!(expected > 0.0) || !(seconds >= 0.0)) { return; }
         const double keep = std::exp(-expected / kHorizonSeconds);
@@ -59,6 +66,7 @@ public:
     [[nodiscard]] double whole_ratio() const noexcept { return whole_.load(std::memory_order_relaxed); }
 
 private:
+    std::atomic<CpuArithmetic> arithmetic_{CpuArithmetic::Native};
     std::atomic<double> expert_seconds_{0.0}, column_seconds_{0.0};
     std::atomic<std::uint32_t> generation_{0};
     std::uint32_t seen_ = 0;

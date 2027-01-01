@@ -210,7 +210,7 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
         .pcie_share = share, .wide_from = prompts ? kMaxVerifyColumns + 1 : 0, .wide_jobs = prompts ? moe::kMaxCpuJobs : 0,
         .spin_iterations = kSpins, .cpus = placement.cpus, .activation = moe::ExpertActivation::kA16,
         .mxfp4 = true, .mxfp4_clamp = clamp, .shape = moe::kMistral5Shape, .experts = static_cast<int>(model_.config.moe.experts), .records = tier_.get()});
-    cpu_->set_reference_rates(cpu.experts, cpu.columns);
+    cpu_->set_reference_rates(cpu.experts, cpu.columns, options.a8_activations ? moe::CpuArithmetic::A8 : moe::CpuArithmetic::Native);
     kept_cpu_rate_ = cpu.kept;
     if (prompts) {
         prompt_costs_ = std::make_unique<PinnedHostBuffer>(sizeof(PromptPrices));

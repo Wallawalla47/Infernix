@@ -528,8 +528,16 @@ void CpuMissService::serve() {
             team.run(std::span<const CpuExpertJob>(ready.data(), ready.size()), {volatile_beat, &beat});
             if (!ready.empty()) {
                 ready_columns.clear();
-                for (const CpuExpertJob& job : ready) { ready_columns.push_back(job.ncols); }
-                speed_.add(ready_columns, std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+                const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                const auto arithmetic = [](const CpuExpertJob& job) {
+                    return job.a8 ? CpuArithmetic::A8 : job.a16 ? CpuArithmetic::A16 : CpuArithmetic::Native;
+                };
+                auto kind = arithmetic(ready.front());
+                for (const CpuExpertJob& job : ready) {
+                    ready_columns.push_back(job.ncols);
+                    if (arithmetic(job) != kind) { kind = CpuArithmetic::Mixed; }
+                }
+                speed_.add(ready_columns, seconds, kind);
             }
             // The experts that had to be read: those whose records are here are computed while the others' are on their way.
             taken.assign(read_jobs.size(), 0);

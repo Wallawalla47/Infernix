@@ -353,6 +353,16 @@ void test_speed_estimate() {
     speed.set_reference(5'000.0, 20'000.0);
     speed.add(wide, 1e-3);
     check(speed.ratio() == 1.0, "a new reference restarts the estimate");
+    for (auto mode : {moe::CpuArithmetic::Native, moe::CpuArithmetic::A16}) {
+        const int one[] = {1};
+        speed.set_reference(1000, 1000, mode);
+        for (int i = 0; i < 600; ++i) {
+            speed.add(one, 0.0005, mode == moe::CpuArithmetic::Native ? moe::CpuArithmetic::A8 : moe::CpuArithmetic::Native);
+        }
+        check(speed.whole_ratio() == 1 && speed.ratio() == 1, "other arithmetic cannot invalidate a decode rate");
+        for (int i = 0; i < 600; ++i) { speed.add(one, 0.002, mode); }
+        check(std::abs(speed.whole_ratio() - 2) < 1e-6, "same-class slowdown still detected");
+    }
     moe::CpuSpeed unset;
     unset.add(wide, 1.0);
     check(unset.ratio() == 1.0, "without a reference the estimate stays 1");

@@ -135,8 +135,16 @@ public:
     // An ordinary round of `drafts` drafts that gave `tokens` tokens; `copyable`: the history held a copy too.
     void observe_ordinary(Request& request, bool copyable, int drafts, int tokens, std::uint32_t context,
                           double ms) noexcept {
+        observe_ordinary_row(request, copyable, tokens);
+        observe_ordinary_time(drafts, context, ms);
+    }
+
+    static void observe_ordinary_row(Request& request, bool copyable, int tokens) noexcept {
         average(request.tokens, tokens, ++request.rounds);
         if (copyable) { average(request.copyable_tokens, tokens, ++request.copyable_rounds); }
+    }
+    // One sample per physical round, including any padding of shorter rows.
+    void observe_ordinary_time(int drafts, std::uint32_t context, double ms) noexcept {
         Costs& cost = costs_[context_bucket(context)];
         average(cost.ordinary_ms, round_time(ms, cost.ordinary_ms, false), ++cost.ordinary_n);
         average(cost.ordinary_drafts, drafts, cost.ordinary_n);

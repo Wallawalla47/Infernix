@@ -734,9 +734,11 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             }
             const auto gave = std::span(batch.tokens_).subspan(i * batch.width_, static_cast<std::size_t>(tokens));
             pair_policy_.observe_offer(request, own.matched, own.tokens, gave);
-            pair_policy_.observe_ordinary(request, !own.tokens.empty(), batch.extents_[i], tokens, pair_context, ms);
+            CopyPolicy::observe_ordinary_row(request, !own.tokens.empty(), tokens);
         }
-        if (batch.copied_) { pair_policy_.observe_copy_time(static_cast<int>(batch.width_) - 1, pair_context, ms); }
+        const int depth = static_cast<int>(batch.width_) - 1;
+        if (batch.copied_) { pair_policy_.observe_copy_time(depth, pair_context, ms); }
+        else { pair_policy_.observe_ordinary_time(depth, pair_context, ms); }
     }
     if ((copying || timed) && batch.failures_[0] == runtime::PendingRowFailure::None) {
         auto& l = lane(rows[0]);
