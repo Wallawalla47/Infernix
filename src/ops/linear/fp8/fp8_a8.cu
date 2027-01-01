@@ -64,6 +64,8 @@ __global__ __launch_bounds__(Threads,
     }
     __syncthreads();
 
+    // Even the smallest BF16 (2^-133) has a nonzero FP32 scale. Its reciprocal
+    // may overflow. Divide in RN FP32 in that case, including for zero inputs.
     const float scale   = token_scale;
     const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
     auto* residual_pairs =
@@ -74,7 +76,9 @@ __global__ __launch_bounds__(Threads,
 #pragma unroll
     for (int item = 0; item < pairs_per_thread; ++item) {
         const int pair      = tid + item * Threads;
-        const float2 scaled = make_float2(values[item].x * inverse, values[item].y * inverse);
+        const float2 scaled = isfinite(inverse)
+            ? make_float2(values[item].x * inverse, values[item].y * inverse)
+            : make_float2(__fdiv_rn(values[item].x, scale), __fdiv_rn(values[item].y, scale));
         const __nv_fp8x2_storage_t code =
             __nv_cvt_float2_to_fp8x2(scaled, __NV_SATFINITE, __NV_E4M3);
         output_pairs[pair] = code;
@@ -108,7 +112,8 @@ __global__ __launch_bounds__(256) void fp8_a8_static_quantize_kernel(
     for (int pair = 0; pair < 4; ++pair) {
         const float2 value = bf16x2_bits_to_float2(pairs[pair]);
         out[pair]          = __nv_cvt_float2_to_fp8x2(
-            make_float2(__fmul_rn(value.x, inverse), __fmul_rn(value.y, inverse)), __NV_SATFINITE,
+            isfinite(inverse) ? make_float2(__fmul_rn(value.x, inverse), __fmul_rn(value.y, inverse))
+                              : make_float2(__fdiv_rn(value.x, scale), __fdiv_rn(value.y, scale)), __NV_SATFINITE,
             __NV_E4M3);
     }
     reinterpret_cast<uint2*>(codes)[index] =

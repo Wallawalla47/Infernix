@@ -468,6 +468,58 @@ double e4m3_value(std::uint8_t code) {
     return (code & 0x80) != 0 ? -magnitude : magnitude;
 }
 
+// For tiny BF16 columns the scale survives but its FP32 reciprocal overflows.
+// Enumerate the finite E4M3 magnitudes, breaking ties to the even code.
+int tiny_columns() {
+    const auto encode = [](float x) {
+        int best = 0;
+        for (int j = 1; j <= 126; ++j) {
+            const double d = std::abs(std::abs(x) - e4m3_value(j));
+            const double prior = std::abs(std::abs(x) - e4m3_value(best));
+            if (d < prior || (d == prior && !(j & 1))) { best = j; }
+        }
+        return best | (std::signbit(x) ? 128 : 0);
+    };
+    for (int k : {3072, 8192}) {
+        constexpr int tokens = 3;
+        const std::array<std::uint16_t, 8> tiny{0, 0x8000, 0x0380, 0x8380, 1, 0x8001, 0x0344, 0x8301};
+        std::vector<std::uint16_t> bits(tokens * k);
+        for (int j = 0; j < k; ++j) {
+            bits[j] = tiny[j % tiny.size()];
+            bits[k + j] = j % 2;
+        }
+        DeviceBuffer x(bits.size() * 2);
+        x.copy_from_host(bits.data(), bits.size() * 2);
+        for (const bool calibrated : {false, true}) {
+            Weight w{};
+            w.k = k;
+            w.qtype = QType::FP8_E4M3FN_ROW_F32;
+            w.input_scale = calibrated ? std::ldexp(1.0f, -130) : 0.0f;
+            DeviceArena arena(ops::detail::fp8_a8_workspace_capacity_bytes(tokens, k, 0, !calibrated));
+            const auto ws = ops::detail::allocate_fp8_a8_workspace(arena, tokens, k, 0, !calibrated);
+            ops::detail::launch_fp8_a8_quantize(Tensor(x.p, DType::BF16, {k, tokens}), w, ws, nullptr);
+            const auto scales = test::from_device<float>(ws.scales, tokens);
+            const auto codes = test::from_device<std::uint8_t>(ws.codes, bits.size());
+            const auto residual = calibrated ? std::vector<std::uint8_t>{}
+                                              : test::from_device<std::uint8_t>(ws.residual, bits.size());
+            for (int t = 0; t < tokens; ++t) {
+                const double maximum = t == 2 ? 0 : std::ldexp(1.0, t == 0 ? -120 : -133);
+                const float scale = calibrated ? w.input_scale : static_cast<float>(maximum / 448.0);
+                if (scales[t] != scale) { throw std::runtime_error("tiny A8 column scale"); }
+                for (int j = t * k; j < (t + 1) * k; ++j) {
+                    const float v = test::bf16_to_f32(bits[j]);
+                    const float ratio = scale ? static_cast<float>(static_cast<double>(v) / scale) : 0.0F;
+                    const int code = encode(ratio);
+                    if (codes[j] != code || (!calibrated && residual[j] != encode(16 * (ratio - e4m3_value(code))))) {
+                        throw std::runtime_error("tiny A8 code or residual");
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 // The pair quantizer against the exact oracle: decoded with its column scales, the two terms equal
 // the BF16 activation exactly wherever a value lies within 2^14 of its column's maximum (the high
 // term keeps the top four significant bits, the low term the remaining four), and stay within
@@ -869,7 +921,7 @@ INFERNIX_OP_TEST(linear_fp8_a8) {
         return 77;
     }
     try {
-        int failures = run_fp8_a8() + pair_quantizer_exact() + pair_block32_quantizer_exact();
+        int failures = tiny_columns() + run_fp8_a8() + pair_quantizer_exact() + pair_block32_quantizer_exact();
         for (const PairRoute& route : kPairRoutes) {
             failures += run_flash_next_fp8_a8_pair(route) + pair_deterministic(route) +
                         run_flash_next_pair_outliers(route);

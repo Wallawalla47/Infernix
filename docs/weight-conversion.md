@@ -403,6 +403,7 @@ The converter currently writes these formats:
 
 `grouped_absmax` stores one FP16 scale per group and signed integer codes. `fp8_row_maxabs` first
 rounds input values to BF16, then produces E4M3FN codes and one BF16 multiplier per row.
+Conversion rejects a row if the stored code times its multiplier would overflow the embedding gather's BF16 output.
 `nvfp4_absmax` maps each 16-value group's largest magnitude to the largest E2M1 code (6) through
 an E4M3FN group scale, with one FP32 divisor for the whole parent; `nvfp4_mse` evaluates every
 positive finite E4M3FN group scale and keeps the one with the least squared reconstruction error

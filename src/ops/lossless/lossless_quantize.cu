@@ -114,7 +114,8 @@ __global__ void fp8_token_kernel(const __nv_bfloat16* __restrict__ x, int k, __n
     const float inverse = scale > 0.0F ? __fdiv_rn(1.0F, scale) : 0.0F;
     __nv_bfloat16* dst  = out + static_cast<std::size_t>(token) * k;
     for (int i = tid; i < k; i += kThreads) {
-        const float scaled              = __fmul_rn(__bfloat162float(column[i]), inverse);
+        const float v = __bfloat162float(column[i]);
+        const float scaled = isfinite(inverse) ? __fmul_rn(v, inverse) : __fdiv_rn(v, scale);
         const __nv_fp8_storage_t code   = __nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3);
         const __half_raw value          = __nv_cvt_fp8_to_halfraw(code, __NV_E4M3);
         dst[i]                          = __float2bfloat16_rn(__half2float(__half(value)));
@@ -129,7 +130,8 @@ __global__ void fp8_static_kernel(const __nv_bfloat16* __restrict__ x, long long
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < columns) { scales[i] = scale; }
     if (i >= n) { return; }
-    const float scaled            = __fmul_rn(__bfloat162float(x[i]), inverse);
+    const float v = __bfloat162float(x[i]);
+    const float scaled = isfinite(inverse) ? __fmul_rn(v, inverse) : __fdiv_rn(v, scale);
     const __nv_fp8_storage_t code = __nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3);
     const __half_raw value        = __nv_cvt_fp8_to_halfraw(code, __NV_E4M3);
     out[i]                        = __float2bfloat16_rn(__half2float(__half(value)));

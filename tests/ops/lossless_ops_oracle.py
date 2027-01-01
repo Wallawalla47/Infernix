@@ -1327,20 +1327,23 @@ def fp8_token_column(xs: list[int]) -> tuple[list[int], int]:
     vs = [bf16_value(x) for x in xs]
     amax = max(abs(v) for v in vs)
     s = f32_of(amax / 448) if amax > 0 else Fraction(0)
-    inv = f32_of(1 / s) if s > 0 else Fraction(0)
+    divide = 0 < s <= Fraction(1, 2**128)
+    inv = f32_of(1 / s) if s and not divide else Fraction(0)
     out = []
     for x, v in zip(xs, vs):
-        scaled = f32_of(v * inv)
+        scaled = f32_of(v / s if divide else v * inv)
         out.append(bf16_signed(e4m3_magnitude(abs(scaled)), (x >> 15) != 0))
     return out, round_fraction(s, 24)
 
 
 def fp8_static_values(xs: list[int], s: Fraction) -> list[int]:
     """fp8_a8's static rule with the input scale s: the E4M3 values (BF16 bits) of fl32(v fl32(1 / s))."""
-    inv = f32_of(1 / s)
+    divide = s <= Fraction(1, 2**128)
+    inv = None if divide else f32_of(1 / s)
     out = []
     for x in xs:
-        scaled = f32_of(bf16_value(x) * inv)
+        v = bf16_value(x)
+        scaled = f32_of(v / s if divide else v * inv)
         out.append(bf16_signed(e4m3_magnitude(abs(scaled)), (x >> 15) != 0))
     return out
 
@@ -1411,6 +1414,13 @@ def quantize_cases(rng: random.Random):
         values += out
         scale_bits.append(s)
     yield QUANTIZE_FP8_TOKEN, [k, cols], [xs], values + scale_bits
+    for maximum in (1, 7 << 7):
+        tiny = [0, 0x8000, maximum, maximum | 0x8000] * (k // 4)
+        encoded, scale = fp8_token_column(tiny)
+        yield QUANTIZE_FP8_TOKEN, [k, 1], [tiny], encoded + [scale]
+        s = Fraction(1, 2**130)
+        bits = round_fraction(s, 24)
+        yield QUANTIZE_FP8_STATIC, [k, 1, bits], [tiny], fp8_static_values(tiny, s) + [bits]
     # FP16 storage of BF16 values: normal, subnormal, below the subnormals and overflowing magnitudes.
     n = 20000
     xs = [random_bf16(rng, 60) for _ in range(n)]

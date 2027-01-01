@@ -111,6 +111,14 @@ def _quantize_host_rows(host: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     bounded = np.clip(normalized, -_E4M3FN_MAX, _E4M3FN_MAX)
     codes = _round_e4m3fn_rne(bounded)
     codes[zero_rows] = 0
+    # Only the largest selected magnitude can overflow the gather's BF16 cast.
+    # Ordinary rows are safe even at the largest code.
+    risky = scale32.astype(np.float64) * 448 > float(torch.finfo(torch.bfloat16).max)
+    if risky.any():
+        largest = np.max(codes[risky] & 0x7F, axis=1)
+        values = (_POSITIVE_E4M3FN_VALUES[largest] * scale32[risky]).astype(np.float32)
+        if (_bf16_rne_words(values) >= 0x7F80).any():
+            raise ValueError("FP8 row reconstruction overflows BF16. Check the embedding weight range.")
     return codes, scale_words
 
 

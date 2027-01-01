@@ -40,7 +40,7 @@ void lossless_quantize_nvfp4_scaled(const Tensor& x, const std::int32_t* in_colu
  *
  * Per column t over its whole K: s_t = fp32(amax_t / 448) (0 for a zero column) and
  * c = e4m3_rn_satfinite(fp32(v fp32(1 / s_t))); out = e4m3(c) and scales (device FP32 [T]) s_t. The
- * quantized activation is out s_t.
+ * quantized activation is out s_t. When the reciprocal overflows, encode fp32(v / s_t) directly.
  */
 void lossless_quantize_fp8_token(const Tensor& x, Tensor& out, Tensor& scales, cudaStream_t stream);
 
@@ -49,6 +49,7 @@ void lossless_quantize_fp8_token(const Tensor& x, Tensor& out, Tensor& scales, c
  * fp8_a8.cu's static rule)
  *
  * Every element with the input scale s (positive, finite): c = e4m3_rn_satfinite(fp32(v fp32(1 / s)));
+ * when the reciprocal overflows, encode fp32(v / s) directly.
  * out = e4m3(c) and scales (device FP32 [T]) s for every column. The quantized activation is out s.
  */
 void lossless_quantize_fp8_static(const Tensor& x, float input_scale, Tensor& out, Tensor& scales,

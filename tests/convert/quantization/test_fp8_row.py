@@ -5,6 +5,7 @@ import struct
 
 from safetensors.torch import save_file
 import torch
+import pytest
 
 from tools.artifact.codecs.fp8_row import (
     decode_fp8_row_scaled_words,
@@ -16,6 +17,15 @@ from tools.convert.pipeline import convert
 from tools.convert.quantization import fp8_row
 from tools.convert.recipe import Recipe
 from tools.convert.sources.safetensors import SafetensorsSource, tensor_source
+
+
+def test_reconstructed_embedding_range():
+    for sign in (-1, 1):
+        x = torch.tensor([[32639, 0]], dtype=torch.int16).view(torch.bfloat16) * sign
+        with pytest.raises(ValueError, match="reconstruction overflows"):
+            fp8_row.quantize_bf16_rows(x)
+        # The adjacent value and a minimum subnormal are representable.
+        fp8_row.quantize_bf16_rows(torch.tensor([[32638, 0], [1, 0]], dtype=torch.int16).view(torch.bfloat16) * sign)
 
 
 def test_fp8_quantization_zero_rows_ties_and_signed_zero() -> None:
