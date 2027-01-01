@@ -200,6 +200,7 @@ private:
     std::optional<AblateParameters> ablate_; // --ablate
     TrunkRoute route_;
     bool dynamic_lora_ = false;
+    int attention_sms_ = 0;
     bool eight_bit_    = false; // the matrices are Q8_G128_FP16, the embedding BF16
 };
 

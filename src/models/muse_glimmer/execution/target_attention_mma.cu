@@ -1142,26 +1142,6 @@ Kernel kernel_for(bool split, const TargetAttentionCall& call) {
     throw std::invalid_argument("Muse target attention: KV codec");
 }
 
-int sm_count() {
-    static const int count = [] {
-        int device = 0, sms = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-        for (int codec = 0; codec <= static_cast<int>(KvCodec::Q4KeyVq2V); ++codec) {
-            for (int kind = 0; kind < (codec == static_cast<int>(KvCodec::Int8G64) ? 8 : 2); ++kind) {
-                TargetAttentionCall call{};
-                call.codec       = static_cast<KvCodec>(codec);
-                call.int8_scores = (kind & 2) != 0;
-                call.pv8         = (kind & 4) != 0;
-                CUDA_CHECK(cudaFuncSetAttribute(kernel_for((kind & 1) != 0, call), cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
-            }
-            CUDA_CHECK(cudaFuncSetAttribute(nodes_kernel(static_cast<KvCodec>(codec)), cudaFuncAttributeMaxDynamicSharedMemorySize, kNodeSharedBytes));
-        }
-        return sms;
-    }();
-    return count;
-}
-
 // How a wide call's first `blocks` blocks, those beyond whole rounds of `round` blocks, run: in `groups` launches one after another,
 // each of at most `rows` / kBlockTokens of them (the scratch's) with its segments on `splits` CTAs; no groups: as the others do.
 struct Cut {
@@ -1199,11 +1179,28 @@ std::uint32_t target_segment_end(std::uint32_t position) noexcept {
     return static_cast<std::uint32_t>(64 * units * kUnit); // the first position whose segments are longer
 }
 
+int prepare_target_attention() {
+    int device = 0, sms = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+    for (int codec = 0; codec <= static_cast<int>(KvCodec::Q4KeyVq2V); ++codec) {
+        for (int kind = 0; kind < (codec == static_cast<int>(KvCodec::Int8G64) ? 8 : 2); ++kind) {
+            TargetAttentionCall call{};
+            call.codec       = static_cast<KvCodec>(codec);
+            call.int8_scores = (kind & 2) != 0;
+            call.pv8         = (kind & 4) != 0;
+            CUDA_CHECK(cudaFuncSetAttribute(kernel_for((kind & 1) != 0, call), cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
+        }
+        CUDA_CHECK(cudaFuncSetAttribute(nodes_kernel(static_cast<KvCodec>(codec)), cudaFuncAttributeMaxDynamicSharedMemorySize, kNodeSharedBytes));
+    }
+    return sms;
+}
+
 std::size_t target_attention_scratch_bytes(std::uint32_t rows) noexcept {
     return std::size_t{std::min<std::uint32_t>(rows, kMaxSplitCall)} * kHeads * kMaxSegments * kRecordFloats * sizeof(float);
 }
 
-bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream) {
+bool target_attention(int sms, const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream) {
     const auto aligned = [](const void* p) { return p && reinterpret_cast<std::uintptr_t>(p) % 16 == 0; };
     if (!aligned(call.q) || !aligned(call.out) || !aligned(call.history_k) || !aligned(call.history_v) ||
         (call.codec == KvCodec::Bf16) != (call.history_ks == nullptr) || (call.history_ks == nullptr) != (call.history_vs == nullptr) ||
@@ -1226,7 +1223,7 @@ bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_
                                    (call.terms.terms != ops::detail::kNvfp4ColumnTerms && call.terms.terms != ops::detail::kNvfp4FineTerms))) {
         throw std::invalid_argument("Muse target attention: no planes for the encoded output");
     }
-    const int sms    = sm_count();
+    if (sms <= 0) { throw std::invalid_argument("Muse target attention: unprepared device"); }
     if (call.nodes != nullptr) {
         if (call.rows != kBlockTokens || call.batch * call.rows > kMaxSplitCall || call.trial_k || !call.lasts || !call.ancestors || !call.lanes || call.whole || !scratch ||
             scratch_bytes < target_attention_scratch_bytes(call.batch * call.rows) || reinterpret_cast<std::uintptr_t>(scratch) % 256 != 0) {

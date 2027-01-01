@@ -505,7 +505,7 @@ public:
         CUDA_CHECK(cudaMemset(scratch_.p, 0xA5, sizeof(kUntouched)));
         const EncodedOutput terms(rows, first + rows);
         terms.ask(call);
-        terms.compare(target_attention(call, scratch_.p, scratch_.bytes, nullptr), out_, "position " + std::to_string(first) + ", rows " + std::to_string(rows));
+        terms.compare(target_attention(prepare_target_attention(), call, scratch_.p, scratch_.bytes, nullptr), out_, "position " + std::to_string(first) + ", rows " + std::to_string(rows));
         std::uint32_t record = 0; // the first partial sum's maximum, if any block ran cut
         CUDA_CHECK(cudaMemcpy(&record, scratch_.p, sizeof(record), cudaMemcpyDeviceToHost));
         cut = record != kUntouched;
@@ -672,7 +672,7 @@ void lanes_campaign(const World& world, const std::vector<int>& firsts, int rows
         CUDA_CHECK(cudaMemset(out.p, 0xFF, out.bytes));
         const EncodedOutput terms(batch * rows, (replayed ? 1 : 0) + 2 * (batch % 3));
         terms.ask(call);
-        terms.compare(target_attention(call, scratch.p, scratch.bytes, nullptr), out, name);
+        terms.compare(target_attention(prepare_target_attention(), call, scratch.p, scratch.bytes, nullptr), out, name);
         std::vector<Word> got(q.size());
         CUDA_CHECK(cudaMemcpy(got.data(), out.p, out.bytes, cudaMemcpyDeviceToHost));
         Runner runner(world, rows);
@@ -767,7 +767,7 @@ void nodes_campaign(const World& world, const std::vector<std::pair<int, int>>& 
     CUDA_CHECK(cudaMemset(out.p, 0xFF, out.bytes));
     const EncodedOutput terms(static_cast<int>(call.batch) * kBlock, static_cast<int>(seed % 6));
     terms.ask(call);
-    const bool wrote = target_attention(call, scratch.p, scratch.bytes, nullptr);
+    const bool wrote = target_attention(prepare_target_attention(), call, scratch.p, scratch.bytes, nullptr);
     check(wrote, name + ": a node call's output is encoded");
     terms.compare(wrote, out, name);
     std::vector<Word> got(q.size());

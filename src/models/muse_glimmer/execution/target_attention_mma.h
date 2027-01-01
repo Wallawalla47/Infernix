@@ -40,6 +40,10 @@
 
 namespace infernix::models::muse_glimmer {
 
+// Prepare the bound device before capture. The result belongs to that device's
+// trunk and is discarded when the model is closed. A failed setup publishes nothing.
+[[nodiscard]] int prepare_target_attention();
+
 struct TargetAttentionCall {
     const std::uint16_t* q;       // BF16 [128, 32, rows]
     std::uint16_t* out;           // BF16 [128, 32, rows]
@@ -120,6 +124,6 @@ inline constexpr std::uint32_t kTargetTailRows = 8;
 [[nodiscard]] std::size_t target_attention_scratch_bytes(std::uint32_t rows) noexcept;
 
 // Whether call.terms, or call.fixed, were written.
-bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream);
+bool target_attention(int sms, const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream);
 
 } // namespace infernix::models::muse_glimmer

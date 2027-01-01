@@ -223,6 +223,7 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
     if ((route.lossless && ablate != nullptr) || (route.reference && !route.lossless)) {
         throw std::invalid_argument("Muse Glimmer: the lossless trunk takes no cut, and the reference is its own");
     }
+    if (!route.lossless) { attention_sms_ = prepare_target_attention(); }
     const auto& w = binding.parameters;
     eight_bit_    = config_.weight_precision == WeightPrecision::Q8G128;
     const auto of = [&](const artifact::ParameterReference& ref, QuantLayout layout) {
@@ -471,7 +472,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
             attention.terms_scale = layer.output_scale;
         }
         if (eight_bit_) { attention.fixed = planes_of(Q, static_cast<int>(live)), attention.fixed_input = input; }
-        const bool output_encoded = target_attention(attention, p + s.attention, s.attention_bytes, stream);
+        const bool output_encoded = target_attention(attention_sms_, attention, p + s.attention, s.attention_bytes, stream);
         if (trial) { // only the ring's last positions can be read again
             const int kept = std::min(rows, static_cast<int>(kTargetRingSlots)), from = rows - kept;
             kernels::store_rows(key.slice(1, from, kept), value.slice(1, from, kept), w.ring_rows() + from, h.key, h.value,

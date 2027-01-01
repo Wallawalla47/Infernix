@@ -131,6 +131,7 @@ int main(int argc, char** argv) {
             }
         }
         const int widest = std::ranges::max(widths), furthest = std::ranges::max(firsts), slots = (furthest + widest + kPage) / kPage * kPage;
+        const int sms = prepare_target_attention();
         const auto n = [](std::int64_t rows, int heads) { return static_cast<std::size_t>(rows) * heads * kD; };
         const auto q = filled<Word>(n(widest, kQ), small_bf16), gate = filled<Word>(n(widest, kQ), small_bf16);
         const auto k = filled<Word>(n(widest, kKv), small_bf16), v = filled<Word>(n(widest, kKv), small_fp16);
@@ -197,7 +198,7 @@ int main(int argc, char** argv) {
                         call.lasts                       = static_cast<const int*>(last.p);
                         call.ancestors                   = static_cast<const std::uint8_t*>(path.p);
                     }
-                    const auto t = measure(repeat, [&] { (void)target_attention(call, aligned, scratch.bytes - 256, nullptr); });
+                    const auto t = measure(repeat, [&] { (void)target_attention(sms, call, aligned, scratch.bytes - 256, nullptr); });
                     double keys  = 0; // key rows the query rows read, both sides of the two heads
                     for (int p = first; p < first + rows; ++p) { keys += form == 0 ? std::min<int>(p + 1, kTargetWindow) : p + 1; }
                     std::printf("%-22s%8d%8d%12.1f%12.1f%12.1f%14.2f\n", form == 0 ? "window bf16" : form == 1 ? "global int8, 16 bits" : "global int8", rows, first, t.median, t.least,
