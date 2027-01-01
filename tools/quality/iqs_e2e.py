@@ -437,17 +437,72 @@ def specdist_seed(prompt: int, sample_index: int, arm: int) -> int:
     return 1_000_000 * (prompt + 1) + 2 * sample_index + arm
 
 
-def sample(client: Client, prompts: list[str], samples: int, arm: int, mistral5: bool) -> list[list[str]]:
+def exposure_profile(samples: int) -> dict:
+    # Coverage floors for a four-token continuation. These count tokens,
+    # not independent samples or a minimum statistical power.
+    return {"version": 1, "samples": samples, "min_drafted": samples,
+            "min_accepted": max(4, (samples + 3) // 4)}
+
+
+def sufficient_exposure(result: dict, samples: int) -> bool:
+    expected = exposure_profile(samples)
+    if not isinstance(result, dict) or result.get("exposure_profile") != expected:
+        return False
+    exposure = result.get("exposure")
+    if not isinstance(exposure, dict):
+        return False
+    for arm in ("speculative", "plain"):
+        rows = exposure.get(arm)
+        if not isinstance(rows, list) or len(rows) != len(SPECDIST_PROMPTS):
+            return False
+        for prompt, row in zip(SPECDIST_PROMPTS, rows):
+            if not isinstance(row, dict) or row.get("prompt") != prompt:
+                return False
+            d, a = row.get("drafted"), row.get("accepted")
+            if type(d) is not int or type(a) is not int or not 0 <= a <= d:
+                return False
+            if arm == "plain":
+                if d or a:
+                    return False
+            elif d < expected["min_drafted"] or a < expected["min_accepted"]:
+                return False
+    return True
+
+
+def _counters(client):
+    values = []
+    for kind in ("draft", "accepted"):
+        value = client.metric(f"spec_decode_{kind}_tokens_total")
+        if value is None or not math.isfinite(value) or value < 0 or not float(value).is_integer():
+            raise ValueError(f"missing or invalid {kind} counter")
+        values.append(int(value))
+    if values[1] > values[0]:
+        raise ValueError("accepted counter exceeds drafted counter")
+    return values
+
+
+def sample(client: Client, prompts: list[str], samples: int, arm: int, mistral5: bool) -> tuple[list[list[str]], list[dict]]:
     out = []
     settings = {"reasoning_effort": "low"} if mistral5 else {}
+    exposure = []
+    previous = [0, 0]
     for p, prompt in enumerate(prompts):
+        before = _counters(client)
+        if any(b < v for b, v in zip(before, previous)):
+            raise ValueError("counter decreased between prompts")
         requests = [{"messages": [{"role": "user", "content": prompt}], "max_tokens": 4, "temperature": 1.0,
                      "seed": specdist_seed(p, s, arm), **settings} for s in range(samples)]
         # Nano starts in reasoning. Four generated tokens can all be there.
         # Preserve the channel boundary so different splits cannot collide.
         out.append([json.dumps([r["reasoning"], r["content"]]) if mistral5 else r["content"]
                     for r in client.many(requests, workers=8)])
-    return out
+        previous = _counters(client)
+        d, a = (end - start for start, end in zip(before, previous))
+        if not 0 <= a <= d:
+            raise ValueError(f"prompt {p}: invalid counter deltas")
+        exposure.append({"prompt": prompt, "drafted": d, "accepted": a,
+                         "acceptance": a / d if d else None})
+    return out, exposure
 
 
 def check_specdist(args) -> dict:
@@ -460,11 +515,9 @@ def check_specdist(args) -> dict:
         raise ValueError(f"specdist takes fewer than 500,000 --samples (each prompt's seed block), got {args.samples}")
     # serve speculates by default (--spec auto), so the plain arm says --spec off
     with server(args.serve, args.artifact, args.server_args + args.spec_args, args.log, concurrency=8) as client:
-        with_spec = sample(client, prompts, args.samples, arm=0, mistral5=args.mistral5)
-        drafted = client.metric("spec_decode_draft_tokens_total")  # the arm's own count, from the server
+        with_spec, treatment = sample(client, prompts, args.samples, arm=0, mistral5=args.mistral5)
     with server(args.serve, args.artifact, args.server_args + ["--spec", "off"], args.log, concurrency=8) as client:
-        without = sample(client, prompts, args.samples, arm=1, mistral5=args.mistral5)
-        control = client.metric("spec_decode_draft_tokens_total")
+        without, control = sample(client, prompts, args.samples, arm=1, mistral5=args.mistral5)
     for arm in (with_spec, without):
         if len(arm) != len(prompts) or any(len(s) != args.samples for s in arm):
             raise RuntimeError(f"specdist expected {args.samples} samples for each of {len(prompts)} prompts per arm")
@@ -474,23 +527,16 @@ def check_specdist(args) -> dict:
     # convention): the comparison is inconclusive there, not a pass
     empty = [i for i, (_, d) in enumerate(tests) if d == 0]
     passed = all(p >= alpha for p, _ in tests) and not empty
-    detail = "speculative sampling matches plain sampling: p " + ", ".join(f"{p:.3g}" for p, _ in tests)
+    detail = "homogeneity test p-values " + ", ".join(f"{p:.3g}" for p, _ in tests)
     if empty:
         detail = f"inconclusive: prompts {empty} gave no category to compare (degrees of freedom 0); " + detail
-    # Without observed drafts the arms are both plain sampling: equal by construction, which says nothing about
-    # speculation (RX-1413). The treatment must have drafted and the control not.
-    inconclusive = bool(empty)
-    if not drafted:
-        passed, inconclusive = False, True
-        detail = ("inconclusive: the speculative arm drafted no tokens"
-                  + (" (the server reports no draft counter)" if drafted is None else "") + "; " + detail)
-    if control is None or control > 0:
-        passed = False
-        detail = ("the plain arm's draft counter is " + ("missing" if control is None else f"{control:g}")
-                  + ", so it is not a plain control; " + detail)
-    return {"passed": passed, "inconclusive": inconclusive, "p_values": [p for p, _ in tests],
-            "dof": [d for _, d in tests], "drafted_tokens": {"speculative": drafted, "plain": control},
-            "detail": detail}
+    receipt = {"exposure_profile": exposure_profile(args.samples),
+               "exposure": {"speculative": treatment, "plain": control}}
+    covered = sufficient_exposure(receipt, args.samples)
+    if not covered:
+        detail = "inconclusive: inadequate speculative exposure or nonzero plain control. " + detail
+    return {**receipt, "passed": passed and covered, "inconclusive": bool(empty) or not covered,
+            "p_values": [p for p, _ in tests], "dof": [d for _, d in tests], "detail": detail}
 
 
 GSM_NUMBER = r"-?\d[\d,]*(?:\.\d+)?"

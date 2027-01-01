@@ -734,6 +734,10 @@ def run_certificate(plan_path: Path, out: Path, policy: Policy, unusable: Sequen
         # literal values only: the string "false" or the number 1 is not a Boolean true (1 == True in Python)
         unmet = [f"{key}={json.dumps(value)}" for key, value in item.get("require", {}).items()
                  if type(result.get(key)) is not type(value) or result.get(key) != value]
+        if "specdist_samples" in item:
+            from tools.quality.iqs_e2e import sufficient_exposure
+            if not sufficient_exposure(result, item["specdist_samples"]):
+                unmet.append("valid per-prompt speculative exposure")
         detail = str(result.get("detail", "")) + (f"; does not record {', '.join(unmet)}" if unmet else "")
         # A conformance result speaks for the capture it compared, not for one made since by another build.
         foreign = False

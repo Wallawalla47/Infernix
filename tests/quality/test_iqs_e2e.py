@@ -248,39 +248,47 @@ def test_specdist_refuses_zero_samples_and_disjoint_outputs_are_inconclusive(tmp
 
     from contextlib import contextmanager
 
-    class Arm(str):
-        drafted: float | None = 0
+    class Arm:
+        def __init__(self, spec):
+            self.spec = spec
+            self.cohort = 0
+            self.totals = [0, 0]
 
         def metric(self, name):
-            return self.drafted if self == "spec" else self.plain_drafted
+            return self.totals[int("accepted" in name)]
 
-        plain_drafted: float | None = 0
-
-    drafts = {"spec": 5000.0, "plain": 0.0}
+        def many(self, requests, workers):
+            delta = treatment[self.cohort] if self.spec else plain
+            self.totals = [a + b for a, b in zip(self.totals, delta)]
+            self.cohort += 1
+            return [{"content": f"{self.spec}-{i}" if disjoint else str(i % 2)} for i in range(len(requests))]
 
     @contextmanager
     def fake_server(exe, artifact, extra, log, concurrency=4):
-        arm = Arm("spec" if "--spec" in extra and "off" not in extra else "plain")
-        arm.drafted, arm.plain_drafted = drafts["spec"], drafts["plain"]
-        yield arm
+        yield Arm("off" not in extra)
 
     monkeypatch.setattr(iqs_e2e, "server", fake_server)
-    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm, mistral5: [
-        [f"{client}{p}-{i}" for i in range(samples)] for p in range(len(prompts))])
     args.samples = 20
+    treatment = [(25, 10)] * 4
+    plain = (0, 0)
+    disjoint = True
     result = iqs_e2e.check_specdist(args)
-    assert not result["passed"] and result["inconclusive"] and result["dof"] == [0, 0, 0, 0]
-
-    # RX-1413: identical-looking arms pass only when the speculative arm drafted and the plain one did not
-    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm, mistral5: [
-        ["a" if i % 2 else "b" for i in range(samples)] for _ in prompts])
-    assert iqs_e2e.check_specdist(args)["passed"]
-    for spec, plain, text in ((0.0, 0.0, "drafted no tokens"), (None, 0.0, "reports no draft counter"),
-                              (5000.0, 12.0, "not a plain control"), (5000.0, None, "not a plain control")):
-        drafts.update(spec=spec, plain=plain)
+    assert not result["passed"] and result["inconclusive"] and result["dof"] == [0] * 4
+    disjoint = False
+    result = iqs_e2e.check_specdist(args)
+    assert result["passed"] and result["exposure"]["speculative"][1]["acceptance"] == 0.4
+    for delta in [(1, 0), (25, 0), (25, 4), (19, 8)]:
+        treatment[2] = delta
         result = iqs_e2e.check_specdist(args)
-        assert not result["passed"] and text in result["detail"], (spec, plain, result["detail"])
-        assert result["drafted_tokens"] == {"speculative": spec, "plain": plain}
+        assert not result["passed"] and result["inconclusive"]
+    treatment[2] = (20, 5)
+    plain = (1, 0)
+    assert not iqs_e2e.check_specdist(args)["passed"]
+    plain = (0, 0)
+    for delta in [(-1, 0), (1, 2), (0.5, 0), (float("nan"), 0)]:
+        treatment[2] = delta
+        with pytest.raises(ValueError, match="counter"):
+            iqs_e2e.check_specdist(args)
 
 
 def test_a_counter_is_read_from_the_servers_metrics(monkeypatch) -> None:
@@ -336,7 +344,8 @@ def test_nano_reasoning_is_part_of_the_short_sample_and_identity(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", send)
     client = iqs_e2e.Client("http://test", "nano")
-    samples = iqs_e2e.sample(client, ["short"], 2, arm=0, mistral5=True)
+    monkeypatch.setattr(client, "metric", lambda name: 0)
+    samples, _ = iqs_e2e.sample(client, ["short"], 2, arm=0, mistral5=True)
     assert len(set(samples[0])) == 2
     assert all(b["reasoning_effort"] == "low" and "enable_thinking" not in b and b["max_tokens"] == 4
                for b in bodies)

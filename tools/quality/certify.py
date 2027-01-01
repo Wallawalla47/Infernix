@@ -63,7 +63,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from xml.etree import ElementTree
 
-from tools.quality.iqs_e2e import SPECDIST_SAMPLES
+from tools.quality.iqs_e2e import SPECDIST_SAMPLES, exposure_profile, sufficient_exposure
 
 ROOT = Path(__file__).resolve().parents[2]
 CORPUS = ROOT / "eval" / "corpora" / "iqs-1" / "manifest.json"
@@ -690,15 +690,25 @@ class Planner:
                 # watchdog grows with the requests (eight a sample): three minutes per 60 samples, some ten times
                 # what the NVFP4 27B needs, since a killed check only starts over.
                 extra["samples"] = self.specdist_samples
+                extra["exposure_profile"] = exposure_profile(self.specdist_samples)
                 args = [*args, "--samples", str(self.specdist_samples)]
                 minutes = max(minutes, self.specdist_samples // 20)
-            if earlier := self.reused(f"e2e-{c.key}-{check}", self.entry_files(c.artifact), extra):
-                self.checks.append({"name": f"F {c.key} {check} (from {self.reuse.name})", "result": str(earlier)})
+            earlier = self.reused(f"e2e-{c.key}-{check}", self.entry_files(c.artifact), extra)
+            requirements = {"specdist_samples": self.specdist_samples} if check == "specdist" else {}
+            if earlier and check == "specdist":
+                try:
+                    if not sufficient_exposure(json.loads(earlier.read_text(encoding="utf-8")), self.specdist_samples):
+                        earlier = None
+                except (ValueError, OSError):
+                    earlier = None
+            if earlier:
+                self.checks.append({"name": f"F {c.key} {check} (from {self.reuse.name})", "result": str(earlier),
+                                    **requirements})
                 continue
             result = self.run / "checks" / f"e2e-{c.key}-{check}.json"
             self.add(Step("F", f"e2e-{c.key}-{check}", [*base, check, *common, "--out", str(result), *args],
                           [str(result)], minutes))
-            self.checks.append({"name": f"F {c.key} {check}", "result": str(result)})
+            self.checks.append({"name": f"F {c.key} {check}", "result": str(result), **requirements})
 
 
 def conformance_capture(run: Path, artifact: str) -> Path:

@@ -222,6 +222,13 @@ def test_specdist_samples_reach_the_step_and_a_smaller_result_is_not_reused_for_
     assert default["minutes"] == 80
     (earlier / "checks" / "e2e-q35-specdist.json").write_text('{"passed": true}', encoding="utf-8")
     finished(earlier)
+    steps, _ = plan(tmp_path, ("q35",), extra=("--reuse", str(earlier)), out="missing-exposure")
+    assert "e2e-q35-specdist" in {s["name"] for s in steps}
+    from tools.quality.iqs_e2e import SPECDIST_PROMPTS, exposure_profile
+    exposure = {arm: [{"prompt": p, "drafted": n, "accepted": n, "acceptance": 1 if n else None}
+                      for p in SPECDIST_PROMPTS] for arm, n in (("speculative", 1600), ("plain", 0))}
+    receipt = {"passed": True, "exposure": exposure, "exposure_profile": exposure_profile(certify.SPECDIST_SAMPLES)}
+    (earlier / "checks" / "e2e-q35-specdist.json").write_text(json.dumps(receipt), encoding="utf-8")
     steps, _ = plan(tmp_path, ("q35",), extra=("--reuse", str(earlier)), out="same")
     assert "e2e-q35-specdist" not in {s["name"] for s in steps}
     # A result from before the default grew says nothing about its samples: made again.

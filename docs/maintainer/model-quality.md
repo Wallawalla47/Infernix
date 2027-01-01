@@ -581,6 +581,12 @@ and residual draws verified by UniVer, arXiv 2605.04543; `gumbel-sampling`: samp
 Gumbel-max, their drafts verified by equality under the same keys) is decided by its distribution test
 (`iqs_e2e.py specdist`); it is registered on every configuration whose drafter it runs on.
 
+Each of the four prompts has its own before/after counters. For N samples, exposure profile 1
+requires at least N drafted tokens and max(4, ceil(N / 4)) accepted tokens per speculative
+cohort. The plain arm must have zero of both. These thresholds check coverage. They do not measure statistical power. Sparse or rejection-only cohorts are inconclusive. Invalid or decreasing counters
+fail the check. A cached result must supply the same profile and prompt evidence. A pass means
+the test detected no significant difference at its stated threshold.
+
 That test notices only large errors at its default of 1,600 samples a prompt (400 until 2026-12-26). In a
 simulation of its decision rule on made-up laws (one drafted token after a first one, three wrong acceptance
 rules), 1,600 samples found a law 8 % away in total variation distance in 12 to 100 % of runs, by how many of
