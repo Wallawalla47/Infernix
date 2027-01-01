@@ -27,6 +27,7 @@ import http.client
 import json
 import math
 import os
+from pathlib import Path
 import random
 import statistics
 import subprocess
@@ -123,6 +124,10 @@ class Machine:
 
 
 class Server(runner.Serve):
+    def before_launch(self):
+        write_atomic(os.path.join(runner.STATE_DIR, "expert_state.json"),
+                     json.dumps(runner._expert_state_snapshots, sort_keys=True))
+
     def __init__(self, machine, *args):
         super().__init__(*args)
         self.machine = machine
@@ -404,14 +409,9 @@ def one_start(machine, args, arm, work, directory, block):
                     flag_pairs(arm["args"][1:]) + [("--host", runner.HOST), ("--port", str(args.port))],
                     request_log, os.path.join(directory, "serve.log"), arm["env"])
     wait_quiet(machine, args)
-    state_path = os.path.join(args.out, "expert_state.json")
     ids, client_lock = {}, threading.Lock()
     try:
-        try:
-            server.start(args.load_timeout)
-        finally:
-            # A resumed run must restore the state the first start saw, not the state it finds now.
-            write_atomic(state_path, json.dumps(runner._expert_state_snapshots))
+        server.start(args.load_timeout)
         start = runner.read_server_start(request_log)
         if start is None:
             raise RuntimeError("the server logged no server_start record")
@@ -444,6 +444,8 @@ def one_start(machine, args, arm, work, directory, block):
         if server.proc is not None:
             server.stop()   # returns once the process has exited
     return {"wall_seconds": wall, "requests": requests, "options": server_options(start),
+            "expert_state": server.state_key,
+            "calibration": {k: v for k, v in flatten(start).items() if "cpu" in k and "rate" in k},
             "kv_capacity": start["engine"].get("kv_capacity"),
             "cpu": cpu, "gpu": clocks,
             "status": "disturbed" if disturbed(cpu["samples"], args.max_other_cpu) else "ok"}
@@ -782,7 +784,8 @@ def main(argv=None, machine=None):
     args.out = os.path.abspath(args.out)
     arms, work = load_arms(args.arms), load_workload(args.workload)
     exes = {name: os.stat(arms[name]["exe"]) for name in ("A", "B")}
-    config = {"greedy": greedy_labels(work), "arms": {name: arms[name] for name in ("A", "B")},
+    config = {"expert_state_reset": runner.EXPERT_STATE_RESET, "expert_snapshot_version": 2,
+              "greedy": greedy_labels(work), "arms": {name: arms[name] for name in ("A", "B")},
               "executables": {name: [s.st_size, s.st_mtime_ns] for name, s in exes.items()},
               "workload": work, "starts": args.starts, "expect_difference": args.expect_difference,
               "max_other_cpu": args.max_other_cpu}
@@ -801,7 +804,13 @@ def main(argv=None, machine=None):
     runner._expert_state_snapshots.clear()
     if os.path.exists(state_path):
         with open(state_path, encoding="utf-8") as f:
-            runner._expert_state_snapshots.update(json.load(f))
+            snapshots = json.load(f)
+        for entry in snapshots.values():
+            runner._initial_files(Path(args.out), entry)
+        runner._expert_state_snapshots.update(snapshots)
+    for prior in analyze.load_jsonl(os.path.join(args.out, "runs.jsonl")):
+        if prior.get("expert_state") is not None and prior["expert_state"] not in runner._expert_state_snapshots:
+            raise SystemExit("missing initial expert-state snapshot for " + prior["expert_state"])
     saved = runner.PORT, runner.STATE_DIR
     runner.PORT, runner.STATE_DIR = args.port, args.out
     try:

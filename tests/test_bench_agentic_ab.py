@@ -898,3 +898,48 @@ def test_vllm_copy_decodes_only_the_expected_encoding_and_publishes_atomically(t
     data = (out / "model.safetensors").read_bytes()
     assert data[-16:] == bytes([0x80, 0x3F] * 4 + [0x00, 0x40] * 4)
     assert (out / "ENGINE-COMPARE.txt").exists() and sorted(p.name for p in tmp_path.iterdir()) == ["out", "src"]
+
+
+@pytest.mark.parametrize("present", range(8))
+def test_ab_restores_ranks_and_both_calibrations(tmp_path, monkeypatch, present):
+    monkeypatch.setattr(runner, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(runner, "_expert_state_snapshots", {})
+    monkeypatch.setattr(runner, "EXPERT_STATE_RESET", "auto")
+    files = [tmp_path / ("m.expert-state" + suffix) for suffix in ("", ".cpu-rates", ".cpu-rates-decode")]
+    for i, path in enumerate(files):
+        if present & (1 << i):
+            path.write_bytes(bytes([i]))
+    runner.reset_expert_state("m", [], tmp_path)
+    for path in files:
+        path.write_bytes(b"arm A")
+    runner._expert_state_snapshots = json.loads(json.dumps(runner._expert_state_snapshots))
+    runner.reset_expert_state("other", [("--expert-state", "./m.expert-state")], tmp_path)
+    assert len(runner._expert_state_snapshots) == 1
+    for i, path in enumerate(files):
+        assert path.read_bytes() == bytes([i]) if present & (1 << i) else not path.exists()
+
+
+def test_explicit_seed_keeps_target_calibration_and_checks_snapshot_before_restore(tmp_path, monkeypatch):
+    saved, target, rates = tmp_path / "saved", tmp_path / "state", tmp_path / "state.cpu-rates"
+    saved.write_bytes(b"seed")
+    rates.write_bytes(b"initial")
+    monkeypatch.setattr(runner, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(runner, "_expert_state_snapshots", {})
+    monkeypatch.setattr(runner, "EXPERT_STATE_RESET", f"{saved}|{target}")
+    flags = [("--expert-state", "state")]
+    key = runner.reset_expert_state("m", flags, tmp_path)
+    assert target.read_bytes() == b"seed"
+    rates.write_bytes(b"arm A")
+    runner.reset_expert_state("m", [("--expert-state", "off")], tmp_path)
+    assert rates.read_bytes() == b"arm A"
+    runner.reset_expert_state("m", flags, tmp_path)
+    assert rates.read_bytes() == b"initial"
+    digest = runner._expert_state_snapshots[key][".cpu-rates"]["sha256"]
+    (tmp_path / f"expert-state-{digest}.snapshot").write_bytes(b"corrupt")
+    target.write_bytes(b"arm B")
+    with pytest.raises(ValueError, match="snapshot changed"):
+        runner.reset_expert_state("m", flags, tmp_path)
+    assert target.read_bytes() == b"arm B"
+    monkeypatch.setattr(runner, "EXPERT_STATE_RESET", "off")
+    runner.reset_expert_state("m", flags, tmp_path)
+    assert target.read_bytes() == b"arm B"

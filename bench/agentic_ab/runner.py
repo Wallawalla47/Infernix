@@ -33,7 +33,10 @@ stops a production server; stop it before running.
 import argparse
 import copy
 import datetime
+import hashlib
 import http.client
+from pathlib import Path
+import tempfile
 import json
 import os
 import re
@@ -153,7 +156,8 @@ BASALT_CONFIG = os.environ.get("AB_BASALT_CONFIG")
 # arm before it learned and saved at its stop. AB_EXPERT_STATE_RESET: "auto" (default) snapshots the state
 # file each serve would load (its --expert-state FILE, else <model>.expert-state) before the first serve
 # starts, and puts it back (or removes the file, when there was none) before every later one; "SAVED|TARGET"
-# copies SAVED over TARGET before every serve instead; "off" leaves the file to the arms.
+# uses SAVED for TARGET's ranks. Both modes restore TARGET's original CPU rate files.
+# "off" leaves all three files to the arms.
 EXPERT_STATE_RESET = os.environ.get("AB_EXPERT_STATE_RESET", "auto")
 if EXPERT_STATE_RESET not in ("auto", "off") and EXPERT_STATE_RESET.count("|") != 1:
     raise SystemExit("AB_EXPERT_STATE_RESET must be auto, off or SAVED|TARGET: %r" % EXPERT_STATE_RESET)
@@ -372,35 +376,80 @@ STATE_DIR = None
 _expert_state_snapshots = {}
 
 
+_STATE_SUFFIXES = ("", ".cpu-rates", ".cpu-rates-decode")
+
+
+def _initial_files(directory, entry):
+    """Validate the whole bundle before touching the next arm's startup files."""
+    if not isinstance(entry, dict) or set(entry) != set(_STATE_SUFFIXES):
+        raise ValueError("incomplete expert-state snapshot, start a new campaign")
+    data = {}
+    for suffix, receipt in entry.items():
+        if receipt is None:
+            data[suffix] = None
+            continue
+        digest = receipt["sha256"]
+        if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+            raise ValueError("invalid expert-state snapshot digest")
+        contents = (directory / ("expert-state-" + digest + ".snapshot")).read_bytes()
+        if hashlib.sha256(contents).hexdigest() != digest:
+            raise ValueError("expert-state snapshot changed: " + digest)
+        data[suffix] = contents
+    return data
+
+
+def _replace_state(path, data):
+    output = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with output:
+            output.write(data)
+        os.replace(output.name, path)
+    finally:
+        Path(output.name).unlink(missing_ok=True)
+
+
 def reset_expert_state(model, flags, cwd):
-    """Gives a serve about to start in `cwd` the expert cache state the run started with (EXPERT_STATE_RESET)."""
-    if EXPERT_STATE_RESET == "off":
-        return
-    if EXPERT_STATE_RESET != "auto":
-        saved, target = EXPERT_STATE_RESET.split("|")
-        shutil.copyfile(saved, target)
-        log("expert state: %s -> %s" % (saved, target))
-        return
+    """Freeze ranks and both CPU calibrations together before the first process can write any of them."""
     value = dict(flags).get("--expert-state")
-    if value == "off":
+    if EXPERT_STATE_RESET == "off" or value == "off":
         return
-    # The serve appends .expert-state to its model argument and resolves a relative path in its own cwd.
-    target = os.path.abspath(os.path.join(cwd, value or model + ".expert-state"))
-    key = os.path.normcase(target)
+    directory = Path(STATE_DIR or cwd)
+    target = Path(cwd, value or str(model) + ".expert-state").resolve()
+    source = target
+    if EXPERT_STATE_RESET != "auto":
+        saved, explicit = EXPERT_STATE_RESET.split("|")
+        if Path(explicit).resolve() != target:
+            raise ValueError("AB_EXPERT_STATE_RESET target does not match the server's expert-state path")
+        source = Path(saved).resolve()
+    key = os.path.normcase(str(target))
     if key not in _expert_state_snapshots:
-        snapshot = None
-        if os.path.exists(target):
-            snapshot = os.path.join(STATE_DIR or cwd, "expert-state-%d.snapshot" % len(_expert_state_snapshots))
-            shutil.copyfile(target, snapshot)
-        _expert_state_snapshots[key] = snapshot
-        log("expert state: %s %s" % (target, "kept as " + snapshot if snapshot
-                                     else "absent; every serve starts without one"))
-        return
-    snapshot = _expert_state_snapshots[key]
-    if snapshot is not None:
-        shutil.copyfile(snapshot, target)
-    elif os.path.exists(target):
-        os.remove(target)
+        bundle = {}
+        for suffix in _STATE_SUFFIXES:
+            # An explicit SAVED overrides ranks only. Rates are those of the actual server path.
+            path = Path(str(target) + suffix) if suffix else source
+            try:
+                contents = path.read_bytes()
+            except FileNotFoundError:
+                if not suffix and EXPERT_STATE_RESET != "auto":
+                    raise
+                bundle[suffix] = None
+                continue
+            digest = hashlib.sha256(contents).hexdigest()
+            snapshot = directory / ("expert-state-" + digest + ".snapshot")
+            if not snapshot.exists():
+                _replace_state(snapshot, contents)
+            bundle[suffix] = {"sha256": digest}
+        _expert_state_snapshots[key] = bundle
+    entry = _expert_state_snapshots[key]
+    data = _initial_files(directory, entry)
+    for suffix, contents in data.items():
+        path = Path(str(target) + suffix)
+        if contents is None:
+            path.unlink(missing_ok=True)
+        elif not path.exists() or path.read_bytes() != contents:
+            _replace_state(path, contents)
+    log("expert state: %s %s" % (target, json.dumps(entry, sort_keys=True)))
+    return key
 
 
 class Serve:
@@ -410,6 +459,9 @@ class Serve:
         self.env = {k: v for k, v in os.environ.items() if not k.upper().startswith("INFERNIX_TMP_")}
         self.env.update(env or {})
         self.proc = None
+
+    def before_launch(self):
+        """Resumable campaigns persist the initial files here, before Popen."""
 
     def wait_idle(self):
         """Until the card this serve runs on (its CUDA_VISIBLE_DEVICES and --device) is idle."""
@@ -421,7 +473,8 @@ class Serve:
         self.wait_idle()
         if os.path.exists(self.request_log):
             os.remove(self.request_log)
-        reset_expert_state(self.model, self.flags, os.path.dirname(self.request_log))
+        self.state_key = reset_expert_state(self.model, self.flags, os.path.dirname(self.request_log))
+        self.before_launch()
         args = [self.exe, self.model]
         for n, v in self.flags:
             args += [n] if v is None else [n, v]
@@ -1301,6 +1354,7 @@ def main():
     out_dir = args.out or os.path.join(OUT_ROOT, time.strftime("%Y%m%d-%H%M%S"))
     os.makedirs(out_dir, exist_ok=True)
     STATE_DIR = out_dir
+    _expert_state_snapshots.clear()
     _log_path = os.path.join(out_dir, "runner.log")
 
     bat_model, bat_flags = parse_bat(LAUNCH_BAT)

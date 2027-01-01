@@ -67,7 +67,7 @@ temperature other than 0 needs a `seed`. `warmup` (optional) replaces the first,
   `server_start` fields, and A and B must differ in each. The capacity that `--kv-capacity auto`
   picks can differ from start to start. It is not compared; the report lists it for each start.
 - Expert state is reset before each start as in the agentic runner (`AB_EXPERT_STATE_RESET`), so
-  the tool restores or removes `<model>.expert-state`.
+  the tool restores or removes the initial expert ranks and both CPU rate files before launching each arm.
 - A start is disturbed when other processes use more than `--max-other-cpu` percent of the CPU for
   two samples in a row. It is kept in the report and repeated at most `--retries` times.
 - `--lock FILE` (repeatable) is held for the run. `--yield-seconds` frees the locks between blocks.
