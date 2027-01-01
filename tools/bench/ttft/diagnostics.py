@@ -181,7 +181,8 @@ def _global_runtime_observations(events: Sequence[dict[str, Any]]) -> dict[str, 
                                  "engine_commit_output", "engine_maintenance", "total")),
             ("work_class_seconds", ("decode_host", "decode_device_wait", "prefill_host",
                                     "prefill_device_wait", "control_host", "control_device_wait")),
-            ("detail_subset_seconds", ("stats_publication",)),
+            ("units", ("prefill", "prefill_shared", "control")),
+            ("detail_subset_seconds", ("stats_publication", "stats_publication_wait", "stats_publication_copy")),
             ("detail_invocations", ("stats_publication",)),
         )
     }

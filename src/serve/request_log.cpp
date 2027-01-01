@@ -529,6 +529,7 @@ infernix::RuntimeHostWorkStats host_work_delta(const infernix::RuntimeHostWorkSt
                                                          current.stats_publication_invocations),
         .stats_publication_wait_ns = monotonic_delta(previous.stats_publication_wait_ns, current.stats_publication_wait_ns),
         .stats_publication_copy_ns = monotonic_delta(previous.stats_publication_copy_ns, current.stats_publication_copy_ns),
+        .prefill_shared_units = monotonic_delta(previous.prefill_shared_units, current.prefill_shared_units),
     };
 }
 
@@ -595,6 +596,7 @@ std::string format_server_start_json(
                                                           {"prefill_signature", load.prefill_signature},
                                                           {"fast_path_configuration", load.fast_path_configuration},
                                                           {"fast_paths", load.fast_paths},
+                                                          {"temporary_switches", load.temporary_switches},
                                                           {"bytes_read", load.artifact_bytes_read},
                                                           {"host_to_device_bytes", load.host_to_device_bytes},
                                                           {"peak_staging_bytes", load.peak_staging_bytes},
@@ -790,6 +792,7 @@ std::string format_request_done_json(const std::string& server_instance_id, std:
              {"model_finish_reason", outcome.model_finish_reason ? Json(finish_reason_name(*outcome.model_finish_reason))
                                                                  : Json(nullptr)},
              {"prompt_tokens", outcome.prompt_tokens},
+             {"prompt_ids_sha256", outcome.prompt_ids_sha256},
              {"completion_tokens", outcome.completion_tokens},
              {"generated_token_ids", outcome.generated_token_ids},
              {"computed_prefill_tokens", outcome.computed_prefill_tokens},
@@ -925,7 +928,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                  {"stats_publication_wait", nanoseconds_to_seconds(host.stats_publication_wait_ns)},
                  {"stats_publication_copy", nanoseconds_to_seconds(host.stats_publication_copy_ns)}}},
            {"detail_invocations", Json{{"stats_publication", host.stats_publication_invocations}}},
-           {"units", Json{{"prefill", host.prefill_units}, {"control", host.control_units}}},
+           {"units", Json{{"prefill", host.prefill_units}, {"prefill_shared", host.prefill_shared_units}, {"control", host.control_units}}},
            {"long_phases",
             Json{{"from_seconds", nanoseconds_to_seconds(infernix::RuntimeHostWorkStats::kLongPhaseNs)},
                  {"engine_boundary", long_phase_json(previous.host_work.long_boundary, current.host_work.long_boundary)},

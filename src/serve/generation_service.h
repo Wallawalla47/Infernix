@@ -92,6 +92,7 @@ struct GenerationOutcome {
     // (the room copy proposals from the prompt would have); unset without the log or a prompt
     // 4-gram. A hosted-tool response sums its generations' counts, each measured against its own prompt, and leaves
     // them unset when any generation of four or more tokens was unmeasured (combine_round_outcomes).
+    std::string prompt_ids_sha256;
     std::optional<std::uint64_t> output_4grams;
     std::optional<std::uint64_t> output_4grams_in_prompt;
     // Why a large re-prefill missed the prefix cache (prefix_miss.h).

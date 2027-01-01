@@ -1,5 +1,6 @@
 #include <charconv>
 #include "serve/generation_service.h"
+#include "models/digest.h"
 #include "serve/joined_threads.h"
 
 #include "serve/keep_awake.h"
@@ -924,6 +925,9 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.completion_tokens   = static_cast<int>(result.generated_token_ids.size());
     outcome.generated_token_ids = std::move(result.generated_token_ids);
     if (!options_.request_log_jsonl.empty()) {
+        const auto& ids = prepared.prompt_ids;
+        outcome.prompt_ids_sha256 = models::sha256_hex(models::sha256(
+            std::span(reinterpret_cast<const std::uint8_t*>(ids.data()), ids.size() * sizeof(TokenId))));
         if (const auto overlap = output_overlap(prepared.prompt_ids, outcome.generated_token_ids)) {
             outcome.output_4grams           = overlap->total;
             outcome.output_4grams_in_prompt = overlap->found;

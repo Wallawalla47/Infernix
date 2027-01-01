@@ -1191,6 +1191,8 @@ int main() {
                                .long_boundary = {.count = 3, .total_ns = 400'000'000, .max_ns = 250'000'000},
                                .long_program  = {.count = 1, .total_ns = 30'000'000, .max_ns = 30'000'000},
     };
+    throughput.previous.host_work.prefill_shared_units = 1;
+    throughput.current.host_work.prefill_shared_units = 2;
     throughput.previous.host_work.long_boundary = {.count = 1, .total_ns = 150'000'000, .max_ns = 150'000'000};
     throughput.previous.host_work.long_program  = {.count = 1, .total_ns = 30'000'000, .max_ns = 30'000'000};
     const std::string pretty_throughput = render_throughput(throughput).message;
@@ -1281,6 +1283,8 @@ int main() {
                          .get<double>() -
                      50.0) < 1.0e-12,
         "throughput Host work deltas or normalization are incorrect");
+    failures += check(throughput_json.at("host_work").at("units").at("prefill_shared") == 1,
+                      "only companion units in the interval");
     const auto& publication = throughput_json.at("host_work").at("detail_subset_seconds");
     failures += check(std::abs(publication.at("stats_publication_wait").get<double>() - 0.0001) < 1e-15 &&
                       std::abs(publication.at("stats_publication_copy").get<double>() - 0.00004) < 1e-15,

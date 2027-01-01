@@ -3673,6 +3673,14 @@ The JSONL `throughput.host_work` object is the aggregation authority: the Engine
 wall-time segment once, independent of batch size. `elapsed_seconds` contains the same five
 mutually exclusive Host phases and their `total`; `device_wait_seconds` is separate.
 `work_class_seconds` splits Host and Device-wait time into decode, prefill, and control classes.
+For benchmark comparisons, `server_start.artifact.temporary_switches` records the engine's
+temporary switch profile. The completed request's `result.prompt_ids_sha256` identifies the
+prepared input token sequence (little-endian 32-bit IDs). Equal sequences can be linked across logs.
+
+In server-wide `host_work.units`, `prefill_shared` counts companion units already included in
+`prefill`. TTFT sums these counters and publication timings over intervals, reporting null when
+any interval omits the field.
+
 The `stats_publication` entry in `detail_subset_seconds` includes preparing the snapshot, waiting
 for the publication lock and copying the snapshot. The `stats_publication_wait` and
 `stats_publication_copy` entries break out the last two costs. These durations are already
