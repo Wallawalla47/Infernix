@@ -84,6 +84,26 @@ def _fp32_words(multipliers: torch.Tensor, experts: int) -> torch.Tensor:
     return multipliers.detach().contiguous().cpu()
 
 
+def nvfp4_expert_records(
+    gate: torch.Tensor, gate_scales: torch.Tensor,
+    up: torch.Tensor, up_scales: torch.Tensor,
+    down: torch.Tensor, down_scales: torch.Tensor,
+    geometry: ExpertBankGeometry,
+) -> torch.Tensor:
+    """Pack unpacked E2M1 nibbles and E4M3 scales into padded records on the caller's device.
+
+    Both the checkpoint importer and the BF16 converter use this layout. Keep the
+    matrix multipliers separate so a converter can append their plane after streaming records.
+    """
+    e, h, i = geometry.experts, geometry.hidden, geometry.intermediate
+    gate_up = torch.stack((gate, up), dim=2).reshape(e, 2 * i, h)
+    scales = torch.stack((gate_scales, up_scales), dim=2).reshape(e, 2 * i, h // 16)
+    records = torch.cat((_units(gate_up, scales), _units(down, down_scales)), dim=1)
+    if geometry.record_bytes != geometry.record_stride:
+        records = torch.nn.functional.pad(records, (0, geometry.record_stride - geometry.record_bytes))
+    return records
+
+
 def encode_nvfp4_expert_bank(
     gate_codes: torch.Tensor,
     gate_scales: torch.Tensor,
@@ -114,17 +134,10 @@ def encode_nvfp4_expert_bank(
         _check_scales(scales, label)
     mult = _fp32_words(multipliers, e)
 
-    gate_up_codes = torch.stack((_unpack_nibbles(gc), _unpack_nibbles(uc)), dim=2).reshape(e, 2 * i, h)
-    gate_up_scales = torch.stack((gs, us), dim=2).reshape(e, 2 * i, h // 16)
-    records = torch.cat(
-        (_units(gate_up_codes, gate_up_scales), _units(_unpack_nibbles(dc), ds)), dim=1
+    records = nvfp4_expert_records(
+        _unpack_nibbles(gc), gs, _unpack_nibbles(uc), us, _unpack_nibbles(dc), ds, geometry
     )
-    payload = bytearray(geometry.payload_bytes)
-    view = torch.frombuffer(payload, dtype=torch.uint8)
-    stride = geometry.record_stride
-    view[: e * stride].view(e, stride)[:, : geometry.record_bytes] = records
-    payload[geometry.multiplier_offset :] = mult.numpy().tobytes()
-    return bytes(payload)
+    return records.numpy().tobytes() + mult.numpy().tobytes()
 
 
 def decode_nvfp4_expert_bank_words(

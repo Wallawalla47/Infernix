@@ -404,8 +404,8 @@ struct EngineOptions {
     // refuse it.
     bool q8_weights                    = false;
     // --weights (Mistral 5, Qwen4-35B-A3B): which dense matrices the load converts to Q8 (DenseWeights). On Qwen4-35B-A3B
-    // Dense8 is approximate and opt-in: the matrices a Dense8 artifact stores in Q8 and the attention input projections
-    // (models/qwen4/load.cpp dense8_objects), for artifacts whose dense layers are BF16. The lossless route refuses it.
+    // Automatic follows the artifact default (exact unless it selects Dense8). Dense8 converts the large projections
+    // and head of BF16-dense artifacts to Q8. Lossless resolves Automatic to exact and refuses explicit Dense8.
     DenseWeights dense_weights         = DenseWeights::Automatic;
     // Explicit only with reference. The pinned SM120 fork uses BF16
     // expert inputs. The declared Blackwell arithmetic uses MXFP8.

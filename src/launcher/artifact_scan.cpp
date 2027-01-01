@@ -592,6 +592,7 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
     model.vocab_size     = json_or<std::uint64_t>(text, "vocab_size", 0);
     if (text.contains("num_experts")) { model.num_experts = json_or<std::uint64_t>(text, "num_experts", 0); }
     if (model.model_type == "qwen4_moe_text") {
+        model.dense8_default = json_or<std::string>(text, "dense_weights_default", "") == "dense8";
         // The Gated DeltaNet projections stand for the dense layers, as for the Engine (TextConfig::dense_format).
         const Json bindings = directory.value("bindings", Json::object());
         std::string object;

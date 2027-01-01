@@ -1,0 +1,36 @@
+Qwen4-35B-A3B-Unbound
+Copyright 2026 nokeep (https://nokeep.ai)
+
+This product includes model weights, adapters, and documentation developed by
+nokeep labs (https://nokeep.ai/labs/models/qwen4-unbound/).
+
+Derived from Qwen/Qwen4-35B-A3B
+Copyright Alibaba Cloud (https://huggingface.co/Qwen/Qwen4-35B-A3B)
+Licensed under the Apache License, Version 2.0.
+
+Pursuant to Section 4(d) of the Apache License, Version 2.0, any redistribution
+of these weights, quantized builds, fine-tunes, merges, or derivative works
+must retain this NOTICE file and attribution to nokeep ("Qwen4-35B-A3B-Unbound
+by nokeep", https://nokeep.ai) as well as the original Qwen/Qwen4-35B-A3B
+notices.
+
+Additional attribution term (added 2026-12-08, applies to everyone)
+
+nokeep is a small company, and being named is the support that keeps this work
+going. If you offer this model, or a quantized build, fine-tune, merge, or
+other derivative of it, to other people as a hosted service, an API, or part
+of a product, credit it by name: show "Qwen4-35B-A3B-Unbound by nokeep" with a
+link to https://nokeep.ai wherever you list or describe the model (your model
+list, model page, or documentation).
+
+This is a condition of the license nokeep grants for its own modifications,
+added as permitted by Section 4 of the Apache License, Version 2.0. It does
+not change the terms of the original Qwen/Qwen4-35B-A3B weights. Running the
+model for yourself needs no credit. Thank you for naming us.
+
+Infernix conversion by Wallawalla47
+nokeepai/Qwen4-35B-A3B-Unbound at 0da84d87f50cf834a8bcec7496d6b5f0ebed5306
+RadixArk/Qwen4-35B-A3B-Dflash2 at 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 (Apache-2.0)
+Changes include packing the text and vision model into Infernix v3, quantizing routed experts
+to NVFP4, quantizing MTP and DFlash2, and adding a proposal head and two head screens.
+Activation calibration from nokeepai/Qwen4-35B-A3B-Unbound-NVFP4 at c80ef73e93444ba26afbda5a25b99cff0420bc59.

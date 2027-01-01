@@ -130,6 +130,53 @@ int main() {
             }
         }
     }
+    // A load-time Dense8 default affects the dense matrices alone, including on the reproducible route.
+    {
+        artifact::Directory directory;
+        auto& config = directory.components["text"].config;
+        config = text_config();
+        const auto check = [&](DenseWeights request, bool lossless, std::optional<DenseWeights> expected) {
+            try {
+                const auto resolved = resolve_dense_weights(directory, request, lossless);
+                if (resolved == expected && resolve_dense_weights(directory, resolved, lossless) == resolved) { return; }
+            } catch (const std::exception&) {
+                if (!expected) { return; }
+            }
+            std::fprintf(stderr, "FAIL Qwen4 dense weights selection, request %d, lossless %d\n", int(request), int(lossless));
+            ++failures;
+        };
+        check(DenseWeights::Automatic, false, DenseWeights::Automatic);
+        check(DenseWeights::Dense8, false, std::nullopt);
+        config["model_type"] = "qwen4_moe_text";
+        config["architectures"] = {"Qwen4MoeForCausalLM"};
+        check(DenseWeights::Automatic, false, DenseWeights::Automatic);
+        check(DenseWeights::Dense8, false, DenseWeights::Dense8);
+        config["dense_weights_default"] = "dense8";
+        auto& table = config["ngram_table"];
+        const auto rows = table["rows"].get<std::uint64_t>();
+        const std::uint64_t per_block = 4096 / 40, blocks = (rows + per_block - 1) / per_block;
+        table.update({{"format", "bf16_p12"}, {"row_bytes", 40}, {"rows_per_block", per_block},
+                      {"blocks", blocks}, {"file_bytes", 4096 * (blocks + 1)}});
+        check(DenseWeights::Automatic, false, DenseWeights::Dense8);
+        check(DenseWeights::Automatic, true, DenseWeights::Exact);
+        check(DenseWeights::Exact, false, DenseWeights::Exact);
+        check(DenseWeights::Dense8, false, DenseWeights::Dense8);
+        check(DenseWeights::Dense8, true, std::nullopt);
+        check(DenseWeights::Mixed8, false, std::nullopt);
+        const auto parsed = parse_config(directory, {}).text;
+        if (!parsed.moe.a16_experts || parsed.ple.table.format != NgramRowFormat::Bf16P12) {
+            std::fprintf(stderr, "FAIL native Qwen4-35B-A3B P12 table or expert activation mode\n");
+            ++failures;
+        }
+        table["row_bytes"] = 32;
+        try {
+            (void)parse_config(directory, {});
+            std::fprintf(stderr, "FAIL accepted inconsistent P12 geometry\n");
+            ++failures;
+        } catch (const std::exception&) {}
+        config["dense_weights_default"] = "dense4";
+        check(DenseWeights::Automatic, false, std::nullopt);
+    }
     // RX-520: every character of the n-gram table's volume_id must be a hexadecimal digit, in both positions of a byte
     // (a pair such as "0z" was read as 0), and a valid id decodes to its bytes.
     for (const char* id : {"0z0102030405060708090a0b0c0d0e0f", "00010203040506070809a_0b0c0d0e0f", "000102030405060708090a0b0c0d0e0g",

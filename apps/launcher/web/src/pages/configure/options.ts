@@ -136,24 +136,30 @@ const MODEL_CHOICES: Record<string, Record<string, SelectText>> = {
   qwen4_moe_text: {
     "--weights": {
       label: "Dense layers",
-      help: "The precision of the layers beside the routed experts (attention, Gated DeltaNet, the shared expert, hyper-connections, output head). As released (the default) keeps their 16 bits. Dense8 runs a Dense8 version of this model: the same file, those layers converted to 8 bits while it loads.",
-      usage: "Leave as released for the closest answers to Qwen's model. Choose Dense8 for faster replies and more free VRAM, slightly less exact. The experts keep their precision either way. The lossless route takes the released weights only.",
-      // As released is the unset item; a saved --weights exact is shown as it is.
-      options: [{ value: "dense8", label: "Dense8 version (8-bit, faster)" }],
-      unsetLabel: "As released, 16-bit (default)",
+      help: "Exact keeps the stored BF16 dense weights. Dense8 converts the large dense projections and output head to 8 bits at load to save VRAM.",
+      usage: "Dense8 can change the output. Routed experts keep their stored precision. Lossless requires Exact.",
+      options: [
+        { value: "exact", label: "Exact · keep BF16" },
+        { value: "dense8", label: "Dense8 · convert to 8 bits" },
+      ],
+      unsetLabel: "Automatic · Exact",
     },
   },
 };
 
 /** The control as a model takes it. */
-export function controlFor(control: Control, modelType: string): Control {
+export function controlFor(control: Control, modelType: string, defaultWeights?: string): Control {
   const own =
     control.kind === "number" || control.kind === "auto"
       ? MODEL_LIMITS[modelType]?.[control.flag]
       : control.kind === "select"
         ? MODEL_CHOICES[modelType]?.[control.flag]
         : undefined;
-  return own ? ({ ...control, ...own } as Control) : control;
+  const result = own ? ({ ...control, ...own } as Control) : control;
+  if (modelType === "qwen4_moe_text" && result.kind === "select" && result.flag === "--weights" && defaultWeights === "dense8") {
+    return { ...result, unsetLabel: "Automatic · Dense8, or exact for lossless" };
+  }
+  return result;
 }
 
 const CONTEXT: FormSection = {

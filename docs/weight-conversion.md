@@ -9,6 +9,9 @@ logical bindings and frontend resources.
 
 Run the commands below from the repository root.
 
+For Qwen4-35B-A3B BF16 sources such as nokeep's Unbound v2.0, see the
+[NVFP4 and block FP8 recipes](qwen4-35b-a3b.md#unbound-v20). Both retain BF16 dense weights for the load-time choice.
+
 ## Upgrade an existing v2 artifact
 
 The offline upgrade tool supports the official Qwen3.6/3.8-27B groupwise-int and NVFP4 artifacts,

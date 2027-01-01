@@ -258,7 +258,7 @@ def main(argv=None):
         "--ngram-reuse",
         type=Path,
         help="Qwen4: bind the artifact to this existing volume of the same checkpoint instead of writing one; "
-        "a BF16 volume (tools.flash_next.ngram_bf16) binds the unquantized table, checked against the checkpoint's",
+        "supports BF16 P12 for BF16 tables, checked against the checkpoint by sampling rows",
     )
     parser.add_argument(
         "--gguf",
@@ -484,11 +484,8 @@ def main(argv=None):
             ngram_format = None
             if args.ngram_reuse is not None:
                 ngram_format = qwen4.ngram_volume_format(base, args.ngram_reuse)
-                if ngram_format == "bf16_p12":
-                    raise ValueError("a BF16 P12 volume replaces a table at run time only (--ngram-volume); bind "
-                                     "the BF16 volume it was packed from")
             if gguf_store is not None:
-                if ngram_format == "bf16":
+                if ngram_format in ("bf16", "bf16_p12"):
                     raise ValueError("a GGUF import binds its own IQ4_NL or Q8_0 volume; give it a BF16 volume at "
                                      "run time with --ngram-volume")
                 from . import qwen4_gguf

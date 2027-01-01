@@ -383,6 +383,9 @@ struct Config {
     std::optional<qwen3_5::VisionConfig> vision;
 };
 
+// Resolve before planning or reusing a Model. A dense8 default applies to ordinary and reproducible
+// starts, but lossless always computes the artifact's own weights.
+[[nodiscard]] DenseWeights resolve_dense_weights(const artifact::Directory& directory, DenseWeights requested, bool lossless);
 [[nodiscard]] Config parse_config(const artifact::Directory& directory, const LoadOptions& options);
 
 // The DFlash2 drafter of `directory`, checked against the target's text config: a companion artifact (a directory

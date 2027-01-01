@@ -861,6 +861,44 @@ def qwen3_8_flash_next_nvfp4_qad_dense8(model, recipe, sources):
         _assign(recipe, name, Q8)
 
 
+def qwen4_35b_a3b_bf16_to_nvfp4(model, recipe, sources):
+    """Fit NVFP4 to BF16 experts. Take only the optional A4 input scales from the matching NVFP4 export."""
+    from .expert_banks import calibrated_nvfp4_mse_expert_bank
+    from .qwen4 import add_expert_calibration
+
+    banks = _qwen4_bf16_banks(model)
+    for bank in banks:
+        recipe.add_parameter(add_expert_calibration(model, bank, sources["calibration"]))
+        recipe.assign(bank.name, format="nvfp4_mul", layout="nvfp4_expert_rg16_v1",
+                      method=calibrated_nvfp4_mse_expert_bank, activation_policy="AllowA4")
+        recipe.group(bank.name, shape=bank.shape)
+    model.config.update(expert_a4_activations="optional", dense_weights_default="dense8")
+    _qwen4_35b_drafters(model, recipe)
+
+
+def qwen4_35b_a3b_bf16_to_fp8(model, recipe, sources):
+    """Fit 128 x 128 block FP8 experts to BF16. Keep dense weights exact by default."""
+    from .expert_banks import fp8_mse_expert_bank
+
+    for bank in _qwen4_bf16_banks(model):
+        recipe.assign(bank.name, format="fp8_e4m3fn_b128", layout="fp8_expert_b128_v1",
+                      method=fp8_mse_expert_bank, activation_policy="A16Only")
+        recipe.group(bank.name, shape=bank.shape)
+    _qwen4_35b_drafters(model, recipe)
+
+
+def _qwen4_bf16_banks(model):
+    from .expert_banks import FusedBf16Bank
+
+    if model.config.get("architectures") != ["Qwen4MoeForCausalLM"]:
+        raise ValueError("this recipe requires Qwen4MoeForCausalLM")
+    banks = [p for p in model.parameters.values() if p.name.startswith("text/layers/") and p.name.endswith("/moe/experts")]
+    if not banks or len(banks) != model.config["num_hidden_layers"] or not all(
+            isinstance(bank.source, FusedBf16Bank) for bank in banks):
+        raise ValueError("this recipe requires fused BF16 routed experts in every layer")
+    return banks
+
+
 def qwen4_35b_a3b_nvfp4(model, recipe, sources):
     """RadixArk/Qwen4-35B-A3B-NVFP4 (docs/maintainer/qwen4_35b_a3b-design.md §6.1), bit-exact: Qwen4-35B-A3B's
     routed experts in ModelOpt NVFP4 (post-training quantized, calibrated static input scales) imported as
@@ -924,6 +962,10 @@ def qwen4_35b_a3b_fp8(model, recipe, sources):
         recipe.assign(name, format="fp8_e4m3fn_b128", layout="fp8_expert_b128_v1", method=import_fp8_expert_bank,
                       activation_policy="A16Only")
         recipe.group(name, shape=model.parameters[name].shape)
+    _qwen4_35b_drafters(model, recipe)
+
+
+def _qwen4_35b_drafters(model, recipe):
     _flash_next_drafter(model, recipe)
     if "dflash2" in model.components:
         _dflash_drafters(model, recipe)
@@ -1234,6 +1276,8 @@ RECIPES = {
     "qwen4_35b_a3b_nvfp4": qwen4_35b_a3b_nvfp4,
     "qwen4_35b_a3b_nvfp4_dense8": qwen4_35b_a3b_nvfp4_dense8,
     "qwen4_35b_a3b_fp8": qwen4_35b_a3b_fp8,
+    "qwen4_35b_a3b_bf16_to_fp8": qwen4_35b_a3b_bf16_to_fp8,
+    "qwen4_35b_a3b_bf16_to_nvfp4": qwen4_35b_a3b_bf16_to_nvfp4,
     "qwen3_8_27b_dspine_q8": qwen3_8_27b_dspine_q8,
     "qwen3_8_27b_dspine_nvfp4_mlp": qwen3_8_27b_dspine_nvfp4_mlp,
     "qwen3_8_27b_dspine_nvfp4": qwen3_8_27b_dspine_nvfp4,

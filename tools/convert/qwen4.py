@@ -25,7 +25,7 @@ from tools.artifact.codecs.fp8_b128 import encode_expert as encode_fp8_expert
 from tools.artifact.layouts import fp8_expert_geometry
 from tools.flash_next.ngram import NgramConfig, head_tables, layer_multipliers
 
-from .expert_banks import ExpertBankSource
+from .expert_banks import ExpertBankSource, FusedBf16Bank
 from .methods import PrepareRequest, PreparedMethod
 from .model import Model, Parameter
 from .qwen3_5 import _Builder, _f32, _fixed, _positive, _rope_source, vision_config
@@ -488,6 +488,13 @@ class _Qwen4Builder(_Builder):
             self.group(*gate_up)
             self.group(*downs)
             return
+        # BF16 exports fuse matrices across experts (gate rows then up rows within each expert).
+        if store.has(sp + "experts.gate_up_proj"):
+            if shared_bank:
+                raise ValueError(f"{sp}shared_expert: a BF16 routed bank needs a dense shared expert")
+            bank = FusedBf16Bank((e, h, ir), f"{store.path}:{sp}experts", store, sp + "experts.")
+            self.model.add(Parameter(p + "experts", (e, h, ir), bank, None, (ffn_input,), "nvfp4_mul", residency="text"))
+            return
         # Qwen's official FP8 export: block-FP8 experts, imported verbatim and run W8A16 (design §19.3.25).
         if not store.has(sp + "experts.0.gate_proj.weight_packed") and \
                 store.describe(sp + "experts.0.gate_proj.weight").dtype == "F8_E4M3":
@@ -594,7 +601,8 @@ class NgramTable:
     table's ``nvfp4_scale``. Value = e2m1(code) * e4m3fn(scale) * multiplier.
     """
 
-    def __init__(self, store: SafetensorsSource, prefix: str, config: dict, rows: int, *, keep_bf16: bool = False):
+    def __init__(self, store: SafetensorsSource, prefix: str, config: dict, rows: int, *,
+                 keep_bf16: bool = False, p12: bool = False):
         self.store = store
         self.prefix = prefix + "ple.ple_embedding.ngram_embedding."
         width = config["ple_embed_dim"] // ((config["ngram_size"] - 1) * config["heads_per_ngram"])
@@ -618,13 +626,18 @@ class NgramTable:
             raise ValueError("n-gram shards mix dtypes")
         self.bf16 = dtypes == {"BF16"}
         self.nvfp4 = dtypes == {"U8"}
-        if keep_bf16 and not self.bf16:
+        if (keep_bf16 or p12) and not self.bf16:
             raise ValueError("a BF16 n-gram volume needs the checkpoint's BF16 table (this one is quantized)")
-        self.keep_bf16 = keep_bf16
+        self.keep_bf16 = keep_bf16 or p12
+        self.p12 = p12
         self.rows = sum(count for _, count in self.shards)
         self.width = width
         # BF16 words, one E4M3FN byte per element, or NVFP4 codes then block scales.
-        if keep_bf16:
+        if p12:
+            if width > 255:
+                raise ValueError("BF16 P12 escape column must fit a byte")
+            self.row_bytes = width + width // 2 + 16
+        elif keep_bf16:
             self.row_bytes = 2 * width
         elif self.nvfp4:
             self.row_bytes = width // 2 + width // 16
@@ -639,6 +652,8 @@ class NgramTable:
     def volume_format(self) -> str:
         """The artifact's ``ngram_table.format`` of the rows :meth:`codes` returns."""
 
+        if self.p12:
+            return "bf16_p12"
         return "bf16" if self.keep_bf16 else "nvfp4" if self.nvfp4 else "fp8_e4m3fn"
 
     def nvfp4_scale(self) -> torch.Tensor:
@@ -713,6 +728,11 @@ class NgramTable:
             # The words are the model's input as stored: refuse a BF16 NaN or infinity.
             if bool(((values.contiguous().view(torch.int16) & 0x7F80) == 0x7F80).any()):
                 raise ValueError(f"{name}: the BF16 n-gram table holds a nonfinite value in rows [{begin},{end})")
+            if self.p12:
+                from tools.flash_next.ngram_p12 import pack_rows
+
+                words = values.contiguous().view(torch.uint16).reshape(end - begin, self.width)
+                return torch.from_numpy(pack_rows(words.numpy(), self.width, begin))
             return values.contiguous().view(torch.uint8).reshape(end - begin, self.row_bytes)
         if not self.bf16:
             words = values.view(torch.uint8)
@@ -755,6 +775,15 @@ def qwen4_resource_overrides(root: Path, overrides: Mapping[str, str | Path] | N
     return result
 
 
+def add_expert_calibration(model: Model, bank: Parameter, calibration: SafetensorsSource) -> str:
+    """Bind the matching ModelOpt export's input scales independently of its expert weights."""
+    name = bank.name.removesuffix("experts") + "expert_input_scales"
+    count = bank.shape[0]
+    source = _expert_input_scales(calibration, bank.source.prefix, count)
+    model.add(Parameter(name, (count, 3), source, None, (), "fp32", residency="text"))
+    return name
+
+
 def build_model(
     base: SafetensorsSource,
     *,
@@ -766,7 +795,7 @@ def build_model(
     """The logical model. The n-gram table binds as the checkpoint's own rows: FP8 rows with their
     per-tensor scale (an FP8 or BF16 table, ``ngram_format`` "fp8_e4m3fn"), or an NVFP4 table's rows
     with its FP32 multiplier ("nvfp4"); "bf16" binds a BF16 table's unquantized rows instead (a BF16
-    volume, ``--ngram-reuse``). None selects the checkpoint's own format.
+    volume, ``--ngram-reuse``). Use "bf16_p12" for losslessly packed BF16 rows.
 
     ``dflash2`` bundles a DFlash2 drafter (``drafter``, its checkpoint) in the artifact beside the MTP drafter: it
     reads the model's token embedding and its output or proposal head, as a companion does (an engine binds only the
@@ -782,11 +811,11 @@ def build_model(
     (ple_layer,) = config["ple_layer_ids"]
     ple_prefix = f"{text_prefix}layers.{ple_layer - 1}."
     rows = _check_ngram_buffers(base, ple_prefix, config, 0)
-    table = NgramTable(base, ple_prefix, config, rows)
+    table = NgramTable(base, ple_prefix, config, rows, p12=ngram_format == "bf16_p12")
     own = table.volume_format
     if ngram_format is None:
         ngram_format = own
-    allowed = ("nvfp4",) if table.nvfp4 else ("fp8_e4m3fn", "bf16")
+    allowed = (own,) if own in ("nvfp4", "bf16_p12") else ("fp8_e4m3fn", "bf16")
     if ngram_format not in allowed:
         raise ValueError(f"n-gram table format {ngram_format!r}: this checkpoint's {own} table binds as {allowed}")
     config["ngram_table"] = {
@@ -953,7 +982,8 @@ def ngram_table(base: SafetensorsSource, config: dict) -> NgramTable:
 
     text_prefix = "model.language_model." if "text_config" in base.config else "model."
     (ple_layer,) = config["ple_layer_ids"]
-    return NgramTable(base, f"{text_prefix}layers.{ple_layer - 1}.", config, config["ngram_table"]["rows"])
+    return NgramTable(base, f"{text_prefix}layers.{ple_layer - 1}.", config, config["ngram_table"]["rows"],
+                      p12=config["ngram_table"]["format"] == "bf16_p12")
 
 
 # ---------------------------------------------------------------------------- n-gram volume
@@ -1127,7 +1157,7 @@ def read_ngram_volume_id(table: NgramTable, path: Path, *, bf16: bool = False) -
 
 
 def write_ngram_volume(table: NgramTable, path: Path, volume_id: bytes, *, progress=None) -> dict:
-    """Write the FP8 n-gram rows, 25 per 4 KiB block and never straddling one (design §12.2).
+    """Write the table's rows in 4 KiB blocks, never straddling one (design §12.2).
 
     Row ``r`` lives at ``header_bytes + (r // rows_per_block) * 4096 + (r % rows_per_block) * row_bytes``;
     each block's tail is zero. The codes are the table's words (NgramTable: the checkpoint's FP8 words

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <string>
 
 namespace infernix::models::qwen4 {
@@ -98,6 +99,12 @@ NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::ui
         out.format = NgramRowFormat::Q8_0;
         if (head_width % 32) { throw ArtifactError("a Q8_0 n-gram row must be whole 32-element blocks"); }
         head_width = head_width / 32 * 34;
+    } else if (value.at("format") == "bf16_p12") {
+        if (head_width % 2 || head_width > 255) {
+            throw ArtifactError("a BF16 P12 n-gram row needs an even width up to 254");
+        }
+        out.format = NgramRowFormat::Bf16P12;
+        head_width += head_width / 2 + 16;
     } else if (value.at("format") == "bf16") {
         // The unquantized table's BF16 words (an exact conversion bound to a BF16 volume).
         out.format = NgramRowFormat::Bf16;
@@ -108,7 +115,7 @@ NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::ui
         if (head_width % 16) { throw ArtifactError("an NVFP4 n-gram row must be whole 16-element blocks"); }
         head_width = head_width / 2 + head_width / 16;
     } else {
-        throw ArtifactError("n-gram table must hold FP8 E4M3FN, IQ4_NL, BF16, NVFP4 or Q8_0 rows");
+        throw ArtifactError("n-gram table must hold FP8 E4M3FN, IQ4_NL, BF16, BF16 P12, NVFP4 or Q8_0 rows");
     }
     out.rows           = wide(value, "rows");
     out.row_bytes      = dimension(value, "row_bytes");
@@ -143,6 +150,14 @@ NgramTableConfig ngram_table(const Json& value, std::uint64_t hash_rows, std::ui
     return out;
 }
 
+bool dense8_default(const Json& value) {
+    if (!value.contains("dense_weights_default")) { return false; }
+    if (value.at("model_type") != "qwen4_moe_text" || value.at("dense_weights_default") != "dense8") {
+        throw ArtifactError("dense_weights_default requires Qwen4-35B-A3B and the value dense8");
+    }
+    return true;
+}
+
 TextConfig text(const Json& value) {
     require_members(
         value,
@@ -157,7 +172,7 @@ TextConfig text(const Json& value) {
          "ple_embed_dim", "ple_conv_kernel_size", "ngram_size", "heads_per_ngram",
          "ngram_vocab_size_base", "make_ngram_vocab_size_divisible_by", "seed",
          "split_ngram_parts", "eos_token_id", "ngram_table"},
-        {"gdn_output_order", "gdn_a", "expert_a4_activations"}, "text config");
+        {"gdn_output_order", "gdn_a", "expert_a4_activations", "dense_weights_default"}, "text config");
     const auto& names = value.at("architectures");
     if (!names.is_array() || names.size() != 1) {
         throw ArtifactError("architectures must name one implementation");
@@ -167,6 +182,7 @@ TextConfig text(const Json& value) {
         Architecture::Qwen4) {
         throw ArtifactError("text component is not Qwen4");
     }
+    (void)dense8_default(value);
     if (value.at("tie_word_embeddings") != false || value.at("norm_topk_prob") != true) {
         throw ArtifactError("Qwen4 requires untied embeddings and normalized top-k weights");
     }
@@ -278,6 +294,25 @@ TextConfig text(const Json& value) {
 }
 
 } // namespace
+
+DenseWeights resolve_dense_weights(const artifact::Directory& directory, DenseWeights requested, bool lossless) {
+    const auto& value = directory.component("text").config;
+    const bool dense8 = dense8_default(value);
+    if (requested == DenseWeights::Automatic) {
+        if (!dense8) { return requested; }
+        return lossless ? DenseWeights::Exact : DenseWeights::Dense8;
+    }
+    if (value.at("model_type") != "qwen4_moe_text") {
+        throw std::invalid_argument("--weights requires Mistral 5 or Qwen4-35B-A3B");
+    }
+    if (requested != DenseWeights::Dense8 && requested != DenseWeights::Exact) {
+        throw std::invalid_argument("Qwen4 --weights takes dense8 or exact (as stored), mixed8 is for Mistral 5");
+    }
+    if (lossless && requested == DenseWeights::Dense8) {
+        throw std::invalid_argument("the lossless route computes the artifact's own weights: leave --weights dense8 out");
+    }
+    return requested;
+}
 
 Config parse_config(const artifact::Directory& directory, const LoadOptions& options) {
     try {

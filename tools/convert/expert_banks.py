@@ -1,11 +1,12 @@
-"""Exact NVFP4 routed-expert banks shared by the Qwen3.5 and Qwen4 adapters.
+"""NVFP4 routed-expert banks shared by the Qwen3.5 and Qwen4 adapters.
 
 A bank ``[experts, hidden, intermediate]`` imports each expert's gate, up and down NVFP4 matrices
 bit-exactly into ``nvfp4_expert_rg16_v1`` records (design docs/maintainer/qwen3_8-flash-next-design.md
 §6.2). The sources are ModelOpt exports (``weight``, ``weight_scale``, ``weight_scale_2`` and, for a
 W4A4 bank, ``input_scale``) or weight-only compressed-tensors exports (``weight_packed``,
 ``weight_global_scale``). A *single* bank is one gated expert stored as a one-record bank: a
-Qwen3.5 shared expert, which the routed-expert kernels run as a resident job.
+Qwen3.5 shared expert, which the routed-expert kernels run as a resident job. Fused BF16
+sources are converted separately to NVFP4 or block FP8.
 """
 
 from __future__ import annotations
@@ -14,10 +15,11 @@ from dataclasses import dataclass
 
 import torch
 
-from tools.artifact.codecs.nvfp4_expert import encode_nvfp4_expert_bank
-from tools.artifact.layouts import expert_bank_geometry
+from tools.artifact.codecs.nvfp4_expert import encode_nvfp4_expert_bank, nvfp4_expert_records
+from tools.artifact.layouts import expert_bank_geometry, fp8_expert_geometry
 
 from .methods import PrepareRequest, PreparedMethod
+from .quantization.bf16_experts import quantize_fp8_b128_mse, quantize_nvfp4_mul_mse
 from .sources.modelopt import nvfp4_matrix_words, nvfp4_packed_matrix_words
 from .sources.safetensors import SafetensorsSource
 
@@ -72,6 +74,88 @@ def weight_only_bank(source) -> bool:
 
 
 _BANK_CHUNK = 32  # experts encoded per step; bounds conversion memory at ~0.4 GB (Qwen4 records)
+
+
+@dataclass(frozen=True, slots=True)
+class FusedBf16Bank:
+    """Gate/up and down matrices stored across all experts. Each role gets its own multiplier."""
+
+    shape: tuple[int, int, int]
+    label: str
+    store: SafetensorsSource
+    prefix: str
+    read_encoded: object = None
+    weight_divisor: object = None
+    input_divisor: object = None
+    input_scale: object = None
+
+    def validate(self):
+        e, h, i = self.shape
+        for name, shape in (("gate_up_proj", (e, 2 * i, h)), ("down_proj", (e, h, i))):
+            info = self.store.describe(self.prefix + name)
+            if info.shape != shape or info.dtype != "BF16":
+                raise ValueError(f"{self.prefix}{name}: expected BF16 {shape}, got {info.dtype} {info.shape}")
+
+    def values(self, begin=0, end=None):
+        raise ValueError(f"{self.label}: a fused expert bank requires an expert-bank quantizer")
+
+
+def calibrated_nvfp4_mse_expert_bank(request: PrepareRequest) -> PreparedMethod:
+    """The recipe binds a separate per-expert activation calibration in gate/up/down order."""
+    if request.target.format != "nvfp4_mul" or request.target.layout != "nvfp4_expert_rg16_v1":
+        raise ValueError("calibrated NVFP4 requires nvfp4_mul in nvfp4_expert_rg16_v1")
+    return _quantize_bank(request, calibrated=True)
+
+
+def fp8_mse_expert_bank(request: PrepareRequest) -> PreparedMethod:
+    """Stream BF16 fused experts into block-scaled E4M3FN records."""
+    if request.target.format != "fp8_e4m3fn_b128" or request.target.layout != "fp8_expert_b128_v1":
+        raise ValueError("FP8 expert MSE requires fp8_e4m3fn_b128 in fp8_expert_b128_v1")
+    return _quantize_bank(request)
+
+
+def _quantize_bank(request: PrepareRequest, *, calibrated: bool = False) -> PreparedMethod:
+    if request.parameters or len(request.inputs) != 1 or not isinstance(request.inputs[0].source, FusedBf16Bank):
+        raise ValueError("expert quantization requires one fused BF16 bank and no numerical parameters")
+    policy = "AllowA4" if calibrated else "A16Only"
+    if any(request.policies[key] != policy for key in request.inputs[0].uses):
+        raise ValueError(f"this fused BF16 bank needs {policy}")
+    source = request.inputs[0].source
+    request.require_input_shape(request.target.shape)
+    source.validate()
+    experts, h, i = source.shape
+    nvfp4 = request.target.format == "nvfp4_mul"
+    geometry = (expert_bank_geometry(request.target.format, source.shape) if nvfp4 else
+                fp8_expert_geometry(request.target.format, source.shape))
+    chunk = max(1, (128 << 20) // (6 * h * i))  # at most 128 MiB BF16 input, not the whole 5 GB layer
+
+    def produce(output):
+        plane = torch.empty((experts, 3), dtype=torch.float32) if nvfp4 else None
+        for first in range(0, experts, chunk):
+            end = min(first + chunk, experts)
+            count = end - first
+            gu = source.store.read_flat(source.prefix + "gate_up_proj", first * 2 * h * i, end * 2 * h * i)
+            gu = gu.view(2 * count, i, h).to(request.device)
+            down = source.store.read_flat(source.prefix + "down_proj", first * h * i, end * h * i)
+            down = down.view(count, h, i).to(request.device)
+            if nvfp4:
+                gc, gs, gm = quantize_nvfp4_mul_mse(gu)
+                dc, ds, dm = quantize_nvfp4_mul_mse(down)
+                part = expert_bank_geometry("nvfp4_mul", (count, h, i))
+                records = nvfp4_expert_records(gc[::2], gs[::2], gc[1::2], gs[1::2], dc, ds, part)
+                plane[first:end] = torch.cat((gm.view(count, 2), dm[:, None]), dim=1).cpu()
+            else:
+                gc, gs = quantize_fp8_b128_mse(gu)
+                dc, ds = quantize_fp8_b128_mse(down)
+                records = torch.cat((gc.view(count, -1), dc.view(count, -1),
+                                     gs.view(torch.uint8).view(count, -1), ds.view(torch.uint8).view(count, -1)), dim=1)
+                if geometry.record_bytes != geometry.record_stride:
+                    records = torch.nn.functional.pad(records, (0, geometry.record_stride - geometry.record_bytes))
+            output.write_bytes(first * geometry.record_stride, memoryview(records.cpu().numpy()).cast("B"))
+        if plane is not None:
+            output.write_bytes(geometry.multiplier_offset, plane.numpy().tobytes())
+
+    return request.job(produce=produce)
 
 
 def import_expert_bank(request: PrepareRequest) -> PreparedMethod:

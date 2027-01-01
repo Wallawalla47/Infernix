@@ -33,6 +33,8 @@ loaded as MXFP8. Routed expert inputs default to MXFP8. Use
 `--weights mixed8 --reference-experts bf16` with `--reference` for
 the pinned Mistral fork's SM120 arithmetic. The report includes the
 resolved `reference_experts` choice for this route.
+[Unbound NVFP4](qwen4-35b-a3b.md#unbound-v20) defaults to `--weights dense8`, and Unbound FP8 defaults to
+`--weights exact`. Both accept either choice. Lossless scoring uses the stored weights.
 The report's `weights` field records the selection (on Qwen4-35B-A3B too, where `--weights dense8` scores
 [a Dense8 version](qwen4-35b-a3b.md#dense8-at-load---weights-dense8) of a 16-bit artifact). The offline Engine
 accepts one text window at a time, with a prefill chunk of up to 4,096.

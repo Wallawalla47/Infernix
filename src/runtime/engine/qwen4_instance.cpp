@@ -508,15 +508,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // Refusals and memory checks name the model the artifact holds; the options are checked before any weight is read.
     const std::string label = model_label(reader);
     validate(options, label);
-    if (options.dense_weights != DenseWeights::Automatic) {
-        if (label != "Qwen4-35B-A3B") {
-            throw std::invalid_argument("--weights " + std::string(option_rule("--weights")->why));
-        }
-        if (options.dense_weights == DenseWeights::Mixed8) {
-            throw std::invalid_argument("--weights mixed8 is Mistral 5's: " + label + " takes dense8 (its dense layers in 8 bits, a "
-                                        "Dense8 version of the artifact) or exact (as stored)");
-        }
-    }
+    options.dense_weights = models::qwen4::resolve_dense_weights(reader.directory(), options.dense_weights, options.lossless);
     inspect.complete();
     const auto qwen4_load = [&](bool stream_experts, bool resident_experts = false) {
         auto load             = models::load_options(options, models::Architecture::Qwen4);

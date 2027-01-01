@@ -1121,7 +1121,7 @@ export function ModelConfigurePage() {
   const shown = (flag: string) => available(flag) && !model.option_support.unsupported.includes(flag);
   const formSections = FORM_SECTIONS.map((section) => {
       const controls = section.controls.filter((control) => shown(control.flag)).map((control) => {
-        const own = controlFor(control, model.model_type);
+        const own = controlFor(control, model.model_type, model.option_support.weight_sets[0]);
         if (own.kind !== "select") return own;
         if (own.flag === "--weights") {
           return { ...own, options: own.options.filter((option) => model.option_support.weight_sets.includes(option.value)) };

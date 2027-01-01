@@ -43,6 +43,33 @@ def test_reuse_adopts_the_volume_of_the_same_table(tmp_path):
     assert read_ngram_volume_id(table, volume) == bytes(range(16))
 
 
+def test_native_p12_round_trip_across_shards(tmp_path):
+    from tools.flash_next.ngram_p12 import Volume, decode_rows
+    from tools.flash_next.verify_artifact import verify_ngram
+
+    tensors = {f"{NAME}shard_{i}.weight": values for i, values in enumerate(_bf16_values(867, (15, 22)))}
+    # Force an escape in the first block after the shard seam.
+    tensors[f"{NAME}shard_1.weight"][1, 15] = 2.0**50
+    table = NgramTable(_save(tmp_path, "p12", tensors), PREFIX, CONFIG, 37, p12=True)
+    volume = tmp_path / "p12.ngram"
+    vid = bytes(range(16))
+    write_ngram_volume(table, volume, vid)
+    assert volume.stat().st_size == 4 * 4096
+    assert read_ngram_volume_id(table, volume) == vid
+    rows = Volume(volume).read_rows(0, 37)
+    restored = torch.from_numpy(decode_rows(rows, ROW_BYTES))
+    assert torch.equal(restored.view(torch.int16), torch.cat(list(tensors.values())).view(torch.int16))
+    config = dict(format="bf16_p12", volume_id=vid.hex(), rows=37, row_bytes=256,
+                  rows_per_block=16, blocks=3, file_bytes=4 * 4096, header_bytes=4096, block_bytes=4096)
+    assert verify_ngram(table, volume, config, "all") == (37, 0)
+    damaged = bytearray(volume.read_bytes())
+    damaged[8192] ^= 1
+    volume.write_bytes(damaged)
+    with pytest.raises(ValueError, match="row 16 differs"):
+        read_ngram_volume_id(table, volume)
+    assert verify_ngram(table, volume, config, "all") == (37, 1)
+
+
 def test_reuse_refuses_another_checkpoints_table_of_the_same_geometry(tmp_path):
     table = _fp8_table(tmp_path, 1, (1000, 337))
     other = _fp8_table(tmp_path, 2, (1000, 337))

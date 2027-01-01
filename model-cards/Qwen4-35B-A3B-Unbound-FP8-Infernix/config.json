@@ -1,0 +1,12 @@
+{
+  "_comment": "The Hugging Face Hub uses requests for config.json to track downloads. Infernix reads the artifact directly. Open the first .infernix file and keep the second beside it.",
+  "format": "infernix-v3",
+  "engine": "https://github.com/Wallawalla47/Infernix",
+  "artifact": "Qwen4-35B-A3B-Unbound-FP8-Infernix-00001-of-00002.infernix",
+  "weights_default": "exact",
+  "ngram_volume": {
+    "recommended": "Qwen4-35B-A3B-BF16-P12.ngram",
+    "repository": "Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
+    "alternative": "Qwen4-35B-A3B-FP8-Infernix.ngram in Wallawalla47/Qwen4-35B-A3B-FP8-Infernix, Qwen4-35B-A3B-NVFP4-Infernix.ngram in Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix"
+  }
+}

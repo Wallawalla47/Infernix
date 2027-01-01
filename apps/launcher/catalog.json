@@ -242,6 +242,112 @@
       "notes": "Tuned on a 32 GB GPU. The n-gram volume belongs on an NVMe drive."
     },
     {
+      "repo": "wallawalla47/Qwen4-35B-A3B-Unbound-NVFP4-Infernix",
+      "artifact_id": "fab522e332404ebfb53c8958bf3d1d9c",
+      "title": "Qwen4-35B-A3B-Unbound v2.0 NVFP4",
+      "family": "qwen4-35b-a3b",
+      "kind": "model",
+      "description": "Qwen4-35B-A3B-Unbound by nokeep (https://nokeep.ai), converted from the v2.0 BF16 checkpoint. The NVFP4 experts fit in VRAM on a 32 GB GPU. Dense layers default to Dense8. Choose Exact or Dense8 on the Configure page. Includes vision, MTP, DFlash2 and the proposal head.",
+      "recommended": false,
+      "source_repo": "nokeepai/Qwen4-35B-A3B-Unbound",
+      "tags": [
+        "NVFP4",
+        "Unbound",
+        "MoE",
+        "vision",
+        "MTP",
+        "DFlash2"
+      ],
+      "approx_bytes": 25976410860,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 64
+      },
+      "drafter": {
+        "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+        "name": "DSpine2",
+        "note": "optional alternative to the bundled MTP and DFlash2 drafters",
+        "optional": true
+      },
+      "ngram_options": [
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
+          "file": "Qwen4-35B-A3B-BF16-P12.ngram",
+          "format": "bf16_p12",
+          "bytes": 34493411328,
+          "recommended": true
+        },
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
+          "file": "Qwen4-35B-A3B-NVFP4-Infernix.ngram",
+          "format": "fp8",
+          "bytes": 20480462848,
+          "recommended": false
+        },
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
+          "file": "Qwen4-35B-A3B-FP8-Infernix.ngram",
+          "format": "fp8",
+          "bytes": 20480462848,
+          "recommended": false
+        }
+      ],
+      "notes": "Use one shared Qwen4-35B-A3B n-gram volume. BF16 P12 preserves the original PLE values. The two smaller FP8 tables use different rounding. Unbound may comply with requests that stock Qwen4 declines."
+    },
+    {
+      "repo": "wallawalla47/Qwen4-35B-A3B-Unbound-FP8-Infernix",
+      "artifact_id": "ef69025dfabc40179f6f98d94e2a1aa7",
+      "title": "Qwen4-35B-A3B-Unbound v2.0 FP8",
+      "family": "qwen4-35b-a3b",
+      "kind": "model",
+      "description": "Qwen4-35B-A3B-Unbound by nokeep (https://nokeep.ai), converted from the v2.0 BF16 checkpoint. Keep the two files together. The FP8 experts use a VRAM cache backed by RAM or SSD. Dense layers default to Exact. Choose Exact or Dense8 on the Configure page. Includes vision, MTP, DFlash2 and the proposal head.",
+      "recommended": false,
+      "source_repo": "nokeepai/Qwen4-35B-A3B-Unbound",
+      "tags": [
+        "FP8",
+        "Unbound",
+        "MoE",
+        "vision",
+        "MTP",
+        "DFlash2"
+      ],
+      "approx_bytes": 40110905237,
+      "needs": {
+        "vram_gb": 12,
+        "ram_gb": 96
+      },
+      "drafter": {
+        "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+        "name": "DSpine2",
+        "note": "optional alternative to the bundled MTP and DFlash2 drafters",
+        "optional": true
+      },
+      "ngram_options": [
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
+          "file": "Qwen4-35B-A3B-BF16-P12.ngram",
+          "format": "bf16_p12",
+          "bytes": 34493411328,
+          "recommended": true
+        },
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
+          "file": "Qwen4-35B-A3B-NVFP4-Infernix.ngram",
+          "format": "fp8",
+          "bytes": 20480462848,
+          "recommended": false
+        },
+        {
+          "repo": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
+          "file": "Qwen4-35B-A3B-FP8-Infernix.ngram",
+          "format": "fp8",
+          "bytes": 20480462848,
+          "recommended": false
+        }
+      ],
+      "notes": "Use one shared Qwen4-35B-A3B n-gram volume. BF16 P12 preserves the original PLE values. The two smaller FP8 tables use different rounding. Unbound may comply with requests that stock Qwen4 declines."
+    },
+    {
       "repo": "wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix",
       "artifact_id": "ead6145e508d4a69aff3aa968e4f964c",
       "title": "Swift Qwen4-35B-A3B FP8 (experts in RAM)",

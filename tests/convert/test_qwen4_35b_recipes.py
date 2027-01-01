@@ -197,7 +197,7 @@ def test_a_vision_conversion_asks_for_its_own_checkpoints_video_processor(monkey
     config = {"architectures": [architecture], "ple_layer_ids": [1], "vocab_size": 2}
     monkeypatch.setattr(qwen4, "text_config", lambda base, mtp: dict(config))
     monkeypatch.setattr(qwen4, "_check_ngram_buffers", lambda *_: 100)
-    monkeypatch.setattr(qwen4, "NgramTable", lambda *_: SimpleNamespace(
+    monkeypatch.setattr(qwen4, "NgramTable", lambda *_, p12=False: SimpleNamespace(
         volume_format="fp8_e4m3fn", nvfp4=False, width=160, row_bytes=160))
     base = SimpleNamespace(root=tmp_path, config={})
     assert _asked_video_processor(

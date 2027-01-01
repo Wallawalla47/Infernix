@@ -27,7 +27,8 @@ enum class EnginePurpose : std::uint8_t {
 // The precision of the dense matrices, converted at load (--weights). Exact is the artifact's own, which does not select
 // correctly rounded execution (--lossless does). Mistral 5: all large ones in Q8 (Automatic, but for the lossless and
 // reference routes and 8-bit activations), the ones the checkpoint trained for 8 bits in Q8, or as stored.
-// Qwen4-35B-A3B: Dense8 runs an artifact with 16-bit dense layers as a Dense8 version of it; Automatic is as stored.
+// Qwen4-35B-A3B: Dense8 converts BF16 dense layers at load. Automatic follows the artifact default
+// (as stored unless it selects Dense8), with the stored weights always used for lossless runs.
 enum class DenseWeights : std::uint8_t { Dense8, Mixed8, Exact, Automatic };
 enum class Mistral5ReferenceExperts : std::uint8_t { Mxfp8, Bf16 };
 

@@ -241,6 +241,12 @@ and the vision tower ([guide](docs/qwen4-35b-a3b.md)). Download one n-gram volum
 | [Qwen4-35B-A3B-NVFP4-Dense8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | RadixArk's NVFP4 experts bit-exact, dense projections in 8 bits |
 | [Qwen4-35B-A3B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix) | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Every weight exactly as RadixArk stores it |
 | [Swift-Qwen4-35B-A3B-FP8-Infernix](https://huggingface.co/wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix) | [ukisai/Swift-Qwen4-35B-A3B-FP8](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B-FP8) | UkisAI's fine-tune that thinks in fewer tokens, bit-exact, experts in RAM (smoke-tested only) |
+| [Qwen4-35B-A3B-Unbound-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-Unbound-NVFP4-Infernix) | [Unbound v2.0 BF16](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound) | 26.0 GB, one file. NVFP4 experts in VRAM. Defaults to `--weights dense8` |
+| [Qwen4-35B-A3B-Unbound-FP8-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-Unbound-FP8-Infernix) | [Unbound v2.0 BF16](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound) | 40.1 GB, two files. FP8 experts in RAM behind a VRAM cache. Defaults to `--weights exact` |
+
+[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) needs a build with [Unbound support](docs/qwen4-35b-a3b.md#unbound-v20).
+Both artifacts keep BF16 dense weights on disk. Choose `--weights exact` to keep them or `--weights dense8` to convert
+the large projections and output head to 8 bits at load. Use the BF16 P12 table below for the original PLE values.
 
 **N-gram volume (PLE)** — choose **one** for all your Qwen4-35B-A3B conversions. Store it on an NVMe drive
 and pass its path with `--ngram-volume`. Both FP8 files are the same size, but they use

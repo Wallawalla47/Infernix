@@ -36,7 +36,10 @@ checkpoint for every key it derives (``config_differences`` in the report); keys
 Uses are compared with the artifact's (``use_differences``): policy, each auxiliary's word, and an expected absence
 (RX-868). The proposal head and head screens are not replayed (their Uses are not compared).
 
-Parameters the recipe re-quantizes (``q8_g32_fp16``/``q4_g64_fp16``/``q2_g64_fp16``: every recipe's MTP drafter,
+For fused BF16 routed experts replay the conversion and compare the complete bank bytes,
+including each expert's padding and all multipliers. This is a serialization and reproducibility
+check; quantization mathematics is checked against independent oracles in the conversion tests.
+Other parameters the recipe re-quantizes (``q8_g32_fp16``/``q4_g64_fp16``/``q2_g64_fp16``: every recipe's MTP drafter,
 recipes B and C's 8-bit classes) are listed per component, not compared. Recipe A passes with only
 the drafter re-quantized.
 
@@ -66,6 +69,7 @@ from tools.artifact.codecs.nvfp4_expert import decode_nvfp4_expert_bank_words, d
 from tools.artifact.layouts import fp8_expert_geometry
 from tools.artifact.reader import Artifact
 from tools.convert import qwen4
+from tools.convert.expert_banks import FusedBf16Bank
 from tools.convert.methods import bf16_from_float64
 from tools.convert.sources.modelopt import fp8_block_matrix_raw, nvfp4_matrix_words, nvfp4_packed_matrix_words
 from tools.convert.sources.safetensors import SafetensorsSource
@@ -114,7 +118,7 @@ def component_config_differences(stored_components: dict, rebuilt_components: di
 _SYNTHETIC_PARAMETERS = ("proposal/", "screen/")  # built outside the logical model (see main)
 
 
-def replay_recipe(model, provenance: dict, store, drafter, stack):
+def replay_recipe(model, provenance: dict, store, drafter, stack, *, device="cpu"):
     """The recipe the artifact's provenance records (its recipe, and ``--override`` when given), run again on the
     rebuilt logical model and prepared without producing any weight: methods read at most the first row of a source
     to decide the activation auxiliaries, and ``produce`` is never called (RX-868). Named sources come from the
@@ -135,7 +139,7 @@ def replay_recipe(model, provenance: dict, store, drafter, stack):
     _function(recipe_name)(model, recipe, sources)
     if provenance.get("override"):
         _function(provenance["override"])(model, recipe, sources)
-    return recipe.prepare(device="cpu")
+    return recipe.prepare(device=device)
 
 
 def expected_uses(prepared) -> dict:
@@ -282,6 +286,56 @@ def verify_bank(artifact, store, binding, source) -> int:
     return bad
 
 
+def quantized_bank_jobs(model, bindings, replayed) -> dict:
+    """Check the stored sharing relation against the independently rebuilt one.
+
+    An alias reuses its owner's object, including padding and the multiplier
+    plane. Distinct source banks must not alias, even if quantization happened
+    to erase their difference. Object ids need not match the replay's numbering.
+    """
+    jobs = {job.spec.id: job for job in replayed.weights}
+    seen, owners = {}, {}
+    for name, parameter in model.parameters.items():
+        if not isinstance(parameter.source, FusedBf16Bank):
+            continue
+        job = jobs[replayed.bindings[name]["object"]]
+        owner, = job.parameters
+        binding = bindings[name]
+        if set(binding) != {"object"} or binding != bindings[owner]:
+            raise ValueError(f"{name}: expected to bind the same complete expert bank as {owner}")
+        previous = seen.setdefault(binding["object"], owner)
+        if previous != owner:
+            raise ValueError(f"{name}: shares an expert bank with distinct source {previous}")
+        owners[name] = job
+    return owners
+
+
+def verify_quantized_bank(artifact, binding, job) -> int:
+    """Replay a bank in bounded chunks. No stored byte may be skipped or overwritten."""
+    if set(binding) != {"object"}:
+        raise ValueError("a converted expert bank must bind one whole object")
+    obj = artifact.object(binding["object"])
+    if (obj.format, obj.layout, tuple(obj.shape)) != (job.spec.format, job.spec.layout, tuple(job.spec.shape)):
+        raise ValueError(f"{job.parameters[0]}: stored bank differs from the recipe's format, layout or shape")
+
+    class Comparison:
+        cursor = 0
+        mismatches = 0
+
+        def write_bytes(self, offset, data):
+            if offset != self.cursor or self.cursor + len(data) > obj.bytes:
+                raise ValueError(f"{obj.id}: bank replay did not stream contiguous ranges")
+            if artifact.read_range(obj.offset + offset, len(data)) != data:
+                self.mismatches += 1
+            self.cursor += len(data)
+
+    comparison = Comparison()
+    job.prepared.produce(comparison)
+    if comparison.cursor != obj.bytes:
+        raise ValueError(f"{obj.id}: bank replay did not cover the whole object")
+    return int(comparison.mismatches != 0)
+
+
 def verify_fp8_bank(artifact, binding, source: qwen4.Fp8ExpertBankSource) -> int:
     """Each ``fp8_expert_b128_v1`` record equals the checkpoint's codes and BF16 tile scales of its
     expert, then zero padding; returns the mismatching experts."""
@@ -319,6 +373,11 @@ def verify_ngram(source: qwen4.NgramTable, path: Path, table: dict, rows: str) -
     bf16 = table["format"] == "bf16"
 
     def mismatches(name: str, begin: int, end: int, vol: torch.Tensor) -> int:
+        if table["format"] == "bf16_p12":
+            from tools.flash_next.ngram_p12 import decode_rows
+
+            vol = torch.from_numpy(decode_rows(vol.numpy(), source.width)).view(torch.uint8)
+            return int((~source.bf16_rows_match(name, begin, end, vol)).sum())
         # FP8 rows equal the checkpoint's words; BF16 rows are its BF16 table (NgramTable.bf16_rows_match).
         if bf16:
             return int((~source.bf16_rows_match(name, begin, end, vol)).sum())
@@ -365,7 +424,9 @@ def verify_ngram(source: qwen4.NgramTable, path: Path, table: dict, rows: str) -
         if rows == "all":
             checked = bad = 0
             for (name, count), first in zip(shards, starts):
-                step = 1 << 20
+                # Decoding P12 needs temporary exponent and BF16 planes. Keep each
+                # batch cache-sized and bounded even for the full 51B weight table.
+                step = 1 << (15 if table["format"] == "bf16_p12" else 20)
                 for begin in range(0, count, step):
                     end = min(count, begin + step)
                     r0, r1 = first + begin, first + end
@@ -400,6 +461,8 @@ def main() -> int:
                         help="leave the n-gram volume unchecked (the report says so); the artifact is then not "
                              "qualified as a whole")
     parser.add_argument("--ngram-rows", default="200000", help="'all' or a sample size")
+    parser.add_argument("--expert-device", choices=("cuda", "cpu"), default="cuda",
+                        help="compute device for replaying fused BF16 expert quantization")
     parser.add_argument("--drafter", type=Path, help="the bundled DFlash2 drafter's checkpoint (component dflash2)")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
@@ -424,7 +487,7 @@ def main() -> int:
         model = qwen4.build_model(store, components=components, ngram_format=text["ngram_table"]["format"],
                                       drafter=drafter)
         report["config_differences"] = component_config_differences(artifact.directory.components, model.components)
-        replayed = replay_recipe(model, artifact.directory.provenance, store, drafter, stack)
+        replayed = replay_recipe(model, artifact.directory.provenance, store, drafter, stack, device=args.expert_device)
         report["use_differences"] = use_differences(
             expected_uses(replayed),
             stored_uses(artifact, [u for u in artifact.directory.uses
@@ -438,11 +501,20 @@ def main() -> int:
             missing = sorted(set(model.parameters) - set(bindings))[:5]
             extra = sorted(set(bindings) - set(model.parameters))[:5]
             raise ValueError(f"artifact bindings differ from the logical model: {missing} {extra}")
+        banks = quantized_bank_jobs(model, bindings, replayed)
         for name, parameter in model.parameters.items():
             binding = bindings[name]
             if name.endswith(("/moe/experts", "/moe/shared_expert")) and name.startswith("text/"):
                 source = parameter.source
-                if isinstance(source, qwen4.Fp8ExpertBankSource):
+                if isinstance(source, FusedBf16Bank):
+                    owner, = banks[name].parameters
+                    if owner != name:
+                        report.setdefault("shared_expert_banks", {})[name] = owner
+                        report["experts"] += source.shape[0]
+                        continue
+                    report["expert_mismatches"] += verify_quantized_bank(artifact, binding, banks[name])
+                    report["requantized"]["routed_expert_banks"] = report["requantized"].get("routed_expert_banks", 0) + 1
+                elif isinstance(source, qwen4.Fp8ExpertBankSource):
                     report["expert_mismatches"] += verify_fp8_bank(artifact, binding, source)
                 else:
                     report["expert_mismatches"] += verify_bank(artifact, store, binding, source)

@@ -145,6 +145,7 @@ std::vector<std::string> spec_values(const ScannedModel& model) {
 std::vector<std::string> weight_sets(const ScannedModel& model) {
     // A model the launcher does not know is not restricted: infernix-serve is the one to say.
     if (model_kind(model) == ModelKind::Mistral5 || model_kind(model) == ModelKind::Unknown) { return {"dense8", "mixed8", "exact"}; }
+    if (model.bf16_dense && model.dense8_default) { return {"dense8", "exact"}; }
     if (model.bf16_dense) { return {"exact", "dense8"}; }
     return {};
 }

@@ -1014,6 +1014,13 @@ void test_library() {
                       has_flag(dense8, "--weights") == converts && !has_flag(mixed8, "--weights") && has_flag(mixed8, "--spec") &&
                       !has_flag(default_args(serve_table(), LibraryScan{}, *dense.model), "--weights"),
                   (std::string("Qwen4-35B-A3B's Dense8 choice, dense layers in ") + format).c_str());
+            if (converts) {
+                dense_directory["components"]["text"]["config"]["dense_weights_default"] = "dense8";
+                const auto unbound = parse_artifact_directory("Z:/models/unbound.infernix", id, dense_directory, 4096);
+                check(unbound.model && weight_sets(*unbound.model) == std::vector<std::string>{"dense8", "exact"} &&
+                          !has_flag(default_args(serve_table(), LibraryScan{}, *unbound.model), "--weights"),
+                      "Qwen4-35B-A3B reports the artifact's Dense8 default and allows exact");
+            }
         }
         Json bare_directory = q35_directory;
         bare_directory["components"].erase("dflash2");

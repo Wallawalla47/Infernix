@@ -50,6 +50,7 @@ struct ScannedModel {
     bool has_proposal        = false; // a proposal head (--lm-head-draft); on Inkling 2 its proposal/token_rank parameter
     bool offloaded_experts   = false;
     bool nano_a4_experts     = false; // Every routed text bank permits MXFP4 activations.
+    bool dense8_default      = false; // artifact default for --weights, overridden by --lossless
     bool bf16_dense          = false; // Qwen4-35B-A3B: its dense layers are 16-bit, so --weights dense8 can convert them
     bool needs_ngram_volume  = false;
     bool accepts_draft_model = false; // --draft-model: a DFlash2 companion (Flash-Next, Inkling 2), DSpine (27B),

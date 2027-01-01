@@ -35,7 +35,13 @@ export async function run(): Promise<string[]> {
     return own?.kind === "select" ? `${own.label}: ${own.options.map((option) => option.value).join()}` : "none";
   };
   check(sets("mistral_large5") === "Mistral 5 weights: dense8,mixed8,exact", `Nano's weight sets: ${sets("mistral_large5")}`);
-  check(sets("qwen4_moe_text") === "Dense layers: dense8", `Qwen4-35B-A3B's weight sets: ${sets("qwen4_moe_text")}`);
+  check(sets("qwen4_moe_text") === "Dense layers: exact,dense8", `Qwen4-35B-A3B's weight sets: ${sets("qwen4_moe_text")}`);
+  const weights = FORM_SECTIONS.flatMap((section) => section.controls).find((entry) => entry.flag === "--weights")!;
+  for (const mode of ["dense8", "exact"]) {
+    const own = controlFor(weights, "qwen4_moe_text", mode);
+    check(own.kind === "select" && own.unsetLabel?.toLowerCase().startsWith("automatic · " + mode) === true,
+      `Qwen4-35B-A3B automatic weights ${mode}`);
+  }
 
   // IC-121: the sizes on the box against what the driver and Windows report (a 24 GB card 24,564 MiB, 96 GB of RAM 95.8 GiB).
   const pc = (vramMib: number, ramGib: number, runs_models: boolean | null = true) => ({

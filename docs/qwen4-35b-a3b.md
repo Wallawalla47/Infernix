@@ -131,13 +131,48 @@ py -3.11 -m tools.convert --model Qwen4-35B-A3B-FP8 --recipe qwen4_35b_a3b_fp8 ^
   `tools.flash_next.verify_artifact` checks a conversion word for word against the checkpoint: all 10,240 experts,
   1,469 tensors and 160,003,584 n-gram rows matched (2026-12-05).
 
+### Unbound v2.0
+
+[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) uses the same 35B architecture.
+Start both conversions from the [v2.0 BF16 checkpoint](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound/tree/0da84d87f50cf834a8bcec7496d6b5f0ebed5306),
+including `tokenizer-compat/`. Keep [RadixArk's DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8)
+in its own directory. The NVFP4 recipe also reads the 30,720 routed expert `input_scale` scalars from
+[nokeep's matching NVFP4 export](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-NVFP4/tree/c80ef73e93444ba26afbda5a25b99cff0420bc59).
+Give `calibration` that checkpoint or a safetensors file containing those FP32 scalars under their original names.
+
+```bat
+hf download Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix Qwen4-35B-A3B-BF16-P12.ngram --local-dir .
+py -3.11 -m tools.convert --model Qwen4-35B-A3B-Unbound --recipe qwen4_35b_a3b_bf16_to_nvfp4 ^
+  --source calibration=Qwen4-35B-A3B-Unbound-NVFP4 --ngram-reuse Qwen4-35B-A3B-BF16-P12.ngram ^
+  --components text,vision,mtp,dflash2 --source dflash2=Qwen4-35B-A3B-Dflash2 --proposal --screen-heads ^
+  --name Qwen4-35B-A3B-Unbound-NVFP4-Infernix --out Qwen4-35B-A3B-Unbound-NVFP4-Infernix.infernix
+py -3.11 -m tools.convert --model Qwen4-35B-A3B-Unbound --recipe qwen4_35b_a3b_bf16_to_fp8 ^
+  --ngram-reuse Qwen4-35B-A3B-BF16-P12.ngram ^
+  --components text,vision,mtp,dflash2 --source dflash2=Qwen4-35B-A3B-Dflash2 --proposal --screen-heads ^
+  --name Qwen4-35B-A3B-Unbound-FP8-Infernix --out Qwen4-35B-A3B-Unbound-FP8-Infernix.infernix
+py -3.11 -m tools.artifact.rename Qwen4-35B-A3B-Unbound-FP8-Infernix.infernix Qwen4-35B-A3B-Unbound-FP8-Infernix.infernix --numbered
+```
+
+Both recipes keep the dense weights and vision tower at source precision. They use the same MTP,
+DFlash2, proposal and screen formats as the stock conversions. The separate BF16 P12 table preserves
+the original PLE values. Both smaller FP8 tables also work with an explicit `--ngram-volume`.
+
+| Artifact | Routed expert conversion | Default at load |
+|---|---|---|
+| [NVFP4](../model-cards/Qwen4-35B-A3B-Unbound-NVFP4-Infernix/README.md) | Each gate, up and down matrix has an FP32 multiplier of max absolute weight divided by 1792. Each 16-weight group uses the E4M3 scale minimizing squared error for that multiplier. The calibration enables optional `--expert-a4-activations`. | `--weights dense8` |
+| [FP8](../model-cards/Qwen4-35B-A3B-Unbound-FP8-Infernix/README.md) | Each 128 × 128 tile uses E4M3FN codes and the best of 128 consecutive BF16 scales by squared error, starting at the rounded maximum absolute weight divided by 448. | `--weights exact` |
+
+Override either default with `--weights dense8` or `--weights exact`. Exact keeps the stored dense
+weights. Both choices retain the quantized experts. Lossless execution always uses Exact.
+Keep the upstream NOTICE with redistributions. The fine-tune can answer requests that stock Qwen4 declines.
+
 ### Dense8 at load (`--weights dense8`)
 
 The FP8 and bit-exact artifacts keep the layers beside the routed experts in the 16 bits Qwen released them in, for the
 answers closest to Qwen's model. `--weights dense8` runs a Dense8 version of the same file: while it loads, the engine
 converts those layers to 8 bits and frees the 16-bit copies. Decode reads them whole in every round, so rounds take less
-time, and the VRAM they leave goes to the expert cache or the KV cache. The answers are slightly less exact. It is off by
-default (`--weights exact`).
+time, and the VRAM they leave goes to the expert cache or the KV cache. The answers are slightly less exact.
+The stock artifacts default to `--weights exact`. [Unbound NVFP4](#unbound-v20) selects Dense8 automatically.
 
 - Converted: the matrices a Dense8 artifact stores in Q8 (above), in the converter's own rounding, and the QSA input group,
   which a Dense8 artifact keeps in BF16 and reads through an 8-bit copy. The bit-exact artifact's converted matrices
