@@ -39,6 +39,8 @@ public:
                 cudaStream_t transfer = nullptr);
     ~VisionTower();
 
+    [[nodiscard]] std::size_t workspace_bytes() const noexcept { return buffer_.bytes; }
+    [[nodiscard]] std::size_t staging_bytes() const noexcept;
     [[nodiscard]] static std::size_t device_bytes(std::uint32_t max_patch_rows);
     // What a tower bound HostPinned needs besides: its slots, and the weights outside the blocks.
     [[nodiscard]] static std::size_t streamed_bytes(const vision::TowerBindings& tower, const artifact::Reader& reader);

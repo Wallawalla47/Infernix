@@ -13,8 +13,53 @@
 #include <exception>
 #include <string_view>
 
-int main() {
+// Verify the public census after the worker has completed a request. The text-only
+// control and vision runs use the same shape and host embedding.
+int census(const char* path) {
     using namespace infernix;
+    std::uint64_t text_workspace = 0;
+    for (int mode = 0; mode < 3; ++mode) {
+        EngineOptions o;
+        o.artifact_path = path;
+        o.embedding_host = true;
+        o.max_context = 4096;
+        o.kv_capacity = KvCapacityPolicy::explicit_capacity(8192);
+        o.kv_cache = KvCacheStorage::Int8Group64;
+        o.context_cache.enabled = false;
+        o.speculative.backend = SpeculativeBackend::None;
+        o.enable_vision = mode != 0;
+        o.vision_offload = mode == 2 ? VisionOffload::On : VisionOffload::Off;
+        auto engine = test::start_engine(o);
+        PromptInput input;
+        ChatMessage user;
+        user.role = ChatRole::User;
+        user.parts.push_back({.text = "Hello"});
+        input.messages.push_back(std::move(user));
+        RequestOptions request;
+        request.execution.requested_output_tokens = 2;
+        (void)engine.generate(engine.prepare(std::move(input)), request);
+        const auto summary = engine.memory_summary();
+        const auto stats = engine.runtime_stats();
+        const auto& d = stats.memory.device;
+        if (!mode) { text_workspace = d.workspace; }
+        std::printf("mode %d host weights %llu workspace %llu staging %llu\n", mode,
+                    static_cast<unsigned long long>(stats.memory.host.weights),
+                    static_cast<unsigned long long>(d.workspace), static_cast<unsigned long long>(d.staging));
+        if (!stats.memory.host.weights || (mode == 2) != (d.staging != 0) ||
+            (mode && d.workspace < text_workspace + (100U << 20)) ||
+            d.weights != summary.weights.capacity_bytes || d.drafter ||
+            d.workspace + d.staging != summary.workspace.capacity_bytes) { return 1; }
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    using namespace infernix;
+    if (argc == 2 && std::string_view(argv[1]) == "--census") {
+        const char* vision = test::test_env("INFERNIX_TEST_MUSE_VISION_ARTIFACT");
+        try { return vision ? census(vision) : 77; }
+        catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
+    }
     const char* const target = test::test_env("INFERNIX_TEST_MUSE_TARGET_ARTIFACT");
     const char* const draft  = test::test_env("INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT");
     if (target == nullptr || draft == nullptr) {

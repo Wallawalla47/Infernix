@@ -566,7 +566,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (tower) { encoder = std::make_unique<VisionTower>(*tower, instance.backing, kVisionPatchRows, device.transfer_stream); }
     instance.program = std::make_unique<Program>(instance.trunk, plan_program(spec), device, std::move(drafter), std::move(encoder));
     Program& program = *instance.program;
-    program.set_weight_bytes(weights, draft_weights);
+    const auto& storage = instance.backing.stats();
+    const auto* draft_storage = instance.draft_backing ? &instance.draft_backing->stats() : nullptr;
+    program.set_weight_bytes(storage.device_capacity_bytes, draft_storage ? draft_storage->device_capacity_bytes : 0,
+                             storage.pinned_bytes + storage.retained_host_bytes +
+                             (draft_storage ? draft_storage->pinned_bytes + draft_storage->retained_host_bytes : 0));
     program.set_diagnostics(options.diagnostic_observer);
     const std::vector<TokenId> user = instance.frontend.tokenize_text("user");
     if (user.size() != 1) { throw std::runtime_error("Muse Glimmer 1.5: the tokenizer has no token for a user message's header"); }

@@ -176,7 +176,6 @@ PendingBatch ProgramImpl::decode_copy(SequenceHandle sequence, runtime::TokenMas
     }
     ++lane.ngram_rounds;
     lane.ngram_drafted += static_cast<std::uint64_t>(k);
-    lane.ngram_accepted += static_cast<std::uint64_t>(a);
     if (a < k && inkling2::testing::tree_probe()) {
         // The tree probe (test_taps.h): the first other source agreeing through a and holding the target's token.
         const TokenId drawn = sampled_tokens_[static_cast<std::size_t>(a)];
@@ -229,6 +228,7 @@ PendingBatch ProgramImpl::decode_copy(SequenceHandle sequence, runtime::TokenMas
     }
     ++lane.rounds;
     lane.drafted += static_cast<std::uint64_t>(k);
+    lane.ngram_accepted += static_cast<std::uint64_t>(a);
     lane.accepted += static_cast<std::uint64_t>(a);
     for (std::int32_t i = 0; i < a; ++i) { ++lane.accepted_at[static_cast<std::size_t>(i)]; }
     row_counts_[0] = a + 1;

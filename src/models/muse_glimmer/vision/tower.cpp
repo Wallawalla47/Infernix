@@ -79,6 +79,7 @@ public:
         copy(kTowerLayers);
         CUDA_CHECK(cudaStreamSynchronize(transfer_));
     }
+    [[nodiscard]] std::size_t allocated_bytes() const noexcept { return memory_.bytes; }
     ~Stream() {
         (void)cudaStreamSynchronize(transfer_); // no copy still lands in the slots
         for (const cudaEvent_t event : {landed_[0], landed_[1], read_}) {
@@ -207,6 +208,8 @@ std::size_t VisionTower::streamed_bytes(const TowerBindings& tower, const artifa
     }
     return rest + 2 * slot;
 }
+
+std::size_t VisionTower::staging_bytes() const noexcept { return streamed_ ? streamed_->allocated_bytes() : 0; }
 
 VisionTower::~VisionTower() = default;
 

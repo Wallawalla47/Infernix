@@ -432,8 +432,7 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                 ++a;
             }
             if (copied[b]) {
-                // A copying row: its match bucket's acceptance per position and the request's copy statistics (as a
-                // one-row copy round's, before a reasoning close cuts the round).
+                // Train the bucket on raw matches. Public acceptance counts only the retained drafts below.
                 double& accept = lane.ngram_accept[static_cast<std::size_t>(row_copies_[r].bucket)];
                 for (std::int32_t j = 0; j < own[b] && j <= a; ++j) {
                     accept = (1.0 - kAcceptanceWeight) * accept + kAcceptanceWeight * (j < a ? 1.0 : 0.0);
@@ -442,7 +441,6 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                     lane.copy_offer.drop();
                     ++lane.ngram_rounds;
                     lane.ngram_drafted += static_cast<std::uint64_t>(own[b]);
-                    lane.ngram_accepted += static_cast<std::uint64_t>(a);
                 }
             } else if (drafted) {
                 observe_drafts(lane, std::span<const float>(probabilities[b].data(), static_cast<std::size_t>(draft_steps)),
@@ -485,6 +483,7 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
             row_failures[r] = failure;
             ++lane.rounds;
             lane.drafted += static_cast<std::uint64_t>(own[b]);
+            if (copied[b]) { lane.ngram_accepted += static_cast<std::uint64_t>(kept); }
             lane.accepted += static_cast<std::uint64_t>(kept);
             for (std::int32_t i = 0; i < kept; ++i) { ++lane.accepted_at[static_cast<std::size_t>(i)]; }
             lane.draft_ms += draft_ms, lane.gap_ms += gap_ms, lane.verify_ms += verify_ms;

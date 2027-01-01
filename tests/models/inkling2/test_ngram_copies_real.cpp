@@ -254,6 +254,18 @@ std::vector<Tokens> run_cases(infernix::Engine& engine, const std::vector<Case>&
     for (const Case& c : all) {
         infernix::PromptInput prompt = c.prompt;
         const infernix::GenerationResult r = engine.generate(engine.prepare(std::move(prompt)), c.options);
+        check(r.speculative.ngram_accepted_tokens <= r.speculative.accepted_tokens &&
+              r.speculative.ngram_accepted_tokens <= r.speculative.ngram_drafted_tokens,
+              label + ": retained copy drafts must be a subset of accepted drafts");
+        const auto stats_now = engine.runtime_stats();
+        const auto& host = stats_now.host_work;
+        check(host.stats_publication_invocations && host.stats_publication_ns >=
+              host.stats_publication_wait_ns + host.stats_publication_copy_ns,
+              label + ": publication subsets must fit in the completed publication");
+        const auto memory = engine.memory_summary();
+        const auto& d = stats_now.memory.device;
+        check(d.weights + d.drafter + d.workspace == memory.weights.capacity_bytes + memory.workspace.capacity_bytes,
+              label + ": draft storage is charged exactly once");
         if (stats != nullptr) { stats->push_back(r.speculative); }
         if (!label.empty()) {
             const infernix::SpeculativeStats& s = r.speculative;
@@ -421,6 +433,9 @@ int main() {
                         check_same(label + ": " + all[0].name, copy_reference[0], one.generated_token_ids);
                         check_same(label + ": " + all[1].name, copy_reference[1], two.generated_token_ids);
                         const testing::CopyRounds after = testing::copy_rounds();
+                        for (const auto* s : {&one.speculative, &two.speculative}) {
+                            check(s->ngram_accepted_tokens <= s->accepted_tokens, label + ": grouped copy overcount");
+                        }
                         std::cout << label << ": n-gram rounds " << one.speculative.ngram_rounds << " + "
                                   << two.speculative.ngram_rounds << ", copied drafts accepted "
                                   << one.speculative.ngram_accepted_tokens + two.speculative.ngram_accepted_tokens

@@ -201,7 +201,8 @@ public:
     [[nodiscard]] MemorySummary memory_summary() const noexcept;
     [[nodiscard]] PhysicalUsage physical_usage() const noexcept;
     void reset_memory_peaks() noexcept {}
-    void set_weight_bytes(std::size_t target, std::size_t drafter) noexcept {
+    void set_weight_bytes(std::size_t target, std::size_t drafter, std::uint64_t host) noexcept {
+        host_weight_bytes_ = host;
         weight_bytes_       = target;
         draft_weight_bytes_ = drafter;
     }
@@ -451,6 +452,7 @@ private:
     std::unique_ptr<DFlash2Drafter> drafter_;
     std::unique_ptr<VisionTower> vision_; // null: text alone
     std::size_t weight_bytes_ = 0, draft_weight_bytes_ = 0;
+    std::uint64_t host_weight_bytes_ = 0;
 
     // Destroy the lanes' permits and the cache's leases before the pool.
     std::optional<DeviceKVPagePool> pool_;

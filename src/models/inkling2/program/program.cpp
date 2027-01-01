@@ -116,15 +116,16 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
                     ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(config.text.vocab_size), 1,
                                                            static_cast<std::int32_t>(kMaximumConcurrency));
     if (dspark) {
-        out.workspace += Drafter::device_bytes(static_cast<std::int32_t>(physical), options.max_context,
+        out.draft_workspace += Drafter::device_bytes(static_cast<std::int32_t>(physical), options.max_context,
                                                detail::forward_capacity(options), config.text.vocab_size);
     }
     if (dflash2) {
         if (!config.dflash2) { throw std::invalid_argument("Inkling 2: --spec dflash2 needs the companion's config"); }
-        out.workspace += DFlash2Drafter::device_bytes(config, static_cast<std::int32_t>(lanes), options.max_context,
+        out.draft_workspace += DFlash2Drafter::device_bytes(config, static_cast<std::int32_t>(lanes), options.max_context,
                                                       options.shortlist_head,
                                                       static_cast<std::int32_t>(options.draft_tree_nodes));
     }
+    out.workspace += out.draft_workspace;
     if (options.vision) {
         if (!config.vision || options.vision_max_cells == 0) {
             throw std::invalid_argument("Inkling 2: --vision needs the vision config and a positive image budget");

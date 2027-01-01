@@ -81,6 +81,8 @@ infernix_add_test(infernix_muse_glimmer_graph_memory_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_graph_memory_real.cpp"
   LIBRARIES infernix_engine)
 set_tests_properties(infernix_muse_glimmer_graph_memory_real_test PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME infernix_muse_glimmer_memory_census_real_test COMMAND infernix_muse_glimmer_graph_memory_real_test --census)
+set_tests_properties(infernix_muse_glimmer_memory_census_real_test PROPERTIES LABELS "gpu;real" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 900)
 
 # Native DFlash2 contract only: no artifact payloads, CUDA execution, or Engine dispatch.
 infernix_add_test(infernix_muse_glimmer_dflash2_native_test CPU

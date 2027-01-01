@@ -923,14 +923,18 @@ PhysicalUsage Program::physical_usage() const noexcept {
 
 MemoryUsage Program::memory_usage() const noexcept {
     MemoryUsage usage;
+    usage.host.weights       = host_weight_bytes_;
     usage.device.weights     = weight_bytes_;
     usage.device.adapter     = trunk_.adapter_bytes();
-    usage.device.drafter     = draft_weight_bytes_;
+    usage.device.drafter     = draft_weight_bytes_ + (drafter_ ? drafter_->allocated_bytes() : 0);
     usage.device.kv          = plan_.state.pool.payload_bytes() + plan_.state.tables.region.bytes;
     usage.device.kv_used     = static_cast<std::uint64_t>(pool_->allocated_pages()) * page_group_bytes(plan_.spec.kv);
-    usage.device.state       = plan_.state.ring_bytes() + (drafter_ ? drafter_->ring_bytes() : 0);
-    usage.device.workspace   = plan_.bytes - usage.device.kv - plan_.state.ring_bytes() +
-                               (drafter_ ? drafter_->allocated_bytes() - drafter_->ring_bytes() : 0);
+    usage.device.state       = plan_.state.ring_bytes();
+    usage.device.workspace   = plan_.bytes - usage.device.kv - usage.device.state;
+    if (vision_) {
+        usage.device.workspace += vision_->workspace_bytes();
+        usage.device.staging = vision_->staging_bytes();
+    }
     usage.device.cuda_graphs = graph_bytes_;
     usage.device.reserved    = graph_allowance_ > graph_bytes_ ? graph_allowance_ - graph_bytes_ : 0;
     if (prefix_) {
@@ -948,7 +952,8 @@ MemoryUsage Program::memory_usage() const noexcept {
 MemorySummary Program::memory_summary() const noexcept {
     MemorySummary m;
     const std::size_t sequence  = plan_.state.pool.payload_bytes() + plan_.state.tables.region.bytes + plan_.state.ring_bytes();
-    const std::size_t workspace = plan_.bytes - sequence;
+    const std::size_t vision = vision_ ? vision_->workspace_bytes() + vision_->staging_bytes() : 0;
+    const std::size_t workspace = plan_.bytes - sequence + vision;
     const std::size_t weights   = weight_bytes_ + draft_weight_bytes_;
     m.device                      = device_.device;
     m.max_context                 = plan_.spec.context;
@@ -959,7 +964,8 @@ MemorySummary Program::memory_summary() const noexcept {
     m.weights                     = {weights, weights, weights};
     m.sequence                    = {sequence, sequence, sequence};
     m.workspace                   = {workspace, workspace, workspace};
-    m.runtime_reservation_bytes   = plan_.bytes + (drafter_ ? drafter_->allocated_bytes() : 0);
+    m.adapter_bytes               = trunk_.adapter_bytes();
+    m.runtime_reservation_bytes   = plan_.bytes + vision + (drafter_ ? drafter_->allocated_bytes() : 0);
     m.kv_capacity_increment_bytes = page_group_bytes(plan_.spec.kv);
     m.kv_payload_bytes            = plan_.state.pool.payload_bytes();
     m.cuda_graph_allowance_bytes  = graph_allowance_;

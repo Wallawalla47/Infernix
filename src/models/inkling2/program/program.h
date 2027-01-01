@@ -425,6 +425,7 @@ struct ProgramDevicePlan {
     std::uint64_t page_bytes    = 0; // one page of every full visit's K and V planes (side records included)
     std::uint64_t kv            = 0; // the full visits' K and V pools and the block table
     std::uint64_t state         = 0; // the lanes' state images
+    std::uint64_t draft_workspace = 0; // subset of workspace held by DSpark or DFlash2
     std::uint64_t workspace     = 0; // the Forward's call buffers and the sampling workspace
     std::uint64_t io            = 0; // per-call inputs, logits rows and sampling arrays
     std::uint64_t capture_stage = 0; // one snapshot image on its way to the Host; 0 without the prefix cache and on --lossless
