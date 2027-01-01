@@ -402,6 +402,27 @@ int main() {
                 }
             }
         }
+        // Cover both FC1 overflow ranges and a passing grid with padded NVFP4 terms.
+        for (const auto& [height, width] : {std::array{280U, 364U}, std::array{504U, 252U}, std::array{280U, 392U}}) {
+            auto image = std::make_shared<std::vector<PromptMedia>>();
+            image->push_back(item(v::Kind::Image, height, width, 1, 3));
+            const auto& picture = image->front();
+            const auto patch_rows = picture.layout.grid_h * picture.layout.grid_w;
+            const auto image_tokens = picture.positions.back() + 4;
+            const auto label = std::to_string(width) + "x" + std::to_string(height);
+
+            VisionTower resident(bindings, store, patch_rows);
+            const auto expected = overlaid(resident, image, image_tokens, image_tokens, device);
+            for (const auto position : picture.positions) {
+                const auto row = std::span(expected).subspan(std::size_t{position} * kTargetHiddenSize, kTargetHiddenSize);
+                require(std::ranges::all_of(row, [](auto value) { return std::isfinite(bf16(value)); }) &&
+                            std::ranges::any_of(row, [](auto value) { return value != kUntouched; }),
+                        label + ": image row was not encoded to finite values");
+            }
+            VisionTower streamed(pinned_bindings, pinned_store, patch_rows, device.transfer_stream);
+            require(overlaid(streamed, image, image_tokens, image_tokens, device) == expected,
+                    label + ": streamed and resident towers gave different rows");
+        }
         // The largest image, four encodes; the first also loads kernels. Reported, not checked.
         for (const bool from_ram : {false, true}) {
             VisionTower large(from_ram ? pinned_bindings : bindings, from_ram ? pinned_store : store, kVisionPatchRows, device.transfer_stream);
