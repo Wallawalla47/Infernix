@@ -107,10 +107,12 @@ std::uint64_t HostSlabStore::growable_bytes() const noexcept {
 std::uint64_t HostSlabStore::begin_release(PrefixCacheIndex& index, std::uint64_t bytes, HostMemoryWorker& worker) {
     const auto have = static_cast<std::uint32_t>(chunks_.size());
     if (resizing() || bytes == 0 || have <= floor_chunks_) { return 0; }
-    const std::uint64_t chunk = static_cast<std::uint64_t>(per_chunk_) * slab_bytes_;
-    const auto drop           = static_cast<std::uint32_t>(std::min<std::uint64_t>(have, (bytes + chunk - 1U) / chunk));
-    const std::uint32_t keep  = std::max(floor_chunks_, have - drop);
-    if (keep >= have) { return 0; }
+    // Only a suffix can go. Its last chunk may be smaller than a full chunk.
+    std::uint32_t keep = have;
+    while (keep > floor_chunks_ && bytes != 0) {
+        const auto actual = chunks_[--keep]->size();
+        bytes -= std::min<std::uint64_t>(bytes, actual);
+    }
     const std::uint32_t ceiling = index.begin_host_shrink(keep * per_chunk_, per_chunk_);
     if (ceiling >= index.host_slab_limit()) { return 0; } // held entries keep every chunk in use now
     releasing_       = true;

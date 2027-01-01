@@ -118,6 +118,26 @@ pc::HostSlabStore::Progress step_until(pc::HostSlabStore& store, pc::PrefixCache
 // refuse_first_copy (QW-06): the release's first move copies cannot be posted. The plan is cancelled and counted
 // (host_move_refusals), the next steps inside the backoff plan nothing, and once it has passed the release goes on as
 // it would have.
+void test_partial_tail(int device) {
+    infernix::HostMemoryWorker worker(device);
+    // 97 slabs at 16 per chunk. A 12-slab deficit needs the one-slab tail plus a full chunk.
+    for (const auto request : {std::uint64_t{1}, 12 * std::uint64_t{kSlab}, UINT64_MAX}) {
+        auto settings = config();
+        settings.host_slabs = 97;
+        Backend backend;
+        pc::PrefixCacheIndex index(settings, backend);
+        pc::HostSlabStore store(kSlab, 97, 97, kChunk, "partial Host tier");
+        store.set_floor_chunks(1);
+        const std::uint64_t expected = (request == 1 ? 1 : request == UINT64_MAX ? 81 : 17) * kSlab;
+        require(store.begin_release(index, request, worker) == expected, "choose the smallest sufficient actual suffix");
+        const auto step = step_until(store, index, true, worker, [](const auto& p) { return p.release_done; });
+        require(step.released == expected && store.pinned_bytes() == 97 * kSlab - expected, "release respects the floor");
+        require(store.begin_growth(expected, worker) == expected, "grow back to a partial final chunk");
+        step_until(store, index, true, worker, [](const auto& p) { return p.growth_done; });
+        require(store.pinned_bytes() == 97 * kSlab, "restored partial suffix");
+    }
+}
+
 void test_release_and_growth(int device, bool refuse_first_copy = false) {
     infernix::HostMemoryWorker worker(device);
     pc::HostSlabStore store(kSlab, kSlabs, kSlabs, kChunk, "test Host tier");
@@ -314,6 +334,7 @@ int main() {
         return 77;
     }
     try {
+        test_partial_tail(0);
         test_release_and_growth(0);
         test_release_and_growth(0, true);
         test_growth_past_start(0);
