@@ -17,8 +17,7 @@
 // token's regret from under 1 nat to 19.9 (candidates YK-04, 2026-11-08). A token they rank low too is
 // therefore no evidence of a decode-state error; infernix_decode_quality_probe tests that directly.
 //
-// --report FILE also writes each build's per-segment counts as JSON (segments are independent
-// samples, which a comparison pairs between builds).
+// --report FILE keeps segment identity and pairs source clusters between builds.
 //
 // --ngram-volume FILE names a Qwen3.8-Flash-Next n-gram volume (default <artifact>.ngram).
 //
@@ -57,6 +56,7 @@ using Segment = decode_quality::Segment<infernix::TokenId>;
 using File    = decode_quality::File<infernix::TokenId>;
 
 struct SegmentScore {
+    std::uint64_t prompt_digest = 0;
     std::uint64_t tokens = 0;
     std::uint64_t agree  = 0;
     double logprob       = 0.0;
@@ -178,7 +178,8 @@ int main(int argc, char** argv) {
                                         static_cast<std::ptrdiff_t>(segment.offset + segment.prompt_tokens));
                 }
                 // The prompt rebuilt from the corpus must be the one the generator continued, not another of its length.
-                if (!files[run].legacy && decode_quality::prompt_digest(sequence, 0, sequence.size()) != segment.prompt_digest) {
+                score.prompt_digest = decode_quality::prompt_digest(sequence, 0, sequence.size());
+                if (!files[run].legacy && score.prompt_digest != segment.prompt_digest) {
                     throw std::runtime_error(std::string(argv[3 + run]) + " segment " + std::to_string(scores[run].size() - 1) +
                                              ": its prompt differs from the corpus's tokens at that place (same length, other "
                                              "content): was it the same corpus, prompt file and artifact tokenizer?");
@@ -246,16 +247,20 @@ int main(int argc, char** argv) {
             std::vector<decode_quality::ReportRun> report_runs;
             for (std::size_t run = 0; run < runs.size(); ++run) {
                 decode_quality::ReportRun& entry = report_runs.emplace_back();
-                entry.file                       = argv[3 + run];
+                entry.file = argv[3 + run];
+                entry.legacy = files[run].legacy;
                 for (std::size_t s = 0; s < scores[run].size(); ++s) {
                     const SegmentScore& score = scores[run][s];
-                    entry.segments.push_back({.offset = runs[run][s].offset, .tokens = score.tokens, .agree = score.agree,
+                    entry.segments.push_back({.offset = runs[run][s].offset, .prompt_tokens = runs[run][s].prompt_tokens,
+                                              .prompt_digest = score.prompt_digest, .tokens = score.tokens, .agree = score.agree,
                                               .logprob = score.logprob, .regret = score.regret});
                 }
             }
+            std::uint64_t corpus_id = 14695981039346656037ULL;
+            for (unsigned char byte : text.view()) { corpus_id = (corpus_id ^ byte) * 1099511628211ULL; }
             decode_quality::write_report(
                 report_path, decode_quality::build_report(stored ? "stored_activations" : default_route ? "default_route" : "lossless",
-                                                          report_runs));
+                                                          report_runs, decode_quality::hex16(corpus_id), prompt_records));
         }
         return 0;
     } catch (const std::exception& error) {

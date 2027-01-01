@@ -397,7 +397,14 @@ are in [Model-level numerical quality](../docs/maintainer/model-quality.md).
   the lossless route (`EngineOptions::lossless`), BF16 KV, each sequence in one pass. For each build it reports how often the generated token is the reference's most
   probable token given that build's own prefix, the mean reference log-probability and the mean
   regret (top log-probability minus the generated token's); for each pair, the generated prefix
-  they share exactly. `--report FILE` also writes each build's per-segment counts as JSON.
+  they share exactly. The version 2 JSON from `--report FILE` pairs segments by position and
+  records their token digest, length, offset and corpus digest. The descriptive agreement rate
+  weights each segment equally. Identical prompts and overlapping raw token windows belong to
+  one source cluster, including transitive overlaps. The report compares each later run with
+  the first by resampling paired cluster means with equal cluster weight (10,000 draws, 95%
+  percentile interval). It withholds the interval below 20 clusters or for legacy files without
+  verified prompt identity. Different clusters can still share subject matter or provenance.
+  Use independent held-out teacher-forced evaluation for quality claims.
 - `--stored-activations` judges with the artifact's recorded activations instead (BF16 KV, one
   pass): it measures what decoding changes (KV format, chunking, speculation, batching), not the
   cost of the stored activation precision. `--default-route` judges on the default route, fast paths

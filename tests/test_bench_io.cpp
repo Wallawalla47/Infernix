@@ -230,7 +230,27 @@ void test_report(const fs::path& dir) {
     // a file name holding a tab, a quote and a backslash is serialized, not interpolated
     const std::string name = std::string("dir\\with\ttab \"quoted\"") + '\x01' + ".txt";
     const auto report = decode_quality::build_report(
-        "lossless", {{name, {{.offset = 4, .tokens = 3, .agree = 2, .logprob = -1.5, .regret = 0.25}}}});
+        "lossless", {{name, {{.offset = 4, .tokens = 3, .agree = 2, .logprob = -1.5, .regret = 0.25}}}}, "corpus", true);
+    decode_quality::ReportRun a{"a"}, b{"b"};
+    for (std::size_t i = 0; i < 256; ++i) {
+        a.segments.push_back({.offset = i, .prompt_tokens = 2, .prompt_digest = i % 4, .tokens = 2, .agree = 1});
+    }
+    b.segments = a.segments;
+    auto pairs = decode_quality::build_report("lossless", {a, b}, "corpus", true);
+    check(pairs["unique_prompts"] == 4 && pairs["source_clusters"] == 4 &&
+          pairs["paired_agreement"][0]["cluster_mean_delta_95"].is_null(), "repeated prompts do not narrow confidence");
+    for (std::size_t i = 0; i < a.segments.size(); ++i) { a.segments[i].prompt_digest = i; }
+    check(decode_quality::build_report("lossless", {a}, "corpus", false)["source_clusters"] == 1,
+          "overlap connects raw windows transitively");
+    for (auto& row : a.segments) { row.offset *= 2; }
+    b.segments = a.segments;
+    for (auto& row : b.segments) { row.agree = 2; }
+    pairs = decode_quality::build_report("lossless", {a, b}, "corpus", false);
+    check(pairs["source_clusters"] == 256 && pairs["paired_agreement"][0]["cluster_mean_delta_95"][0] == 0.5,
+          "disjoint windows contribute one paired difference each");
+    b.legacy = true;
+    check(decode_quality::build_report("lossless", {a, b}, "corpus", false)["paired_agreement"][0]["cluster_mean_delta_95"].is_null(),
+          "legacy rows cannot certify their identity");
     const fs::path path = dir / "report.json";
     spit(path, "previous");
     decode_quality::write_report(path, report);
