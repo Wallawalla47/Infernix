@@ -84,6 +84,9 @@ Expected oracle(const std::vector<std::uint16_t>& logits, std::int32_t physical_
         } else {
             permitted.push_back(-(descriptor + 2));
         }
+        auto sorted = permitted;
+        std::sort(sorted.begin(), sorted.end());
+        if (std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end()) { continue; }
         // A set naming a token outside the valid rows leaves its column untouched.
         if (std::any_of(permitted.begin(), permitted.end(),
                         [&](std::int32_t token) { return token < 0 || token >= valid_rows; })) {
@@ -325,6 +328,13 @@ int run_validation_cases() {
         ops::constrain_logits(logits, nullptr, descriptors, choices, counts, 8, wrong,
                               nullptr, nullptr, nullptr);
     });
+    failures += expect_invalid("constrain_logits rejects one descriptor for two outputs", [&] {
+        ops::constrain_logits(records, nullptr, descriptors, choices, counts, 8, records, nullptr, nullptr, nullptr);
+    });
+    failures += expect_invalid("constrain_logits rejects overlapping output slices", [&] {
+        Tensor slice(static_cast<float*>(record_data.p) + 1, DType::FP32, {kRecord, 3});
+        ops::constrain_logits(records, nullptr, descriptors, choices, counts, 8, slice, nullptr, nullptr, nullptr);
+    });
     failures += expect_invalid("constrain_logits rejects records aliasing logits", [&] {
         Tensor alias(logits_data.p, DType::FP32, {kRecord, 3});
         ops::constrain_logits(logits, nullptr, descriptors, choices, counts, 8, alias,
@@ -370,6 +380,32 @@ INFERNIX_OP_TEST(token_constraint) {
     choices[2 * kChoices]      = 7;
 
     int failures = 0;
+    {
+        std::vector<std::int32_t> ids(kChoices);
+        for (int i = 0; i < kChoices; ++i) { ids[i] = i; }
+        for (float offset : {1073741824.0F, -1073741824.0F}) {
+            failures += run_case("large offset", 8, 4, std::vector<std::uint16_t>(8, f32_to_bf16(offset)),
+                                 {0}, ids, {2}, true);
+            DeviceBuffer x(8 * sizeof(float)), desc(sizeof(int)), table(kChoices * sizeof(int)), size(sizeof(int)),
+                         record(kRecord * sizeof(float));
+            const int index = 0, count = 2;
+            x.copy_from_host(std::vector<float>(8, offset).data(), 8 * sizeof(float));
+            desc.copy_from_host(&index, sizeof(int));
+            table.copy_from_host(ids.data(), kChoices * sizeof(int));
+            size.copy_from_host(&count, sizeof(int));
+            Tensor logits(x.p, DType::FP32, {8}), receipt(record.p, DType::FP32, {kRecord});
+            ops::constrain_logits(logits, nullptr, Tensor(desc.p, DType::I32, {1}), Tensor(table.p, DType::I32, {kChoices}),
+                                  Tensor(size.p, DType::I32, {1}), 4, receipt, nullptr, nullptr, nullptr);
+            const auto got = from_device<float>(record.p, kRecord);
+            if (std::abs(got[kChoices] - 0.5F) > 1e-6F || std::abs(got[kChoices + 1] + std::log(2.0)) > 1e-6) {
+                std::cerr << "offset changed constrained mass\n";
+                ++failures;
+            }
+        }
+        ids.back() = ids.front();
+        failures += run_case("duplicate last token", 19, 18, random_logits(19, 18, 2, 8), {0, -3}, ids,
+                             {kChoices}, true, std::vector<std::int32_t>(2 * kObserve, 0));
+    }
     // Production vocabulary: unconstrained, both sets, forced and an untouched invalid set index.
     const std::vector<std::int32_t> mixed{-1, 0, 1, -2 - 92, 0, -1, 3, 2};
     failures += run_case("constrain_logits full vocabulary", 248320, 248077,

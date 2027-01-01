@@ -65,10 +65,11 @@ void constrain_logits(Tensor& logits, Tensor* argmax, const Tensor& descriptors,
     const Tensor* outputs[] = {&logits, &records, argmax, observed};
     const Tensor* inputs[]  = {&descriptors, &choices, &choice_counts, observe};
     if (argmax != nullptr) { require(*argmax, DType::I32, columns, 1, "argmax"); }
-    for (const Tensor* output : outputs) {
+    for (std::size_t i = 0; i < std::size(outputs); ++i) {
+        const auto* output = outputs[i];
         if (output == nullptr) { continue; }
-        for (const Tensor* other : outputs) {
-            if (other != nullptr && other != output && overlaps(*output, *other)) {
+        for (std::size_t j = 0; j < i; ++j) {
+            if (outputs[j] && overlaps(*output, *outputs[j])) {
                 throw std::invalid_argument("constrain_logits: outputs must not overlap");
             }
         }

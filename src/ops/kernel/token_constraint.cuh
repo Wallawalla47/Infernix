@@ -39,7 +39,10 @@ __launch_bounds__(BlockSize) __global__
             if (n < 1 || n > kTokenConstraintChoices) { n = 0; }
             for (std::int32_t i = 0; i < n; ++i) {
                 const std::int32_t token = choices[descriptor * kTokenConstraintChoices + i];
-                permitted[i]             = token;
+                for (std::int32_t j = 0; j < i; ++j) {
+                    if (permitted[j] == token) { n = 0; break; }
+                }
+                permitted[i] = token;
                 if (token < 0 || token >= valid_rows) { n = 0; }
             }
         } else {
@@ -93,7 +96,7 @@ __launch_bounds__(BlockSize) __global__
             record[i] = i < n ? expf(logprob_logit(saved[i]) - maximum) / sum : 0.0f;
         }
         // The mass from its log: min(1, exp(x)) == exp(min(0, x)), so the mass keeps its bits.
-        const float log_mass                = fminf(0.0f, maximum + logf(sum) - full.maximum - full.log_sum);
+        const float log_mass                = fminf(0.0f, __fsub_rn(maximum, full.maximum) + (logf(sum) - full.log_sum));
         record[kTokenConstraintChoices]     = expf(log_mass);
         record[kTokenConstraintChoices + 1] = log_mass;
         if (argmax != nullptr) { argmax[column] = permitted[best]; }
