@@ -1,5 +1,7 @@
 #include "runtime/speculative/record_predictor.h"
 
+#include "text/unicode.h"
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -886,13 +888,18 @@ NgramMatch RecordPredictor::propose(std::size_t most) {
     constexpr std::size_t kContext = 48;
     std::size_t begin              = 0;
     for (std::size_t i = token_ends_.size(); i-- > 0;) {
-        if (text_.size() - token_ends_[i] >= kContext) {
+        // A byte token can end inside a scalar. Keep both boundaries aligned.
+        if (text_.size() - token_ends_[i] >= kContext && (text_[token_ends_[i]] & 0xc0) != 0x80) {
             begin = token_ends_[i];
             break;
         }
     }
     const std::size_t context = text_.size() - begin;
-    std::vector<TokenId> ids  = sources_->encode(text_.substr(begin) + ahead);
+    // A prediction may complete a partial scalar, or itself end in a fragment.
+    // Decline only this draft when the combined input cannot be tokenized.
+    const std::string input = text_.substr(begin) + ahead;
+    if (!text::unicode_internal::valid_utf8(input)) { return out; }
+    std::vector<TokenId> ids = sources_->encode(input);
     std::size_t bytes = 0, first = 0;
     for (; first < ids.size() && bytes < context; ++first) { bytes += sources_->bytes(ids[first]).size(); }
     if (bytes != context) { return out; }

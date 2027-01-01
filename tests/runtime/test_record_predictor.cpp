@@ -6,6 +6,8 @@
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/record_predictor.h"
 
+#include "text/unicode.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -118,6 +120,36 @@ void expect(const std::string& what, const Score& score, double a_round, double 
     if (score.a_round() >= a_round && score.right() >= right) { return; }
     std::fprintf(stderr, "FAIL: %s: wanted %.2f tokens a round, %.0f %% right%c", what.c_str(), a_round, 100 * right, 10);
     ++failures;
+}
+
+// A tokenizer can split a scalar across tokens, even though it requires
+// complete scalars at the input of its encoder. Exercise every split point.
+void test_byte_tokens() {
+    const std::string emoji = "\xF0\x9F\xAB\xA8\xF0\x9F\xA6\xA4";
+    for (const std::string& mark : {std::string("dodo"), emoji, std::string("\xc3\xa9\xe4\xb8\xad"),
+                                    std::string("\xf0\x9f"), std::string("\xed\xa0\x80"), std::string("\xc0\x80"),
+                                    std::string("\xf4\x90\x80\x80")}) {
+        for (bool table : {false, true}) {
+            Words words;
+            auto sources = std::make_shared<RecordSources>();
+            sources->bytes = [&](TokenId id) { return words.bytes(id); };
+            sources->encode = [&](std::string_view text) {
+                (void)infernix::text::unicode_internal::utf8_codepoints(text, "strict record tokenizer");
+                return words.encode(text);
+            };
+            RecordPredictor predictor(sources);
+            const auto rows = repeated(40, [&](int i) {
+                return table ? "| " + std::to_string(i) + " | " + mark + " | yes |\n"
+                             : "{\"id\":" + std::to_string(i) + ",\"mark\":\"" + mark + "\",\"done\":true}\n";
+            });
+            int proposals = 0;
+            for (TokenId id : words.encode(rows)) {
+                predictor.append(id);
+                proposals += !predictor.propose(15).tokens.empty();
+            }
+            if (mark == emoji || mark == "dodo") { require(proposals > 40, "lost valid table or list drafts"); }
+        }
+    }
 }
 
 void test_series() {
@@ -487,6 +519,7 @@ void test_beside_copies() {
 
 int main() {
     try {
+        test_byte_tokens();
         test_series();
         test_lists_of_the_prompt();
         test_prompt_tables();

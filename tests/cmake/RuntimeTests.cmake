@@ -62,7 +62,7 @@ infernix_add_test(infernix_copy_policy_test CPU
 # The next record of a reply that writes a list, drafted by its fields' rules or from a list in the prompt.
 infernix_add_test(infernix_record_predictor_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_record_predictor.cpp"
-  LIBRARIES infernix_runtime_support)
+  LIBRARIES infernix_runtime_support infernix_text)
 
 # The same choice before drafting, for a serial drafter or several requests a round.
 infernix_add_test(infernix_draft_depth_test CPU

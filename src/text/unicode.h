@@ -16,6 +16,7 @@ struct CodepointSpan {
 };
 
 std::string normalize_nfc(std::string_view text);
+bool valid_utf8(std::string_view text) noexcept;
 CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset,
                                 std::string_view context);
 
