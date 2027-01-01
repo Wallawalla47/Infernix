@@ -43,51 +43,54 @@ std::optional<bool> startup_capture() noexcept {
 namespace detail {
 
 std::optional<ProgramImpl::GraphSlot> ProgramImpl::graph_slot(const DecodeGraph& graph) const {
-    if (&graph == &close_graph_) { return GraphSlot{"thinking close", 1, kCloseWidth}; }
+    using Type = RouteTraceGraph;
+    if (&graph == &close_graph_) { return GraphSlot{Type::ThinkingClose, "thinking close", 1, kCloseWidth}; }
     const auto prompt = runtime::expert_offload::route_trace_index(prompt_graphs_, &graph);
-    if (prompt >= 0) { return GraphSlot{"prompt", 1, kFirstPromptWidth + static_cast<int>(prompt)}; }
+    if (prompt >= 0) { return GraphSlot{Type::Prompt, "prompt", 1, kFirstPromptWidth + static_cast<int>(prompt)}; }
     for (bool screened : {false, true}) {
         const auto at = runtime::expert_offload::route_trace_index(screened ? dense_screened_ : dense_verify_, &graph);
-        if (at >= 0) { return GraphSlot{screened ? "short screened" : "short", 1, static_cast<int>(at) + 2}; }
+        if (at >= 0) { return GraphSlot{screened ? Type::ShortScreened : Type::Short,
+                                      screened ? "short screened" : "short", 1, static_cast<int>(at) + 2}; }
     }
     // Each family's slots and its second index's stride: batch x width (decode 1), batch x draft steps.
     struct Family {
+        Type type;
         const char* name;
         std::span<const DecodeGraph> slots;
         std::int32_t stride;
         bool cut = false; // of cut_graphs_
     };
     const Family families[] = {
-        {"decode", graphs_, 1},
-        {"screened decode", screened_graphs_, 1},
-        {"verify", verify_graphs_, max_width_},
-        {"screened verify", screened_verify_graphs_, max_width_},
-        {"tree", tree_graphs_, max_width_},
-        {"screened tree", screened_tree_graphs_, max_width_},
-        {"commit", commit_graphs_, max_width_},
-        {"packed verify", packed_graphs_, kPackedColumns}, // requests x columns in all
-        {"screened packed verify", screened_packed_graphs_, kPackedColumns},
-        {"packed commit", packed_commit_graphs_, kPackedColumns},
-        {"MTP draft", mtp_draft_graphs_, mtp_k_},
-        {"sampled MTP draft", mtp_sampled_graphs_, mtp_k_},
-        {"gated MTP draft", mtp_gated_graphs_, mtp_k_},
-        {"MTP catch-up", mtp_catch_graphs_, max_width_},
-        {"DFlash2 proposal", dflash_propose_graphs_, 1},
-        {"DFlash2 context", dflash_context_graphs_, max_width_},
-        {"cut decode", cut_graphs_.decode, 1, true},
-        {"cut screened decode", cut_graphs_.screened_decode, 1, true},
-        {"cut verify", cut_graphs_.verify, max_width_, true},
-        {"cut screened verify", cut_graphs_.screened_verify, max_width_, true},
-        {"cut tree", cut_graphs_.tree, max_width_, true},
-        {"cut screened tree", cut_graphs_.screened_tree, max_width_, true},
-        {"cut packed verify", cut_graphs_.packed, kPackedColumns, true},
-        {"cut screened packed verify", cut_graphs_.screened_packed, kPackedColumns, true},
+        {Type::Decode, "decode", graphs_, 1},
+        {Type::ScreenedDecode, "screened decode", screened_graphs_, 1},
+        {Type::Verify, "verify", verify_graphs_, max_width_},
+        {Type::ScreenedVerify, "screened verify", screened_verify_graphs_, max_width_},
+        {Type::Tree, "tree", tree_graphs_, max_width_},
+        {Type::ScreenedTree, "screened tree", screened_tree_graphs_, max_width_},
+        {Type::Commit, "commit", commit_graphs_, max_width_},
+        {Type::PackedVerify, "packed verify", packed_graphs_, kPackedColumns}, // requests x columns in all
+        {Type::ScreenedPackedVerify, "screened packed verify", screened_packed_graphs_, kPackedColumns},
+        {Type::PackedCommit, "packed commit", packed_commit_graphs_, kPackedColumns},
+        {Type::MtpDraft, "MTP draft", mtp_draft_graphs_, mtp_k_},
+        {Type::SampledMtpDraft, "sampled MTP draft", mtp_sampled_graphs_, mtp_k_},
+        {Type::GatedMtpDraft, "gated MTP draft", mtp_gated_graphs_, mtp_k_},
+        {Type::MtpCatchUp, "MTP catch-up", mtp_catch_graphs_, max_width_},
+        {Type::DFlashPropose, "DFlash2 proposal", dflash_propose_graphs_, 1},
+        {Type::DFlashCatchUp, "DFlash2 context", dflash_context_graphs_, max_width_},
+        {Type::CutDecode, "cut decode", cut_graphs_.decode, 1, true},
+        {Type::CutScreenedDecode, "cut screened decode", cut_graphs_.screened_decode, 1, true},
+        {Type::CutVerify, "cut verify", cut_graphs_.verify, max_width_, true},
+        {Type::CutScreenedVerify, "cut screened verify", cut_graphs_.screened_verify, max_width_, true},
+        {Type::CutTree, "cut tree", cut_graphs_.tree, max_width_, true},
+        {Type::CutScreenedTree, "cut screened tree", cut_graphs_.screened_tree, max_width_, true},
+        {Type::CutPackedVerify, "cut packed verify", cut_graphs_.packed, kPackedColumns, true},
+        {Type::CutScreenedPackedVerify, "cut screened packed verify", cut_graphs_.screened_packed, kPackedColumns, true},
     };
     for (const Family& family : families) {
         const std::ptrdiff_t at = runtime::expert_offload::route_trace_index(family.slots, &graph);
         if (at < 0 || family.stride <= 0) { continue; }
         const auto stride = static_cast<std::ptrdiff_t>(family.stride);
-        return GraphSlot{family.name, static_cast<std::int32_t>(at / stride + 1), static_cast<std::int32_t>(at % stride + 1), family.cut};
+        return GraphSlot{family.type, family.name, static_cast<std::int32_t>(at / stride + 1), static_cast<std::int32_t>(at % stride + 1), family.cut};
     }
     return std::nullopt;
 }
@@ -450,44 +453,9 @@ void ProgramImpl::prepare_graph(DecodeGraph& graph, const std::function<void()>&
 }
 
 void ProgramImpl::trace_graph(const DecodeGraph& graph, std::size_t free_before) {
-    RouteTraceGraph family = RouteTraceGraph::Decode;
-    std::ptrdiff_t at      = route_trace_index(graphs_, &graph);
-    std::ptrdiff_t stride  = 1;
-    if (at < 0) { at = route_trace_index(screened_graphs_, &graph); }
-    if (at < 0) { at = route_trace_index(cut_graphs_.decode, &graph); }
-    if (at < 0) { at = route_trace_index(cut_graphs_.screened_decode, &graph); }
-    if (at < 0 && ((at = route_trace_index(verify_graphs_, &graph)) >= 0 ||
-                   (at = route_trace_index(screened_verify_graphs_, &graph)) >= 0 ||
-                   (at = route_trace_index(tree_graphs_, &graph)) >= 0 ||
-                   (at = route_trace_index(screened_tree_graphs_, &graph)) >= 0 ||
-                   (at = route_trace_index(cut_graphs_.verify, &graph)) >= 0 ||
-                   (at = route_trace_index(cut_graphs_.screened_verify, &graph)) >= 0 ||
-                   (at = route_trace_index(cut_graphs_.tree, &graph)) >= 0 ||
-                   (at = route_trace_index(cut_graphs_.screened_tree, &graph)) >= 0)) {
-        family = RouteTraceGraph::Verify;
-        stride = max_width_;
-    } else if (at < 0 && ((at = route_trace_index(packed_graphs_, &graph)) >= 0 ||
-                          (at = route_trace_index(screened_packed_graphs_, &graph)) >= 0 ||
-                          (at = route_trace_index(cut_graphs_.packed, &graph)) >= 0 ||
-                          (at = route_trace_index(cut_graphs_.screened_packed, &graph)) >= 0)) {
-        family = RouteTraceGraph::Verify;
-        stride = kPackedColumns;
-    } else if (at < 0 && ((at = route_trace_index(mtp_draft_graphs_, &graph)) >= 0 ||
-                          (at = route_trace_index(mtp_sampled_graphs_, &graph)) >= 0 ||
-                          (at = route_trace_index(mtp_gated_graphs_, &graph)) >= 0)) {
-        family = RouteTraceGraph::MtpDraft;
-        stride = mtp_k_;
-    } else if (at < 0 && (at = route_trace_index(mtp_catch_graphs_, &graph)) >= 0) {
-        family = RouteTraceGraph::MtpCatchUp;
-        stride = max_width_;
-    } else if (at < 0 && (at = route_trace_index(dflash_propose_graphs_, &graph)) >= 0) {
-        family = RouteTraceGraph::DFlashPropose;
-    } else if (at < 0 && (at = route_trace_index(dflash_context_graphs_, &graph)) >= 0) {
-        family = RouteTraceGraph::DFlashCatchUp;
-        stride = max_width_;
-    }
-    if (at < 0) { return; }
-    trace_->graph(family, static_cast<std::uint32_t>(at / stride + 1), static_cast<std::uint32_t>(at % stride + 1),
+    const auto slot = graph_slot(graph);
+    if (!slot) { throw std::logic_error("unclassified Qwen4 graph executable"); }
+    trace_->graph(slot->type, static_cast<std::uint32_t>(slot->rows), static_cast<std::uint32_t>(slot->columns),
                   free_before, trace_free());
 }
 

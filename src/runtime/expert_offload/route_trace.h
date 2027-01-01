@@ -10,10 +10,11 @@
 // memory outside graph capture, so it never changes execution.
 //
 // File, little-endian. A 64-byte header:
-//   char magic[8] = "NRTRACE1"; u32 version = 3, layers, experts, top_k, frames, max_columns,
+//   char magic[8] = "NRTRACE1"; u32 version = 4, layers, experts, top_k, frames, max_columns,
 //   lanes, max_width, mtp_draft_tokens, ngram_draft_tokens, prefill_chunk; u32 reserved[3] = 0
 //   (version 1 stamped each round's eighth word 0; version 2 stamps the round's frame count
-//   there, since the elastic pool's size changes over the run; version 3 adds Phase records.)
+//   there, since the elastic pool's size changes over the run; version 3 adds Phase records.
+//   Version 4 distinguishes Qwen4 executable variants and includes both commit families.)
 // then one record per event, in execution order, each starting with eight u32 words whose first
 // is the kind:
 //   Round (kind 0-3, RouteTraceKind):
@@ -52,7 +53,34 @@ enum class RouteTraceKind : std::uint32_t { PrefillChunk = 0, ForcedTokens = 1, 
 // measured ones.
 enum class RouteTracePhase : std::uint32_t { Prime = 0, Warmup = 1, Measured = 2 };
 enum class RouteTraceGraph : std::uint32_t {
-    Decode = 0, Verify = 1, MtpDraft = 2, MtpCatchUp = 3, DFlashPropose = 4, DFlashCatchUp = 5
+    Decode = 0,
+    Verify = 1,
+    MtpDraft = 2,
+    MtpCatchUp = 3,
+    DFlashPropose = 4,
+    DFlashCatchUp = 5,
+    Commit = 6,
+    PackedCommit = 7,
+    ScreenedDecode = 8,
+    ScreenedVerify = 9,
+    Tree = 10,
+    ScreenedTree = 11,
+    PackedVerify = 12,
+    ScreenedPackedVerify = 13,
+    SampledMtpDraft = 14,
+    GatedMtpDraft = 15,
+    CutDecode = 16,
+    CutScreenedDecode = 17,
+    CutVerify = 18,
+    CutScreenedVerify = 19,
+    CutTree = 20,
+    CutScreenedTree = 21,
+    CutPackedVerify = 22,
+    CutScreenedPackedVerify = 23,
+    ThinkingClose = 24,
+    Prompt = 25,
+    Short = 26,
+    ShortScreened = 27
 };
 
 struct RouteTraceSetup {

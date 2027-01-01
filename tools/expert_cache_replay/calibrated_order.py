@@ -105,8 +105,8 @@ def read_header(path):
     if len(data) < 64:
         raise ValueError(f'{path}: too short for a route trace header')
     magic, *words = struct.unpack_from('<8s14I', data, 0)
-    if magic != b'NRTRACE1' or words[0] != ht.TRACE_VERSION:
-        raise ValueError(f'{path}: not a version {ht.TRACE_VERSION} route trace')
+    if magic != b'NRTRACE1' or words[0] not in (3, ht.TRACE_VERSION):
+        raise ValueError(f'{path}: unsupported route trace version')
     return dict(zip(ht.HEADER_FIELDS, words[:len(ht.HEADER_FIELDS)]))
 
 

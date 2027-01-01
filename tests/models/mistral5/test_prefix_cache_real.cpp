@@ -386,7 +386,7 @@ void verify_trace(const std::filesystem::path& path) {
     };
     std::array<unsigned, 16> header;
     read(header);
-    require(!std::memcmp(header.data(), "NRTRACE1", 8) && header[2] == 3 && header[3] > 0 &&
+    require(!std::memcmp(header.data(), "NRTRACE1", 8) && header[2] == 4 && header[3] > 0 &&
             header[4] == 512 && header[5] == 10 && header[6] && header[7] == 128 &&
             header[8] == 1 && header[9] == 2 && header[10] == 1 && header[12] == 128,
             "expert trace setup");

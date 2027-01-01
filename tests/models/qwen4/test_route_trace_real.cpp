@@ -59,6 +59,7 @@ struct Outcome {
 };
 
 struct RunConfig {
+    std::string drafter;
     std::uint32_t max_context = 16384, mtp = 0, ngram = 0, concurrency = 1;
 };
 
@@ -110,7 +111,13 @@ infernix::EngineOptions engine_options(const char* artifact, const char* ngram_v
     options.max_pending_requests = std::max<std::uint32_t>(options.max_pending_requests,
                                                            static_cast<std::uint32_t>(prompts));
     options.pending_timeout_ms   = 3'600'000;
-    if (config.mtp > 0) {
+    if (!config.drafter.empty()) {
+        if (config.mtp) { throw std::invalid_argument("select only one drafter"); }
+        options.speculative.backend = infernix::SpeculativeBackend::DFlash2;
+        options.speculative.draft_model = config.drafter;
+        options.speculative.draft_tokens = 7;
+        options.speculative.draft_tokens_auto = true;
+    } else if (config.mtp > 0) {
         options.speculative.backend       = infernix::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens  = config.mtp;
         options.speculative.proposal_head = infernix::ProposalHead::Optimized;
@@ -202,10 +209,36 @@ std::map<std::string, std::vector<infernix::TokenId>> read_ids(const std::filesy
     return out;
 }
 
-const char* family_name(std::uint32_t family) {
-    static const char* const names[] = {"decode", "verify", "mtp draft", "mtp catch-up"};
-    return family < 4 ? names[family] : "?";
-}
+constexpr const char* kFamilies[] = {
+    "decode",
+    "verify",
+    "MTP draft",
+    "MTP catch-up",
+    "DFlash2 proposal",
+    "DFlash2 context",
+    "commit",
+    "packed commit",
+    "screened decode",
+    "screened verify",
+    "tree",
+    "screened tree",
+    "packed verify",
+    "screened packed verify",
+    "sampled MTP draft",
+    "gated MTP draft",
+    "cut decode",
+    "cut screened decode",
+    "cut verify",
+    "cut screened verify",
+    "cut tree",
+    "cut screened tree",
+    "cut packed verify",
+    "cut screened packed verify",
+    "thinking close",
+    "prompt",
+    "short",
+    "short screened"
+};
 
 // Re-reads the trace and checks it against the requests. A prefill chunk at position 0 starts the
 // next request (FIFO order) on its lane; that request's chunks are contiguous over its prompt, and
@@ -220,7 +253,7 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
     }
     std::uint32_t header[16]{};
     in.read(reinterpret_cast<char*>(header), sizeof(header));
-    if (!in || std::memcmp(header, "NRTRACE1", 8) != 0 || header[2] != 3) {
+    if (!in || std::memcmp(header, "NRTRACE1", 8) != 0 || header[2] != 4) {
         std::cerr << "trace header is invalid\n";
         return 1;
     }
@@ -244,10 +277,6 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
         long long bytes      = 0;
     };
     std::vector<Graph> graphs;
-    // A record names a graph by family, rows and width. The Program keeps several graphs of one such shape, each captured
-    // once: with the whole and with the screened head (decode), these for chains, trees and packed rounds (verify), and
-    // the greedy, sampled and gated drafts (MTP draft).
-    constexpr std::array<std::uint32_t, 4> kForms{2, 6, 3, 1};
     std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> graph_slots;
     std::uint64_t records = 0, bytes = sizeof(header);
     std::uint32_t frames_min = 0xFFFFFFFFU, frames_max = 0;
@@ -269,8 +298,8 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
         if (kind == 4) {
             const auto before = static_cast<long long>(head[4] | (static_cast<std::uint64_t>(head[5]) << 32));
             const auto after  = static_cast<long long>(head[6] | (static_cast<std::uint64_t>(head[7]) << 32));
-            if (head[1] > 3 || head[2] == 0 || head[2] > lanes || head[3] == 0) { return fail("malformed graph"); }
-            if (++graph_slots[{head[1], head[2], head[3]}] > kForms[head[1]]) {
+            if (head[1] >= std::size(kFamilies) || head[2] == 0 || head[3] == 0) { return fail("malformed graph"); }
+            if (++graph_slots[{head[1], head[2], head[3]}] > 1) {
                 return fail("a graph was instantiated twice");
             }
             graphs.push_back({head[1], head[2], head[3], before - after});
@@ -380,6 +409,15 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
     std::printf("trace: %llu records, %.1f MiB\n", static_cast<unsigned long long>(records),
                 static_cast<double>(bytes) / (1 << 20));
 
+    for (const auto& g : graphs) {
+        if (g.family == 1 || g.family == 12) {
+            const auto commit = g.family == 1 ? 6U : 7U;
+            if (!graph_slots.contains({commit, g.batch, g.width})) {
+                std::cerr << "verification graph missing matching commit\n";
+                return 1;
+            }
+        }
+    }
     // RM0d: device memory per graph executable (device free before its capture minus after its
     // instantiation and first launch).
     std::sort(graphs.begin(), graphs.end(), [](const Graph& a, const Graph& b) {
@@ -387,12 +425,12 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
     });
     long long total = 0, largest = 0;
     for (const auto& g : graphs) {
-        std::printf("graph %-12s batch %u width %2u: %+8.2f MiB\n", family_name(g.family), g.batch, g.width,
+        std::printf("graph %-12s batch %u width %2u: %+8.2f MiB\n", kFamilies[g.family], g.batch, g.width,
                     static_cast<double>(g.bytes) / (1 << 20));
         total += g.bytes;
         largest = std::max(largest, g.bytes);
     }
-    for (std::uint32_t family = 0; family < 4; ++family) {
+    for (std::uint32_t family = 0; family < std::size(kFamilies); ++family) {
         long long sum = 0, count = 0;
         for (const auto& g : graphs) {
             if (g.family == family) {
@@ -401,7 +439,7 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
             }
         }
         if (count > 0) {
-            std::printf("graphs %-12s %3lld executables, %8.2f MiB, %.2f MiB each\n", family_name(family), count,
+            std::printf("graphs %-12s %3lld executables, %8.2f MiB, %.2f MiB each\n", kFamilies[family], count,
                         static_cast<double>(sum) / (1 << 20), static_cast<double>(sum) / (1 << 20) / count);
         }
     }
@@ -434,6 +472,8 @@ int main(int argc, char** argv) {
             };
             if (arg == "--max-context") {
                 config.max_context = static_cast<std::uint32_t>(std::stoul(value()));
+            } else if (arg == "--drafter") {
+                config.drafter = value();
             } else if (arg == "--mtp") {
                 config.mtp = static_cast<std::uint32_t>(std::stoul(value()));
             } else if (arg == "--ngram") {
@@ -507,7 +547,7 @@ int main(int argc, char** argv) {
                 out << '\n';
             }
         }
-        failures += check_trace(trace, prompts, traced, config.mtp > 0 || config.ngram > 0);
+        failures += check_trace(trace, prompts, traced, !config.drafter.empty() || config.mtp > 0 || config.ngram > 0);
         std::printf("total %.1f s; %s\n",
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
                     failures == 0 ? "PASS" : "FAIL");

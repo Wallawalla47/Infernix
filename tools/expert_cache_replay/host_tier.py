@@ -114,7 +114,37 @@ HEADER_FIELDS = ('version', 'layers', 'experts', 'top_k', 'frames', 'max_columns
                  'mtp_draft_tokens', 'ngram_draft_tokens', 'prefill_chunk')
 # The engine's route-trace version (route_trace.h). Version 2 stamps each round's eighth header word
 # with the round's expert-pool frame count; version 1 left it reserved (0). Version 3 adds Phase records (DR-855).
-TRACE_VERSION = 3
+TRACE_VERSION = 4
+GRAPH_FAMILIES = (
+    'decode',
+    'verify',
+    'MTP draft',
+    'MTP catch-up',
+    'DFlash2 proposal',
+    'DFlash2 context',
+    'commit',
+    'packed commit',
+    'screened decode',
+    'screened verify',
+    'tree',
+    'screened tree',
+    'packed verify',
+    'screened packed verify',
+    'sampled MTP draft',
+    'gated MTP draft',
+    'cut decode',
+    'cut screened decode',
+    'cut verify',
+    'cut screened verify',
+    'cut tree',
+    'cut screened tree',
+    'cut packed verify',
+    'cut screened packed verify',
+    'thinking close',
+    'prompt',
+    'short',
+    'short screened',
+)
 DEFAULT_POLICIES = 'lfu:8,lfu:16,lfu:32,lfu:64,lfu:128,lfu:256,lru,clock'
 
 
@@ -152,10 +182,11 @@ def read_trace(path):
     if len(data) < 64:
         raise ValueError(f'{path}: too short for a route trace header')
     magic, *words = struct.unpack_from('<8s14I', data, 0)
-    if magic != b'NRTRACE1' or words[0] != TRACE_VERSION:
-        raise ValueError(f'{path}: not a version {TRACE_VERSION} route trace')
+    if magic != b'NRTRACE1' or words[0] not in (3, TRACE_VERSION):
+        raise ValueError(f'{path}: unsupported route trace version')
     header = dict(zip(HEADER_FIELDS, words[:len(HEADER_FIELDS)]))
     layers, top_k = header['layers'], header['top_k']
+    header['graph_slots_complete'] = words[0] >= 4
     trace = Trace(header)
     off = 64
     phase = test = -1
@@ -172,7 +203,12 @@ def read_trace(path):
             trace.phases.append((len(trace.rounds), phase, test))
             continue
         if kind == GRAPH:
-            trace.graphs.append({'family': head[1], 'batch': head[2], 'width': head[3],
+            complete = header['graph_slots_complete']
+            if head[1] >= (len(GRAPH_FAMILIES) if complete else 6) or not head[2] or not head[3]:
+                raise ValueError(f'{path}: invalid graph slot at byte {off - 32}')
+            label = GRAPH_FAMILIES[head[1]]
+            trace.graphs.append({'name': label if complete else f'legacy {label} (variant unknown)',
+                                 'family': head[1], 'batch': head[2], 'width': head[3],
                                  'free_before': head[4] | head[5] << 32, 'free_after': head[6] | head[7] << 32})
             continue
         if kind > VERIFY:

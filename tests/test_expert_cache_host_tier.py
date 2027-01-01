@@ -71,6 +71,7 @@ def test_parser_reads_the_engine_record_layout(tmp_path):
     assert second.live.tolist() == [True, True, True, False]
     assert second.routes[0, 3].tolist() == [1, 0]
     assert first.frames == 8340 and second.frames == 8321
+    assert not trace.header['graph_slots_complete']
     g = trace.graphs[0]
     assert (g['family'], g['batch'], g['width']) == (1, 2, 2)
     assert g['free_before'] == 5 << 32 and g['free_after'] == 0x40000000 | 4 << 32
@@ -333,3 +334,15 @@ def test_profile_priors_keep_their_identity_geometry_and_the_decode_denominator(
     metrics.by_kind[ht.FORCED].update(tokens=30)
     summary = metrics.summary()
     assert summary["decode_tokens"] == 10 and summary["decode_vram_misses_per_token"] == pytest.approx(1.0)
+
+
+def test_complete_graph_slots(tmp_path):
+    path = tmp_path / "trace.bin"
+    slots = [1, 6, 12, 7, 4, 5, 22, 23]
+    records = b"".join(struct.pack("<8I", 4, family, 2, 4, 40, 0, 30, 0) for family in slots)
+    path.write_bytes(struct.pack("<8s14I", b"NRTRACE1", 4, 2, 8, 2, 5, 4, 2, 2, 1, 0, 3, 0, 0, 0) + records)
+    trace = ht.read_trace(path)
+    assert trace.header["graph_slots_complete"]
+    assert [g["name"] for g in trace.graphs] == [
+        "verify", "commit", "packed verify", "packed commit", "DFlash2 proposal",
+        "DFlash2 context", "cut packed verify", "cut screened packed verify"]

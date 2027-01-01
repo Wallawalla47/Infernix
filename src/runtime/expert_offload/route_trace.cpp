@@ -14,7 +14,7 @@
 namespace infernix::runtime::expert_offload {
 namespace {
 
-constexpr std::uint32_t kVersion = 3;
+constexpr std::uint32_t kVersion = 4;
 constexpr std::size_t kBufferBytes = std::size_t{4} << 20;
 
 std::mutex& seam_mutex() {

@@ -2579,6 +2579,7 @@ private:
     // A graph slot's family and shape ("verify 1x5"), for the startup capture's lines.
     // A captured graph's family and shape: rows x columns, or rows x draft steps. Null for no slot of the Program's.
     struct GraphSlot {
+        RouteTraceGraph type;
         const char* family;
         std::int32_t rows, columns;
         bool cut = false; // one of CutGraphs, captured at its first use by design
