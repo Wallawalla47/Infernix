@@ -6,6 +6,7 @@ Wrap the outer driver of an ad hoc series, not each model invocation.
 """
 
 import contextlib
+import contextvars
 import errno
 import os
 from pathlib import Path
@@ -29,7 +30,7 @@ def lock_path() -> Path:
     return root / ".local" / "gpu" / "gpu.lock"
 
 
-def _try_lock(path):
+def _try_lock(path, *, shared=False):
     # Keep the inode. Deleting a file that another waiter has opened would
     # let a third session lock a different file at the same path.
     if os.name == "nt":
@@ -38,17 +39,19 @@ def _try_lock(path):
         # Same exclusive open as the Windows batch jobs. The CRT maps
         # sharing violations and permission failures to the same errno.
         try:
-            raw = _winapi.CreateFile(str(path), _winapi.GENERIC_READ | _winapi.GENERIC_WRITE,
-                                     0, 0, 4, 0, 0)  # share none, OPEN_ALWAYS
+            raw = _winapi.CreateFile(str(path), _winapi.GENERIC_READ if shared else _winapi.GENERIC_READ | _winapi.GENERIC_WRITE,
+                                     1 if shared else 0, 0, 4, 0, 0)  # FILE_SHARE_READ / exclusive, OPEN_ALWAYS
         except OSError as error:
             if error.winerror == 32:
                 return None
             raise
+        if shared:
+            return os.fdopen(msvcrt.open_osfhandle(raw, os.O_RDONLY), "rb")
         return os.fdopen(msvcrt.open_osfhandle(raw, os.O_RDWR), "r+b")
     import fcntl
     handle = path.open("a+b")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
     except OSError as error:
         handle.close()
         if error.errno in (errno.EACCES, errno.EAGAIN):
@@ -61,14 +64,30 @@ def _owner_file(path):
     return path.with_name(path.name + ".owner")
 
 
-def _joined(path):
-    token = os.environ.get("INFERNIX_GPU_SESSION")
-    if not token:
-        return False
-    try:
-        return _owner_file(path).read_text(encoding="ascii") == token
-    except FileNotFoundError:
-        return False
+_lease = contextvars.ContextVar("gpu_lease", default=None)
+
+
+def _admit(path, token):
+    # Serialize admission only. Every participant retains a shared OS lock
+    # for its own lifetime. Even a killed leader cannot free a child's lock.
+    gate = _try_lock(path.with_name(path.name + ".admission"))
+    if gate is None:
+        return None
+    with gate:
+        exclusive = _try_lock(path)
+        marker = _owner_file(path)
+        if exclusive is not None:
+            # No live participants. Replace even a matching stale marker.
+            with exclusive:
+                marker.write_text(token, encoding="ascii")
+        else:
+            try:
+                if marker.read_text(encoding="ascii") != token:
+                    return None
+            except FileNotFoundError:
+                return None
+        # A legacy exclusive owner still prevents entry regardless of marker.
+        return _try_lock(path, shared=True)
 
 
 @contextlib.contextmanager
@@ -76,12 +95,10 @@ def session(*, timeout=None, cancelled=lambda: False):
     """Acquire once in the outer runner. Its synchronous children share the reservation."""
     path = lock_path()
     previous = os.environ.get("INFERNIX_GPU_SESSION")
-    if _joined(path):
-        yield
-        return
+    token = previous or uuid.uuid4().hex
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = None if timeout is None else time.monotonic() + timeout
-    handle = _try_lock(path)
+    handle = _admit(path, token)
     if handle is None:
         if timeout == 0:
             raise TimeoutError(f"lock is held: {path}")
@@ -92,22 +109,42 @@ def session(*, timeout=None, cancelled=lambda: False):
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(f"lock is held: {path}")
             time.sleep(0.2)
-            handle = _try_lock(path)
+            handle = _admit(path, token)
     with handle:
-        # A CTest invocation supplies one ID to its fixture and tests, even
-        # with --repeat. Only accept an inherited ID matching the owner.
-        token = previous or uuid.uuid4().hex
-        marker = _owner_file(path)
-        marker.write_text(token, encoding="ascii")
+        current = _lease.set(handle)
         os.environ["INFERNIX_GPU_SESSION"] = token
         try:
             yield
         finally:
+            _lease.reset(current)
             if previous is None:
                 os.environ.pop("INFERNIX_GPU_SESSION", None)
             else:
                 os.environ["INFERNIX_GPU_SESSION"] = previous
-            marker.unlink(missing_ok=True)
+            # Leave the ID in place for surviving members. The next leader
+            # must prove exclusive access before replacing it.
+
+
+@contextlib.contextmanager
+def child_options():
+    """Pass the OS lease to a synchronous child, including native binaries."""
+    handle = _lease.get()
+    if handle is None:
+        yield {}
+    elif os.name != "nt":
+        yield {"pass_fds": (handle.fileno(),)}
+    else:
+        import _winapi
+        import msvcrt
+        process = _winapi.GetCurrentProcess()
+        duplicate = _winapi.DuplicateHandle(process, msvcrt.get_osfhandle(handle.fileno()), process,
+                                            0, True, _winapi.DUPLICATE_SAME_ACCESS)
+        try:
+            startup = subprocess.STARTUPINFO()
+            startup.lpAttributeList = {"handle_list": [duplicate]}
+            yield {"startupinfo": startup}
+        finally:
+            _winapi.CloseHandle(duplicate)
 
 
 def _hold_for_ctest(pid):
@@ -132,8 +169,6 @@ def _hold_for_ctest(pid):
 
 
 def _ctest_setup():
-    if _joined(lock_path()):
-        return 0
     holder = subprocess.Popen(
         [sys.executable, "-S", __file__, "--hold", str(os.getppid())],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -147,7 +182,9 @@ def _ctest_setup():
 
 
 def run(command):
-    with session(), subprocess.Popen(command) as child:
+    with session(), contextlib.ExitStack() as stack:
+        with child_options() as options:
+            child = stack.enter_context(subprocess.Popen(command, **options))
         try:
             return child.wait()
         except KeyboardInterrupt:

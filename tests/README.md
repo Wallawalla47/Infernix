@@ -79,8 +79,12 @@ On Linux use `python3.11 -m tools.gpu_session -- COMMAND ...`. In Python, import
 Wait for all children before leaving the
 session and preserve the inherited environment when starting a nested campaign.
 
-The reservation uses an exclusive Windows file handle or Linux flock on
-`.local/gpu/gpu.lock` in the main checkout, shared by linked worktrees. Separate checkouts
+Admission takes an exclusive Windows handle or Linux flock on
+`.local/gpu/gpu.lock` in the main checkout, shared by linked worktrees. Each participating
+driver holds a shared handle for its lifetime. An admission lock serializes changes of owner.
+The marker identifies the group but grants no reservation on its own. The wrapper passes the
+handle to its command, so killing the wrapper cannot release a still-running child's reservation.
+Separate checkoutsSeparate checkouts
 on the same host can set `INFERNIX_GPU_LOCK` to the same absolute path. This assumes one
 test GPU. The file persists after release. Never delete it or use its existence to decide
 whether the card is busy. Ordinary product launches, older builds without the fixture,

@@ -140,3 +140,72 @@ except TimeoutError:
     monkeypatch.setattr(subprocess.Popen, "wait", interrupt)
     assert gpu_session.run([sys.executable, "-c", code]) == 130
     assert finished.exists()
+
+
+def test_abandoned_marker_requires_real_lease(isolated, monkeypatch):
+    path = gpu_session.lock_path()
+    path.parent.mkdir()
+    gpu_session._owner_file(path).write_text("stale", encoding="ascii")
+    monkeypatch.setenv("INFERNIX_GPU_SESSION", "stale")
+    with gpu_session.session(timeout=0):
+        assert gpu_session._try_lock(path) is None
+    with gpu_session._try_lock(path):
+        with pytest.raises(TimeoutError):
+            with gpu_session.session(timeout=0):
+                pytest.fail("joined an unrelated exclusive owner")
+
+
+def test_surviving_nested_driver_retains_lease(isolated):
+    ready, done = isolated / "ready", isolated / "done"
+    code = f"""
+from tools import gpu_session
+from pathlib import Path
+import time
+with gpu_session.session(timeout=2):
+    Path({str(ready)!r}).touch()
+    for _ in range(200):
+        if Path({str(done)!r}).exists():
+            break
+        time.sleep(.05)
+"""
+    with gpu_session.session():
+        child = subprocess.Popen([sys.executable, "-c", code], cwd=Path(gpu_session.__file__).parents[1])
+        wait_until(ready.exists)
+    try:
+        with pytest.raises(TimeoutError):
+            with gpu_session.session(timeout=0):
+                pytest.fail("lost a surviving child's reservation")
+    finally:
+        done.touch()
+        assert child.wait(timeout=12) == 0
+    with gpu_session.session(timeout=1):
+        pass
+
+
+def test_killed_wrapper_leaves_child_protected(isolated):
+    ready, done, finished = (isolated / name for name in ("ready", "done", "finished"))
+    code = f"""
+from pathlib import Path
+import time
+Path({str(ready)!r}).touch()
+for _ in range(200):
+    if Path({str(done)!r}).exists():
+        break
+    time.sleep(.05)
+Path({str(finished)!r}).touch()
+"""
+    executable = sys._base_executable
+    wrapper = subprocess.Popen([executable, gpu_session.__file__, "--", executable, "-c", code])
+    try:
+        wait_until(ready.exists)
+        wrapper.kill()
+        wrapper.wait(timeout=5)
+        with pytest.raises(TimeoutError):
+            with gpu_session.session(timeout=0):
+                pytest.fail("another campaign entered during child cleanup")
+    finally:
+        done.touch()
+        wrapper.wait(timeout=15)
+    wait_until(finished.exists)
+    with gpu_session.session(timeout=5):
+        pass

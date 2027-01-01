@@ -8,6 +8,12 @@ import pytest
 from tools.bench import abba
 
 
+@pytest.fixture(autouse=True)
+def private_lock(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "gpu.lock"))
+    monkeypatch.delenv("INFERNIX_GPU_SESSION", raising=False)
+
+
 def test_wilcoxon_exact_matches_known_values():
     # Five positive differences: the most extreme of 2^5 sign patterns, two-sided p = 2/32.
     assert math.isclose(abba.wilcoxon_signed_rank([1, 2, 3, 4, 5]), 2 / 32)
@@ -196,8 +202,11 @@ def test_a_run_starts_and_reports_the_link_when_the_probe_agrees(tmp_path, monke
                                      "arms": [{"name": "base"}, {"name": "new"}],
                                      "metrics": [{"name": "decode_output_tok_s"}]}), encoding="utf-8")
     calls: list[str] = []
+    sessions = set()
 
     def stub(arm, config, out, tag, extra, timeout):
+        assert abba.gpu_session._try_lock(abba.gpu_session.lock_path()) is None
+        sessions.add(abba.os.environ["INFERNIX_GPU_SESSION"])
         calls.append(tag)
         block = int(tag.split("-")[0][1:]) if tag.startswith("b") else -1
         decode = 100.0 + block + (4.0 if arm.name != "base" else 0.0)
@@ -209,6 +218,7 @@ def test_a_run_starts_and_reports_the_link_when_the_probe_agrees(tmp_path, monke
                      "--no-noise-arm"]) == 0
     printed = capsys.readouterr().out
     assert "link probe in the warm-up report: gen5 x16 of gen5 x16" in printed
+    assert len(sessions) == 1
     assert len(calls) == 7  # the warm-up plus three blocks of two arms
     summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
     assert summary["link"] == {"run": "gen5 x16", "width": 16, "expected": 16, "widths": [16],

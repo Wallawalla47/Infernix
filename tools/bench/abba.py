@@ -82,6 +82,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools import gpu_session
+
 LINK_RE = re.compile(r"PCIe link to the GPU: ([0-9.]+) GB/s")
 CPU_RATE_RE = re.compile(r"CPU expert team: (\d+) workers[^,]*, ([0-9.]+) experts/s")
 # INFERNIX_TMP_REPLAY_BENCH's release line (models/qwen4/program/lanes.cpp release()).
@@ -450,8 +454,9 @@ def run_sample(arm: Arm, config: dict[str, Any], out: Path, tag: str, extra: lis
         log.write(" ".join(command) + "\n")
         log.flush()
         try:
-            process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
-                                     timeout=timeout, check=False)
+            with gpu_session.child_options() as lease:
+                process = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT,
+                                         timeout=timeout, check=False, **lease)
             code = process.returncode
         except subprocess.TimeoutExpired:
             code = -9
@@ -712,29 +717,30 @@ def main(argv: list[str] | None = None) -> int:
               f"{args.alpha:g}, however large; pass --blocks {blocks_needed(tested, args.alpha)} or more",
               file=sys.stderr, flush=True)
 
-    if not args.no_warmup:
-        print("warm-up process (discarded)", flush=True)
-        warm = run_sample(arms[control], config, args.out, "warmup", [], args.timeout)
-        warm_link = link_of(warm.report)
-        print(f"link probe in the warm-up report: {warm_link.full}", flush=True)
-        problem = link_problem(warm_link, expect_width)
-        if problem:
-            print(f"abba.py: refusing to start: {problem}", file=sys.stderr, flush=True)
-            return 4
+    with gpu_session.session():
+        if not args.no_warmup:
+            print("warm-up process (discarded)", flush=True)
+            warm = run_sample(arms[control], config, args.out, "warmup", [], args.timeout)
+            warm_link = link_of(warm.report)
+            print(f"link probe in the warm-up report: {warm_link.full}", flush=True)
+            problem = link_problem(warm_link, expect_width)
+            if problem:
+                print(f"abba.py: refusing to start: {problem}", file=sys.stderr, flush=True)
+                return 4
 
-    samples: list[Sample] = []
-    for block, order in enumerate(schedule(list(arms), args.blocks)):
-        extra = ["--corpus-offset", str(offsets[block % len(offsets)])] if offsets else []
-        for position, name in enumerate(order):
-            tag = sample_tag(block, position, name)
-            sample = run_sample(arms[name], config, args.out, tag, extra, args.timeout)
-            sample.block, sample.order = block, position
-            check_sample(sample, arms[name], min_link_gbs, expect_width, config.get("common_args", []),
-                         config.get("env", {}), offsets[block % len(offsets)] if offsets else None,
-                         args.min_link_gbs is not None)
-            samples.append(sample)
-            status = "ok" if not sample.problems else "; ".join(sample.problems)
-            print(f"block {block} {name}: {sample.seconds:.0f} s, {status}", flush=True)
+        samples: list[Sample] = []
+        for block, order in enumerate(schedule(list(arms), args.blocks)):
+            extra = ["--corpus-offset", str(offsets[block % len(offsets)])] if offsets else []
+            for position, name in enumerate(order):
+                tag = sample_tag(block, position, name)
+                sample = run_sample(arms[name], config, args.out, tag, extra, args.timeout)
+                sample.block, sample.order = block, position
+                check_sample(sample, arms[name], min_link_gbs, expect_width, config.get("common_args", []),
+                             config.get("env", {}), offsets[block % len(offsets)] if offsets else None,
+                             args.min_link_gbs is not None)
+                samples.append(sample)
+                status = "ok" if not sample.problems else "; ".join(sample.problems)
+                print(f"block {block} {name}: {sample.seconds:.0f} s, {status}", flush=True)
 
     results = analyse(samples, arms, control, config.get("metrics", [{"name": "decode_output_tok_s"}]),
                       config.get("test"), args.cpu_rate_tolerance, expect_width, noise)
