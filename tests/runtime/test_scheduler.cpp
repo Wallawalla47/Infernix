@@ -558,6 +558,19 @@ void test_prefill_order() {
 // service turn.
 void test_held_rounds() {
     Scheduler scheduler;
+    // Lanes 0 and 1 can always decode at distinct loop depths. Lane 2 starts a
+    // new reply on alternate cycles, so the selected decode group must wait.
+    std::uint32_t last = 0;
+    std::array<int, 3> served{};
+    for (int cycle = 0; cycle < 12; ++cycle) {
+        const auto selected = Scheduler::choose_group(last, 3, [](std::size_t lane) { return lane < 2; },
+            [](std::size_t lane) { return static_cast<std::uint32_t>(lane + 1); });
+        if (!scheduler.hold_round(cycle % 2 == 0)) {
+            ++served[selected];
+            last = selected;
+        }
+    }
+    require(served[1] == 3 && served[2] == 3, "held rounds must not consume a decode group's turn");
     require(!scheduler.hold_round(false), "a round waited for a prompt call that begins no reply");
     require(scheduler.hold_round(true), "a round ran before the call that begins a reply");
     require(!scheduler.hold_round(true), "two rounds were held in a row");

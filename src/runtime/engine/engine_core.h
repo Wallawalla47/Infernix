@@ -3832,6 +3832,7 @@ private:
                 }
                 // Control rows become decode-ready next cycle, after reserving their new unit.
                 auto decode = scheduler_.build_round_membership(slots_, max_concurrency_);
+                std::uint32_t decode_group = 0;
                 {
                     RoundMembership selected;
                     const auto decode_ready = [&](std::size_t row) {
@@ -3841,7 +3842,7 @@ private:
                                          decode.lanes[row]) == controls.lane_span().end();
                     };
                     // A round's rows share one round group (a loop adapter's depth): the others wait a cycle.
-                    const std::uint32_t decode_group = Scheduling::choose_group(
+                    decode_group = Scheduling::choose_group(
                         last_decode_group_, decode.size, [&](std::size_t row) { return decode_ready(row); },
                         [&](std::size_t row) { return round_group_of(decode.sequences[row]); });
                     for (std::size_t row = 0; row < decode.size; ++row) {
@@ -3859,6 +3860,7 @@ private:
                     set_host_work_class(HostWorkClass::Decode, decode.lane_span());
                     const ServiceMark mark = service_mark();
                     run_decode_round(decode, cancelled);
+                    last_decode_group_ = decode_group;
                     charge_service(mark);
                     executed = true;
                 }

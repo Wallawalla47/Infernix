@@ -94,7 +94,7 @@ public:
     // The group a unit runs among the ready rows: the next one after `last`, the group the same kind of unit ran last (in
     // key order, wrapping), so no group waits behind another for more than one unit each.
     template <class Key, class Ready, class Group>
-    [[nodiscard]] static Key choose_group(Key& last, std::size_t rows, Ready&& ready, Group&& group_of) {
+    [[nodiscard]] static Key choose_group(Key last, std::size_t rows, Ready&& ready, Group&& group_of) {
         std::optional<Key> next, first;
         for (std::size_t row = 0; row < rows; ++row) {
             if (!ready(row)) { continue; }
@@ -102,9 +102,8 @@ public:
             if (!first || group < *first) { first = group; }
             if (group > last && (!next || group < *next)) { next = group; }
         }
-        const Key chosen = next ? *next : first.value_or(Key{});
-        if (first) { last = chosen; }
-        return chosen;
+        // Choosing is tentative. A held, cancelled or empty round has earned no service.
+        return next ? *next : first.value_or(Key{});
     }
 
     // The control spans one unit commits: those of the rows `ready(lane)` accepts that share a round group
@@ -133,6 +132,7 @@ public:
             [&](std::size_t lane) { return keys[lane]; });
         ControlMembership membership;
         if (chosen == 0) { return membership; }
+        last_control_key_ = chosen;
         membership.row_stride = static_cast<std::uint32_t>(chosen);
         membership.tokens.reserve(static_cast<std::size_t>(membership.row_stride) * max_concurrency);
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
