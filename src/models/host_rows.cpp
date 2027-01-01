@@ -2,15 +2,15 @@
 
 #include "core/page_lock_limit.h"
 
-#include <algorithm>
-#include <cstdint>
-
 namespace infernix::models {
 
 HostRows::HostRows(std::size_t bytes) : bytes_(bytes) {
     try {
-        // Asked for by itself: a buffer below kPageLockCheckedBytes is otherwise locked unchecked, and a request may hold many.
-        const PageLockHold room = reserve_page_lock(std::max<std::uint64_t>(bytes, kPageLockCheckedBytes), "page-locking a picture's rows");
+        // PinnedHostBuffer reserves large allocations itself. Give smaller
+        // pictures a minimum reservation too, since a request can hold many.
+        const auto room = bytes < kPageLockCheckedBytes
+                              ? reserve_page_lock(kPageLockCheckedBytes, "page-locking a picture's rows")
+                              : PageLockHold{};
         locked_.emplace(bytes);
     } catch (const PageLockRefused&) {
         pageable_ = std::make_unique_for_overwrite<std::byte[]>(bytes);

@@ -92,6 +92,27 @@ int main() {
         check(!refused.awake() && !none.awake(), "a refused request counts as made");
     }
     {
+        std::atomic<int> attempts{0}, withdrawals{0};
+        KeepAwake keep(1ms, [&](bool on) {
+            if (on) { return ++attempts >= 3; }
+            ++withdrawals;
+            return true;
+        });
+        auto work = keep.hold();
+        check(until([&] { return keep.awake(); }) && attempts == 3, "one hold must retry acquisition");
+        work = {};
+        check(until([&] { return withdrawals == 1; }), "withdraw the retried grant once");
+    }
+    {
+        Calls calls;
+        calls.grants = false;
+        KeepAwake keep(1ms, calls.request());
+        { auto work = keep.hold(); }
+        const int tries = calls.made;
+        std::this_thread::sleep_for(60ms);
+        check(tries == calls.made && calls.withdrawn == 0, "obsolete acquisition retried");
+    }
+    {
         // A withdrawal the system refuses is tried again, and until one is granted no second request is made.
         std::atomic<int> made{0}, standing{0}, attempts{0}, refusals{2};
         const auto flaky = [&](bool on) {

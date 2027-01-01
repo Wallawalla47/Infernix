@@ -21,6 +21,12 @@ struct KeepAwake::State {
     std::condition_variable changed;
     Request request;
     std::chrono::milliseconds linger{0};
+    std::chrono::milliseconds retry{0};
+    std::chrono::steady_clock::time_point retry_at{};
+    void backoff() {
+        retry = std::clamp(2 * retry, std::chrono::milliseconds{10}, std::chrono::milliseconds{60'000});
+        retry_at = std::chrono::steady_clock::now() + retry;
+    }
     std::size_t holds = 0;
     bool awake        = false;
     bool stopping     = false;
@@ -46,23 +52,22 @@ KeepAwake::~KeepAwake() {
 void KeepAwake::run() {
     State& s = *state_;
     std::unique_lock lock(s.mutex);
-    // A request whose withdrawal the system refused still stands, so it stays `awake` (a new one on top of it would
-    // need two withdrawals) and is tried again, ever later.
-    constexpr std::chrono::milliseconds kFirstRetry{10}, kLastRetry{60'000};
-    std::chrono::milliseconds retry{0};
-    std::chrono::steady_clock::time_point retry_at{};
     while (!s.stopping) {
-        if (!s.awake || s.holds != 0) {
+        const bool desired = s.holds != 0;
+        if (desired == s.awake) {
             s.changed.wait(lock);
-        } else if (const auto until = std::max(s.released + s.linger, retry_at); std::chrono::steady_clock::now() < until) {
+            continue;
+        }
+        const auto until = desired ? s.retry_at : std::max(s.released + s.linger, s.retry_at);
+        if (std::chrono::steady_clock::now() < until) {
             s.changed.wait_until(lock, until);
-        } else if (s.request(false)) {
-            s.awake  = false;
-            retry    = std::chrono::milliseconds{0};
-            retry_at = {};
+        } else if (s.request(desired)) {
+            s.awake = desired;
+            s.retry = {};
+            s.retry_at = {};
         } else {
-            retry    = std::clamp(2 * retry, kFirstRetry, kLastRetry);
-            retry_at = std::chrono::steady_clock::now() + retry;
+            // Failed withdrawal leaves a standing request. Never stack another on it.
+            s.backoff();
         }
     }
     if (s.awake) { (void)s.request(false); } // refused: closing the request (below) ends it
@@ -74,8 +79,12 @@ KeepAwake::Hold KeepAwake::hold() {
     if (!thread_.joinable()) { return {}; }
     const std::lock_guard lock(state_->mutex);
     if (!state_->request) { return {}; }
-    if (!state_->awake) { state_->awake = state_->request(true); }
-    ++state_->holds;
+    if (++state_->holds == 1) {
+        state_->retry = {};
+        state_->retry_at = {};
+        if (!state_->awake && !(state_->awake = state_->request(true))) { state_->backoff(); }
+        state_->changed.notify_all();
+    }
     return Hold(state_);
 }
 
