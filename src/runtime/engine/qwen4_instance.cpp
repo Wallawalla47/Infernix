@@ -682,6 +682,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
             const models::qwen4::LoraBinding* lora = plan.lora();
             const LoraFiles lora_files = lora != nullptr ? LoraFiles(*lora->adapter) : LoraFiles{};
             shelf_key   = model_key(models::Architecture::Qwen4, options, qwen4_load(false, resident_experts), reader, lora_files);
+            shelf_key->ablate_sha256 = ablation_identity(plan.ablate());
             shelf_lease = shelf->lease_offloaded(*shelf_key);
         } else {
             shelf->release();
@@ -1429,6 +1430,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         if (const models::qwen4::LoraBinding* lora = plan.lora(); lora != nullptr) {
             shelf_key->lora_config_sha256 = text_sha256(lora->adapter->config_text());
         }
+        shelf_key->ablate_sha256 = ablation_identity(plan.ablate());
         model = shelf->take_qwen4(shelf_lease, *shelf_key);
     }
     credit.clear();
@@ -1804,7 +1806,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         // A DFlash2 drafter's ring rides in every snapshot: it belongs to that companion artifact.
         append_draft_signature(signature, instance->model->info().draft_artifact_id);
         const runtime::prefix_cache::PersistResult loaded = instance->program->attach_prefix_cache_file(
-            file, hybrid_cache_fingerprint(options, signature, device.props),
+            file, hybrid_cache_fingerprint(options, signature, device.props, ablation_identity(instance->model->ablate())),
             options.startup_observer);
         restore = restore_summary(loaded);
     }

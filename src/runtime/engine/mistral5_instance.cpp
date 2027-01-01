@@ -474,6 +474,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     // Placement depends on the host budget. Hold a matching model
     // through that reading, then require the chosen placement too.
+    const auto ablation = ablation_identity(plan.ablate ? &*plan.ablate : nullptr);
     std::optional<ModelKey> shelf_key;
     ModelShelf::Lease lease;
     if (shelf && !planned) {
@@ -495,6 +496,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             files = LoraFiles(*a);
         }
         shelf_key = model_key(models::Architecture::Mistral5, o, load, reader, files);
+        shelf_key->ablate_sha256 = ablation;
         lease = shelf->lease_offloaded(*shelf_key);
     }
     auto host = host_memory_snapshot();
@@ -1105,7 +1107,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                              ";mtp=successor-v1;artifact=" + artifact_identity;
             if (o.enable_vision) { signature += ";pixtral=bf16-v1"; }
             const auto restored = out.instance->program->attach_prefix_file(
-                cache.hybrid.persistent_file, hybrid_cache_fingerprint(o, signature, device.props), o.startup_observer);
+                cache.hybrid.persistent_file, hybrid_cache_fingerprint(o, signature, device.props, ablation), o.startup_observer);
             summary.prefix_cache = restore_summary(restored);
         }
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,

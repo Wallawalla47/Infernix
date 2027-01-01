@@ -134,6 +134,35 @@ void start() {
     require(held(holds, cache) == Numbers{2}, "a start that went away is left out");
 }
 
+void divergent() {
+    for (bool pending : {false, true}) {
+        Cache cache;
+        pc::ToolHolds holds;
+        holds.enable(true);
+        cache.entries.endpoints = {2, 3};
+        cache.entries.starts = {{2, 1}, {3, 1}};
+        for (std::uint64_t id : {2, 3}) {
+            std::vector<std::uint64_t> captures{id};
+            if (!pending) { cache.land(id); }
+            holds.finished(cache, captures, snapshot(1));
+            holds.place(cache, later());
+        }
+        if (pending) {
+            cache.land(3);
+            holds.resumed(cache, snapshot(1));
+            cache.land(2);
+        }
+        holds.resumed(cache, snapshot(1));
+        require(held(holds, cache) == Numbers{2, 1, 3} && holds.known(cache) == 2,
+                "a shared start identifies neither returning branch");
+        holds.resumed(cache, snapshot(2));
+        require(held(holds, cache) == Numbers{3, 1} && !cache.landed.contains(2),
+                "an exact return consumes just its branch");
+        holds.resumed(cache, snapshot(1));
+        require(held(holds, cache).empty(), "the sole remaining start is unambiguous");
+    }
+}
+
 void landing() {
     Cache cache;
     pc::ToolHolds holds;
@@ -195,6 +224,7 @@ int main() {
         queue();
         life();
         start();
+        divergent();
         landing();
         deadline();
         source();

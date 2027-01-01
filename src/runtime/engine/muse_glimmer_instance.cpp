@@ -592,7 +592,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
             std::string signature = "muse-ring" + std::to_string(kTargetRingSlots) + "-1;route=" + load.prefill_signature + ";artifact=" + hex_id(reader);
             if (draft_reader) { signature += ";draft=" + hex_id(*draft_reader); }
             load.prefix_cache = restore_summary(
-                program.attach_prefix_file(file, hybrid_cache_fingerprint(options, signature, device.props), options.startup_observer));
+                program.attach_prefix_file(file, hybrid_cache_fingerprint(options, signature, device.props, ablation_identity(ablate ? &*ablate : nullptr)), options.startup_observer));
         }
     }
     if (graphs) {

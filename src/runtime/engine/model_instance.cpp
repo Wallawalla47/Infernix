@@ -327,7 +327,7 @@ std::string float_bits(float value) {
 // prefill chunk, the options that change the numbers cached state holds (fast paths, routes, tail skip) and the product
 // binary's build identity. Any difference makes the saved state meaningless, so the file is ignored.
 std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
-                                     const cudaDeviceProp& device) {
+                                     const cudaDeviceProp& device, std::string_view ablation) {
     std::error_code error;
     const auto size = std::filesystem::file_size(options.artifact_path, error);
     const auto time = std::filesystem::last_write_time(options.artifact_path, error);
@@ -392,12 +392,15 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
                "|" + std::to_string(options.loop_passes) +
                "|cd_bits=" + float_bits(options.loop_cd_omega) + (options.loop_prompt_split ? "|split" : "");
     }
-    // An ablation sidecar changes the residual writes of every layer it cuts: its one file names it the same way.
-    if (!options.ablate_sidecar_path.empty()) { out += ";ablate=" + stamp(options.ablate_sidecar_path); }
+    if (!options.ablate_sidecar_path.empty()) {
+        if (ablation.empty()) { throw std::logic_error("missing bound ablation identity for prefix persistence"); }
+        out += ";ablate=" + stamp(options.ablate_sidecar_path) + "|state=";
+        out += ablation;
+    }
     // --dynamic-ablation: stock requests' state under the plain keys and cut requests' under the cut's, where an
     // always-on cut keeps cut state under the plain keys (the gate's own row and threshold change no cached bits).
     if (options.dynamic_ablation) { out += ";dynamic_ablation"; }
-    if (options.dynamic_lora()) { out += ";dynamic_lora=" + content_sha256(options.ablate_sidecar_path); }
+    if (options.dynamic_lora()) { out += ";dynamic_lora"; }
     // Tail skip leaves experts out of decode and verification rounds, so the KV and state those rounds wrote
     // (endpoints, continued turns) differ from what a run without it computes, and the reverse.
     if (options.expert_tail_skip != 0) { out += ";tail_skip=" + std::to_string(options.expert_tail_skip); }
@@ -2034,7 +2037,7 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
             cache_signature += models::qwen3_5::prompt_dense_signature(prompt_paths) + models::qwen3_5::prompt_attention_signature(prompt_paths);
             const runtime::prefix_cache::PersistResult loaded =
                 instance->program->attach_hybrid_cache_file(
-                    file, hybrid_cache_fingerprint(options, cache_signature, device.props),
+                    file, hybrid_cache_fingerprint(options, cache_signature, device.props, ablation_identity(instance->model->ablate())),
                     options.startup_observer);
             restore = restore_summary(loaded);
         }

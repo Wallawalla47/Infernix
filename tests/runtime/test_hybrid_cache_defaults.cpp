@@ -2,6 +2,8 @@
 #include "runtime/engine/expert_memory.h"
 #include "runtime/engine/model_instance.h"
 
+#include "artifact/safetensors_writer.h"
+
 #include <cuda_runtime.h>
 
 #include <chrono>
@@ -526,22 +528,40 @@ int main() {
         const std::filesystem::path dir = std::filesystem::temp_directory_path() / "infernix_ablate_fingerprint_test";
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
-        std::ofstream(dir / "cut.safetensors", std::ios::binary) << std::string(64, '\0');
         EngineOptions options;
         options.artifact_path = "model.infernix";
         const cudaDeviceProp device{};
         const std::string plain = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
-        options.ablate_sidecar_path = dir / "cut.safetensors";
-        const std::string cut = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
-        std::ofstream(dir / "cut.safetensors", std::ios::binary) << std::string(96, '\0');
-        const std::string recut = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+        const auto path = dir / "cut.safetensors";
+        options.ablate_sidecar_path = path;
+        const auto write = [&](double alpha) {
+            infernix::test::safetensors_writer::write(path, {{"direction", "F32", {1, 8}, {1,0,0,0,0,0,0,0}}},
+                [&](nlohmann::json& header) {
+                    nlohmann::json config = {{"generation", {{"source", "test"}}}, {"alpha_per_layer", {{"1", alpha}}}};
+                    header["__metadata__"] = {{"format", "ablate-direction-v3"}, {"config", config.dump()}};
+                });
+        };
+        const auto fingerprint = [&](const auto& binding) {
+            return infernix::runtime::hybrid_cache_fingerprint(options, "sig", device, infernix::runtime::ablation_identity(&binding));
+        };
+        write(1.0);
+        const auto first = infernix::models::bind_ablate(path, 4, 8);
+        const auto cut = fingerprint(first);
+        const auto stamp = std::filesystem::last_write_time(path);
+        const auto size = std::filesystem::file_size(path);
+        write(2.0);
+        std::filesystem::last_write_time(path, stamp);
+        const auto second = infernix::models::bind_ablate(path, 4, 8);
+        const auto recut = fingerprint(second);
+        failures += check(size == std::filesystem::file_size(path) && cut == fingerprint(first),
+                          "prefix identity did not follow the already loaded operands");
         failures += check(plain != cut, "--ablate left the saved prefix cache's fingerprint unchanged");
         failures += check(cut != recut, "a changed sidecar file left the saved prefix cache's fingerprint unchanged");
         failures += check(cut.find("cut.safetensors") != std::string::npos, "the fingerprint does not name the sidecar file");
         // --dynamic-ablation keeps cut state under the cut's keys where an always-on cut keeps it under the plain keys:
         // a cache saved always-on is not one under the gate, nor the reverse.
         options.dynamic_ablation  = true;
-        const std::string dynamic = infernix::runtime::hybrid_cache_fingerprint(options, "sig", device);
+        const std::string dynamic = fingerprint(second);
         failures += check(dynamic != recut, "--dynamic-ablation left the saved prefix cache's fingerprint unchanged");
         std::filesystem::remove_all(dir);
     }

@@ -19,6 +19,7 @@
 #include "core/vram_budget.h"
 #include "infernix/types/choices.h"
 #include "infernix/types/options.h"
+#include "models/ablate/binding.h"
 #include "models/registry.h"
 #include "models/load_options.h"
 
@@ -68,6 +69,7 @@ struct ModelKey {
     // A Qwen4 or Mistral 5 --lora adapter's configuration by content. An edit that keeps
     // the file's size and time is still another adapter (candidates RX-314).
     std::string lora_config_sha256;
+    std::string ablate_sha256;
     models::LoadOptions load;
     DenseWeights nano_weights = DenseWeights::Automatic;
     std::optional<Mistral5ReferenceExperts> nano_experts;
@@ -94,6 +96,8 @@ struct LoraFiles {
 };
 
 // The SHA-256 of `text`, in hex.
+[[nodiscard]] std::string ablation_identity(const models::AblateSidecarBinding* binding);
+
 [[nodiscard]] std::string text_sha256(std::string_view text);
 
 // The key of a start of `architecture` with `options` whose loader takes `load` from the artifact `reader` opened

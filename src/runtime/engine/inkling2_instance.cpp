@@ -1113,7 +1113,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         // A DFlash2 drafter's rings ride in every snapshot: they belong to that companion artifact.
         append_draft_signature(signature, instance->model->info().draft_artifact_id);
         const runtime::prefix_cache::PersistResult loaded = instance->program->attach_prefix_cache_file(
-            options.context_cache.hybrid.persistent_file, hybrid_cache_fingerprint(options, signature, device.props),
+            options.context_cache.hybrid.persistent_file, hybrid_cache_fingerprint(options, signature, device.props, ablation_identity(instance->model->ablate())),
             options.startup_observer);
         restore = restore_summary(loaded);
     }

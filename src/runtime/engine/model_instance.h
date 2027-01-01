@@ -25,7 +25,7 @@ namespace infernix::runtime {
 // file records itself); a different value makes a saved file meaningless. `device` is the GPU the
 // Engine runs on: kernels choose their splits by its SM count.
 [[nodiscard]] std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
-                                                   const cudaDeviceProp& device);
+                                                   const cudaDeviceProp& device, std::string_view ablation = {});
 
 // The prefix cache's cost model from the resolved machine coefficients (a fitted zero is used as a zero).
 [[nodiscard]] prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& model);

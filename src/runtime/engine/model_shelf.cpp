@@ -67,6 +67,37 @@ std::string text_sha256(std::string_view text) {
     return models::sha256_hex(models::sha256(text));
 }
 
+// Commit to the validated operands, including normalized direction rows and
+// every per-pass alpha, rather than rereading a file that may have changed.
+std::string ablation_identity(const models::AblateSidecarBinding* binding) {
+    if (!binding) { return {}; }
+    const auto& s = binding->sidecar;
+    std::string data;
+    const auto scalar = [&](const auto& x) { data.append(reinterpret_cast<const char*>(&x), sizeof(x)); };
+    const auto array = [&](const auto& values) {
+        scalar(static_cast<std::uint64_t>(values.size()));
+        if (!values.empty()) { data.append(reinterpret_cast<const char*>(values.data()), values.size() * sizeof(values[0])); }
+    };
+    scalar(s.n_layers);
+    scalar(s.hidden_size);
+    scalar(s.per_layer_direction);
+    array(s.passes);
+    array(s.d_host);
+    for (const auto& lane : s.alpha) {
+        scalar(static_cast<std::uint64_t>(lane.size()));
+        for (const auto& layer : lane) { array(layer); }
+    }
+    scalar(s.gate.has_value());
+    if (const auto& g = s.gate) {
+        array(g->layers);
+        array(g->weights);
+        scalar(g->threshold_off);
+        scalar(g->threshold_on);
+        array(g->direction);
+    }
+    return text_sha256(data);
+}
+
 std::string content_sha256(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in) { return {}; }

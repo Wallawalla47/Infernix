@@ -76,7 +76,7 @@ public:
     void place(Cache& cache, Clock::time_point deadline) noexcept {
         Hold hold = std::exchange(finished_, {});
         if (!enabled_ || (hold.captures[0] == 0 && !hold.source)) { return; }
-        if (hold.source) { end(cache, *hold.source); }
+        if (hold.source) { end(cache, *hold.source, false); }
         hold.deadline = deadline;
         holds_.insert(std::upper_bound(holds_.begin(), holds_.end(), deadline,
                                        [](Clock::time_point at, const Hold& other) { return at < other.deadline; }),
@@ -91,7 +91,7 @@ public:
 
     // A client's request resumes from `snapshot`: the hold on it has served.
     template <class Cache>
-    void resumed(Cache& cache, SnapshotRef snapshot) noexcept { end(cache, snapshot); }
+    void resumed(Cache& cache, SnapshotRef snapshot) noexcept { end(cache, snapshot, true); }
 
     // Whether the holds in the index are out of date: one placed, ended or past its deadline, or a capture that has landed since.
     template <class Cache>
@@ -162,21 +162,37 @@ private:
     }
 
     template <class Cache>
-    void end(Cache& cache, SnapshotRef snapshot) noexcept {
-        const auto names = [&](const Hold& hold) {
-            if (hold.captures[0] == 0) { return hold.source == snapshot; }
-            return std::ranges::any_of(hold.captures, [&](std::uint64_t id) {
-                const auto result = id != 0 ? cache.capture_result(id) : std::nullopt;
-                return result && (result->snapshot == snapshot ||
-                                  (cache.index().valid(result->snapshot) && cache.index().kept_source(result->snapshot) == snapshot));
-            });
-        };
-        const auto ended = std::erase_if(holds_, [&](const Hold& hold) {
-            if (!names(hold)) { return false; }
-            drop(cache, hold);
-            return true;
-        });
-        changed_ = changed_ || ended != 0;
+    void end(Cache& cache, SnapshotRef snapshot, bool returning) noexcept {
+        // Two concurrent turns can leave different replies behind the same start. Placing one
+        // never consumes its sibling. On return prefer an exact capture over an indirect tap.
+        auto match = holds_.end();
+        int best = 0;
+        bool ambiguous = false;
+        for (auto it = holds_.begin(); it != holds_.end(); ++it) {
+            int rank = it->source == snapshot && it->captures[0] == 0 ? 2 : 0;
+            for (const auto id : it->captures) {
+                if (!id) { continue; }
+                const auto result = cache.capture_result(id);
+                if (result && result->snapshot == snapshot) { rank = 2; break; }
+                if (returning && ((!result && it->source == snapshot) ||
+                                  (result && cache.index().valid(result->snapshot) &&
+                                   cache.index().kept_source(result->snapshot) == snapshot))) {
+                    rank = 1;
+                }
+            }
+            if (rank > best) {
+                best = rank;
+                match = it;
+                ambiguous = false;
+            } else if (rank == best) {
+                ambiguous = true;
+            }
+        }
+        if (!ambiguous && match != holds_.end()) {
+            drop(cache, *match);
+            holds_.erase(match);
+            changed_ = true;
+        }
     }
 
     bool enabled_ = false;
