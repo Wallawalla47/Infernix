@@ -84,12 +84,11 @@ std::string artifact_stem(const std::filesystem::path& path) {
     return stem;
 }
 
-// The formats an artifact binds as its own table (the engine's config.cpp). BF16 P12 is a run-time
-// volume only: it replaces a table through --ngram-volume and is never an artifact's own.
+// The formats an artifact binds as its own table (the engine's config.cpp).
 std::string ngram_format_name(std::string_view artifact_format) {
     if (artifact_format == "fp8_e4m3fn") { return "fp8"; }
     if (artifact_format == "iq4_nl" || artifact_format == "bf16" || artifact_format == "nvfp4" ||
-        artifact_format == "q8_0") {
+        artifact_format == "q8_0" || artifact_format == "bf16_p12") {
         return std::string(artifact_format);
     }
     return "unknown";
@@ -97,6 +96,12 @@ std::string ngram_format_name(std::string_view artifact_format) {
 
 // The table's row width in elements, from the artifact's own row size and format.
 std::uint32_t head_width(const NgramTableFacts& table) {
+    if (table.format == "bf16_p12") {
+        // Three payload bytes per pair followed by 16 bytes of exponent metadata.
+        if (table.row_bytes <= 16 || (table.row_bytes - 16) % 3) { return 0; }
+        const auto pairs = (table.row_bytes - 16) / 3;
+        return pairs <= 127 ? pairs * 2 : 0;
+    }
     if (table.format == "fp8") { return table.row_bytes; }
     if (table.format == "bf16") { return table.row_bytes / 2; }
     if (table.format == "iq4_nl") { return table.row_bytes / 18 * 32; }
@@ -111,7 +116,7 @@ std::uint32_t row_bytes_for(std::string_view format, std::uint32_t width) {
     if (format == "iq4_nl") { return width % 32 == 0 ? width / 32 * 18 : 0; }
     if (format == "q8_0") { return width % 32 == 0 ? width / 32 * 34 : 0; }
     if (format == "nvfp4") { return width % 16 == 0 ? width / 2 + width / 16 : 0; }
-    if (format == "bf16_p12") { return width % 2 == 0 && width <= 255 ? width + width / 2 + 16 : 0; }
+    if (format == "bf16_p12") { return width && width % 2 == 0 && width <= 254 ? width + width / 2 + 16 : 0; }
     return 0;
 }
 
@@ -693,6 +698,7 @@ std::optional<int> ngram_rank(const ScannedModel& model, const ScannedNgramVolum
     const NgramTableFacts& table = *model.ngram_table;
     if (volume.rows != table.rows) { return std::nullopt; }
     const std::uint32_t width = head_width(table);
+    if (!width || row_bytes_for(table.format, width) != table.row_bytes) { return std::nullopt; }
     std::string format        = volume.format;
     if (volume.tag == 0) {
         // Untagged: the row size against this model's width decides.

@@ -1266,11 +1266,13 @@ void write_part(const fs::path& path, std::uint64_t index, std::uint8_t id_base,
     std::ofstream(path, std::ios::binary | std::ios::trunc) << part;
 }
 
-std::string volume_file(std::uint64_t rows, const std::uint8_t id[16], std::size_t bytes) {
+std::string volume_file(std::uint64_t rows, const std::uint8_t id[16], std::size_t bytes,
+                        std::uint32_t row_bytes = 160, std::uint16_t tag = 0) {
     std::string header(68, '\0');
     std::memcpy(header.data(), "NINFERNG", 8);
     const auto put = [&](std::size_t at, auto value) { std::memcpy(header.data() + at, &value, sizeof(value)); };
-    const std::uint32_t row_bytes = 160, per_block = 4096 / row_bytes;
+    const std::uint32_t per_block = 4096 / row_bytes;
+    put(62, tag);
     put(8, std::uint32_t{1});
     put(12, std::uint32_t{4096});
     put(16, rows);
@@ -1394,6 +1396,31 @@ void test_scan_caches() {
     model = find_model(scan, key_of(1));
     check(model != nullptr && !model->own_ngram_volume, "no volume beside it yet");
     const fs::path sibling = dir / "m.infernix.ngram";
+    {
+        auto p12 = next_directory("Unbound", 1000, 8);
+        auto& table = p12["components"]["text"]["config"]["ngram_table"];
+        table["format"] = "bf16_p12";
+        table["row_bytes"] = 208;
+        write_entry(entry, p12, 1);
+        write_text(sibling, volume_file(8, own_id, 8192, 208, 6));
+        scan = scan_library({dir}, 1);
+        model = find_model(scan, key_of(1));
+        check(model && model->own_ngram_volume == sibling && scan.ngram_volumes.at(0).own_for.size() == 1,
+              "Unbound P12 sibling is its own 128-element table");
+        write_text(sibling, volume_file(8, own_id, 8192, 128, 1));
+        scan = scan_library({dir}, 1);
+        check(scan.ngram_volumes.at(0).compatible_models.size() == 1 && scan.ngram_volumes.at(0).own_for.empty(),
+              "a P12 model can use a matching-width FP8 alternative");
+        for (int bytes : {16, 207, 209, 400}) {
+            table["row_bytes"] = bytes;
+            write_entry(entry, p12, 1);
+            write_text(sibling, volume_file(8, own_id, 8192, bytes, 6));
+            scan = scan_library({dir}, 1);
+            model = find_model(scan, key_of(1));
+            check(model && !model->own_ngram_volume, "a malformed P12 geometry cannot claim a sibling");
+        }
+        write_entry(entry, next_directory("Volumes", 1000, 8), 1);
+    }
     write_text(sibling, volume_file(8, own_id, 8192));
     scan  = scan_library({dir}, 1);
     model = find_model(scan, key_of(1));
