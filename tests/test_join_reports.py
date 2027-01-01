@@ -50,6 +50,34 @@ def read_out(out: Path) -> tuple[str, dict]:
         (out / "join.json").read_text(encoding="utf-8"))
 
 
+def test_workload_evidence_and_legacy_reports(tmp_path):
+    a, b = report(concurrency=4), report(concurrency=4)
+    for r in (a, b):
+        r["config"].update(rows="same", weight_set=None, a8_activations=False)
+        r["tests"][0].update(rows_distinct=1, rows_shared_prefix=512)
+
+    def comparisons():
+        return [join_reports.read_report(Path("arm.json"), name, r, ["decode_output_tok_s"])
+                for name, r in (("left", a), ("right", b))]
+
+    assert not join_reports.differing_conditions(comparisons())
+    b["tests"][0].update(rows_distinct=4, rows_shared_prefix=0)
+    assert {key for key, *_ in join_reports.differing_conditions(comparisons())} == {
+        "rows_distinct [tg512]", "rows_shared_prefix [tg512]"}
+    b["config"].update(rows="distinct", weight_set="dense8", a8_activations=True)
+    write_run(tmp_path, "a", {"arm": a})
+    write_run(tmp_path, "b", {"arm": b})
+    out = tmp_path / "join"
+    assert join_reports.main([str(tmp_path), "--out", str(out)]) == 0
+    markdown, payload = read_out(out)
+    assert "rows_shared_prefix [tg512]" in markdown and "descriptive only" in markdown
+    assert any("weight_set" in note and "a8_activations" in note for note in payload["meta"]["guards"])
+    del b["config"]["rows"]
+    del b["tests"][0]["rows_distinct"]
+    assert comparisons()[1].conditions["rows"] == "unknown"
+    assert comparisons()[1].conditions["rows_distinct [tg512]"] == "unknown"
+
+
 def test_link_join_ratios_the_wider_link_over_the_narrower_one(tmp_path, capsys):
     write_run(tmp_path, "run-x8", {"010_plain": report(width=8, decode=100.0)})
     write_run(tmp_path, "run-x16", {"010_plain": report(width=16, decode=110.0, h2d=57.8)})

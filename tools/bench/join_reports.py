@@ -73,7 +73,13 @@ DEFAULT_EXCLUDES = ("warmup", "000_*")  # a discarded warm-up pass is not a meas
 # Fields compared between runs for the comparability note. The expert-state path, the corpus offset
 # and the trace/constraint paths are excluded: they differ by construction (one state file per run
 # directory, another prompt per block). Paths are never compared, only the artifact's size.
+WORKLOAD_CONFIG = ("rows", "weight_set", "q8_weights", "original_int8_prefill_kernel",
+                   "original_nvfp4_prefill_kernel", "prefill_split_workspace_mib", "expert_tail_skip",
+                   "expert_a4_activations", "expert_a16_activations", "a8_activations", "constraint_type",
+                   "constraint_choices", "mixed_constraints", "prefill_groups", "ngram_residency",
+                   "expert_ram_layout", "rope_yarn_factor")
 CONDITION_FIELDS = (
+    *((key, ("config", key)) for key in WORKLOAD_CONFIG),
     ("model", ("load", "name")), ("architecture", ("load", "architecture")),
     ("artifact bytes", ("artifact", "file_size_bytes")), ("gpu", ("environment", "gpu_name")),
     ("cuda runtime", ("environment", "cuda_runtime_version")),
@@ -236,9 +242,19 @@ def read_report(path: Path, run: str, payload: dict[str, Any], metrics: Sequence
                 break
     conditions = {}
     for label, (section, key) in CONDITION_FIELDS:
-        raw = section_of(payload, section).get(key)
-        if raw is not None and key not in VOLATILE_FIELDS:
+        block = section_of(payload, section)
+        raw = block.get(key)
+        if key in WORKLOAD_CONFIG:
+            conditions[label] = str(raw) if key in block else "unknown"
+        elif raw is not None and key not in VOLATILE_FIELDS:
             conditions[label] = str(raw)
+    for test in tests:
+        label = str(test.get("label", ""))
+        for key in ("rows_distinct", "rows_shared_prefix"):
+            value = test.get(key)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ReportError(f"{key} for {label!r} must be a nonnegative integer")
+            conditions[f"{key} [{label}]"] = "unknown" if value is None else str(value)
     concurrency = finite(section_of(payload, "config").get("concurrency"), "config.concurrency")
     machine = section_of(payload, "machine")
     for name in ("pcie_generation", "pcie_width", "pcie_max_generation", "pcie_max_width"):
@@ -749,6 +765,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if base not in groups:
         raise SystemExit(f"--base {base!r} is not one of the groups: {', '.join(groups)}")
     guard_notes += group_pooling_notes(reports, groups, args.group_by)
+    if any(value == "unknown" for r in reports for name, value in r.conditions.items()
+           if name == "rows" or name.startswith("rows_")):
+        guard_notes.append("Prompt sharing is unknown for some reports. Ratios and pooled values are descriptive only.")
+    if differing_conditions(reports):
+        guard_notes.append("Run conditions differ. Ratios and pooled values are descriptive only.")
     table = cells(rows_of(reports, args.group_by, skip=probes))
     absent = [m for m in metrics if m not in table]
     if args.metric and absent:  # a metric the caller asked for by name; the defaults are best-effort
@@ -761,6 +782,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "lower_is_better": sorted(lower), "excludes": excludes,
                 "runs": [{"run": run, "dir": str(path)} for run, path in runs],
                 "guards": guard_notes, "notes": notes,
+                "conditions": [{"run": r.run, "arm": r.arm, "concurrency": r.concurrency, "values": r.conditions}
+                               for r in reports],
                 "links": sorted({r.link.full for r in reports})}
         write_outputs(args.out, lines, flat, missing, meta)
     print("\n".join(lines))
