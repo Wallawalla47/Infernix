@@ -12,6 +12,7 @@
 #include "runtime/expert_offload/memory_plan.h"
 
 #include <cstdint>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -96,6 +97,29 @@ int test_released_memory() {
                       "released RAM is available, and can be committed again");
     count_released_memory(host, 200000 * kMiB);
     failures += check(host.available_physical == host.total_physical, "...at most all of it");
+
+    // The first scope exits while a later scope on another thread is still active.
+    std::promise<void> entered, leave;
+    std::future<bool> peer;
+    {
+        ScopedReleasedMemory first(100, 200);
+        peer = std::async(std::launch::async, [&] {
+            const bool clean = released_ram_bytes() == 0 && released_vram_bytes() == 0;
+            ScopedReleasedMemory second(300, 400);
+            entered.set_value();
+            leave.get_future().wait();
+            return clean && released_vram_bytes() == 300 && released_ram_bytes() == 400;
+        });
+        entered.get_future().wait();
+        try {
+            ScopedReleasedMemory nested(0, 0);
+            failures += check(!released_ram_bytes() && !released_vram_bytes(), "a zero release inherited credit");
+            throw 1;
+        } catch (int) {}
+        failures += check(released_ram_bytes() == 200 && released_vram_bytes() == 100, "another plan changed the release");
+    }
+    leave.set_value();
+    failures += check(peer.get() && !released_vram_bytes() && !released_ram_bytes(), "overlapping plans leaked credit");
 
     // The live reading takes it while the scope lasts, and only then.
     {

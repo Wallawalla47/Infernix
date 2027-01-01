@@ -5,6 +5,7 @@
 #include <charconv>
 #include <functional>
 #include <limits>
+#include <new>
 #include <optional>
 
 namespace infernix::runtime::speculative {
@@ -23,7 +24,13 @@ std::shared_ptr<const ListingCache::Entry> ListingCache::find(std::string_view t
 void ListingCache::remember(std::string_view text, ChatRole role, ListingText spelling, const Tokens& tokens, std::size_t count) {
     if (text.size() < 128 || text.size() + count * sizeof(TokenId) + tokens.size() * sizeof(Tokens::value_type) > kBytes) { return; }
     const auto slot = std::hash<std::string_view>{}(text) % kSlots;
-    auto entry = std::make_shared<const Entry>(Entry{role, spelling, std::string(text), tokens, count});
+    std::shared_ptr<const Entry> entry;
+    try {
+        entry = std::make_shared<const Entry>(Entry{role, spelling, std::string(text), tokens, count});
+    } catch (const std::bad_alloc&) {
+        // Publication is optional. The caller has already encoded the sources.
+        return;
+    }
     const std::lock_guard lock(mutex_);
     slots_[slot].swap(entry);
 }
