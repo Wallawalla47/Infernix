@@ -29,7 +29,8 @@ namespace infernix::ops {
 /// with no launch between the recurrence and the reader of its normalized rows. The last block to end a value head's rows normalises them,
 /// so out stays an operand: written, then read back.
 ///   weight BF16 [128]; gate (z) and normed BF16 of out's shape; arrivals I32 [Hv, B], zero before the first call and after every one,
-///   for one call at a time. All contiguous, BF16 on four bytes, eps positive.
+///   for one call at a time (extra B capacity allowed). Head rows may be flattened as [128,Hv*T] or [128*Hv,T].
+///   All contiguous, four-byte aligned, pairwise disjoint and separate from other operands. Positive finite eps.
 struct GdnHeadNorm {
     Tensor weight, gate, normed, arrivals;
     RmsGate kind = RmsGate::Silu;

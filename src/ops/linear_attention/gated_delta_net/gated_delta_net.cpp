@@ -4,6 +4,7 @@
 #include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/common.h"
 #include "ops/linear_attention/gated_delta_net/launch.h"
+#include "ops/linear_attention/gated_delta_net/operand_checks.h"
 
 #include <cmath>
 #include <cstddef>
@@ -249,6 +250,13 @@ void gated_delta_net_batch_update_gating(const Tensor& q, const Tensor& k, const
     const Geometry geometry =
         validate_batch_update_core(q, k, v, scale, ssm_states, source_state_slots, destination_state_slots, out);
     validate_batch_update_gating(geometry, q.ne[3], a, b, A_log, dt_bias);
+    if (norm) {
+        detail::gated_delta_net::validate_norm(*norm, out, q.ne[3], a, b,
+            {&q, &k, &v, &A_log, &dt_bias, &ssm_states, &source_state_slots, &destination_state_slots});
+    } else {
+        detail::gated_delta_net::gate_extent(a);
+        detail::gated_delta_net::gate_extent(b);
+    }
     const detail::gated_delta_net::BatchUpdateGating gating{a, b, A_log, dt_bias};
     detail::gated_delta_net::launch_recurrent_batch_update(q, k, v, Tensor{}, Tensor{}, scale, normalize_qk,
                                                            ssm_states, source_state_slots, destination_state_slots,

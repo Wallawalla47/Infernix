@@ -89,7 +89,7 @@ void launch_recurrent_batch_update_fixed(const Tensor& q, const Tensor& k, const
         access.a_log     = static_cast<const float*>(gating->a_log.data);
         access.dt_bias   = static_cast<const float*>(gating->dt_bias.data);
     }
-    access.head_norm = HeadNormAccess::of(norm, out, out.ne[3]);
+    access.head_norm = HeadNormAccess::of(norm);
     CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, recurrent_batch_update_kernel<NormalizeInputs, State>,
                                     access));
 }
@@ -293,7 +293,7 @@ void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t q
             static_cast<const float*>(inputs.a_log.data),
             static_cast<const float*>(inputs.dt_bias.data),
             inputs.qkv.ne[0],
-            HeadNormAccess::of(norm, out, rows),
+            HeadNormAccess::of(norm),
         };
         if (inputs.a_direct) {
             CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, recurrent_record_conv_kernel<true, State>,

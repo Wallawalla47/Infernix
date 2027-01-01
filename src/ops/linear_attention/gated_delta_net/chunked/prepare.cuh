@@ -55,6 +55,10 @@ __device__ __forceinline__ unsigned pack_f16x2_rn(float lo, float hi) {
 __device__ __forceinline__ void control_chunk(ControlChunk& control, float (&gate)[kChunkSize], float (&beta)[kChunkSize],
                                               float (&lower)[kChunkSize * kChunkSize], const float* kk_dot, const float* qk_dot,
                                               const float* k_norm, const float* q_norm, float g, float step_beta, int lane) {
+    // Once a large reset dominates a prefix, subtracting two such prefixes can lose
+    // ordinary decays entirely. Keep the incoming-state scan, but sum the short
+    // open-left intervals from the original gates in those chunks.
+    const float step = g;
     if (lane < kChunkSize) {
         beta[lane] = step_beta;
 #pragma unroll
@@ -62,20 +66,34 @@ __device__ __forceinline__ void control_chunk(ControlChunk& control, float (&gat
             const float previous = __shfl_up_sync(0xffffU, g, offset, kChunkSize);
             if (lane >= offset) g += previous;
         }
-        gate[lane]                 = g;
+    }
+    const bool reset = __any_sync(0xffffffffU, lane < kChunkSize && g < -128.0F);
+    if (lane < kChunkSize) {
+        gate[lane]                 = reset ? step : g;
         const float prefix         = exp2_approx(g * kLog2E);
         const float last           = __shfl_sync(0xffffU, g, kChunkSize - 1, kChunkSize);
         control.prefix[lane]       = prefix;
-        control.suffix[lane]       = exp2_approx((last - g) * kLog2E) * k_norm[lane];
+        if (!reset) { control.suffix[lane] = exp2_approx((last - g) * kLog2E) * k_norm[lane]; }
         control.key_prefix[lane]   = prefix * k_norm[lane];
         control.query_prefix[lane] = prefix * q_norm[lane];
     }
     __syncwarp();
+    if (reset) {
+#pragma unroll 1
+        for (int e = lane; e < kChunkSize * kChunkSize; e += 32) {
+            const int r = e / kChunkSize, c = e % kChunkSize;
+            float interval = 0.0F;
+#pragma unroll 1
+            for (int j = c + 1; j <= r; ++j) { interval += gate[j]; }
+            lower[e] = interval;
+            if (r == kChunkSize - 1) { control.suffix[c] = exp2_approx(interval * kLog2E) * k_norm[c]; }
+        }
+    }
 #pragma unroll
     for (int i = 0; i < kChunkSize * kChunkSize / 32; ++i) {
         const int e = i * 32 + lane, r = e / kChunkSize, c = e % kChunkSize;
         // Do not evaluate upper-triangle exponentials: g can be strongly negative.
-        const float decay = r >= c ? exp2_approx((gate[r] - gate[c]) * kLog2E) : 0.0F;
+        const float decay = r >= c ? exp2_approx((reset ? lower[e] : gate[r] - gate[c]) * kLog2E) : 0.0F;
         const float kk    = r >= c ? kk_dot[e] * decay : 0.0F;
         lower[e]          = r > c ? beta[r] * kk : 0.0F;
         control.mqk[control_fragment_index(r, c)] = r >= c ? qk_dot[e] * decay : 0.0F;

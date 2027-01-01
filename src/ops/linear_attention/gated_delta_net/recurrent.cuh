@@ -421,21 +421,9 @@ struct HeadNormAccess {
     float eps                    = 0.0f;
     bool sigmoid                 = false;
 
-    // `sequences`: the call's rows, each of which counts its heads in.
-    static HeadNormAccess of(const GdnHeadNorm* norm, const Tensor& out, std::int32_t sequences) {
+    // Both public entry points validate layouts and address ranges before dispatch.
+    static HeadNormAccess of(const GdnHeadNorm* norm) {
         if (norm == nullptr) { return {}; }
-        const auto rows = [&](const Tensor& t) {
-            return t.data != nullptr && t.dtype == DType::BF16 && t.is_contiguous() && t.numel() == out.numel() &&
-                   reinterpret_cast<std::uintptr_t>(t.data) % 4 == 0 && t.data != out.data;
-        };
-        const auto& [weight, gate, normed, arrivals, kind, eps] = *norm;
-        if (!rows(gate) || !rows(normed) || gate.data == normed.data || !out.is_contiguous() || weight.data == nullptr ||
-            weight.dtype != DType::BF16 || weight.numel() != kStateDim || reinterpret_cast<std::uintptr_t>(weight.data) % 4 != 0 ||
-            arrivals.data == nullptr || arrivals.dtype != DType::I32 || arrivals.numel() < static_cast<std::int64_t>(out.ne[1]) * sequences ||
-            !(eps > 0.0f)) {
-            throw std::invalid_argument("gated_delta_net: the head norm needs BF16 [128] weights, a gate and an output of the recurrence's "
-                                        "output shape, I32 [Hv, B] arrivals and a positive eps");
-        }
         return {static_cast<const __nv_bfloat162*>(norm->weight.data), static_cast<const __nv_bfloat162*>(norm->gate.data),
                 static_cast<__nv_bfloat162*>(norm->normed.data), static_cast<std::int32_t*>(norm->arrivals.data), norm->eps,
                 norm->kind == RmsGate::Sigmoid};

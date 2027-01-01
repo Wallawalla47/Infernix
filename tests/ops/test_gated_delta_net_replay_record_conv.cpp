@@ -259,6 +259,45 @@ int run_case(const Case& c, std::uint32_t seed) {
     return failures;
 }
 
+// Deliberately invalid descriptors. No device or stream is needed to reject them.
+int reject_bad_operands() {
+    const auto address = [](std::uintptr_t id) { return reinterpret_cast<void*>(id << 24); };
+    constexpr int heads = 48, width = 3, channels = 128 * (32 + heads);
+    Tensor qkv(address(1), DType::BF16, {channels, width, 1}), conv(address(2), DType::BF16, {channels, 4});
+    Tensor history(address(3), DType::BF16, {channels, 3, 1}), a(address(4), DType::BF16, {heads, width});
+    Tensor b(address(5), DType::BF16, {heads, width}), log(address(6), DType::FP32, {heads});
+    Tensor dt(address(7), DType::FP32, {heads}), states(address(8), DType::FP32, {128, 128, heads, 1});
+    Tensor initial(address(9), DType::I32, {1}), key(address(10), DType::BF16, {128, 16, width, 1});
+    Tensor value(address(11), DType::BF16, {128, heads, width, 1}), gate(address(12), DType::FP32, {2, heads, width, 1});
+    Tensor out(address(13), DType::BF16, {128, heads, width, 1});
+    const ops::GdnHeadNorm base{Tensor(address(14), DType::BF16, {128}),
+        Tensor(address(15), DType::BF16, {128, heads * width}), Tensor(address(16), DType::BF16, {128, heads * width}),
+        Tensor(address(17), DType::I32, {heads, 8}), ops::RmsGate::Sigmoid, 1e-6F};
+    int failures = 0;
+    const auto reject = [&](auto mutate) {
+        auto norm = base;
+        Tensor input = a, output = out;
+        mutate(norm, input, output);
+        try {
+            ops::gated_delta_net_replay_record_conv(qkv, conv, history, input, b, log, dt, false, 1.0F / std::sqrt(128.0F),
+                                                    states, initial, key, value, gate, output, nullptr, &norm);
+            ++failures;
+        } catch (const std::invalid_argument&) {}
+    };
+    reject([](auto& n, auto&, auto&) { n.weight.nb[0] = 4; });
+    reject([](auto& n, auto&, auto&) { n.arrivals.nb[1] += 4; });
+    reject([&](auto& n, auto&, auto&) { n.arrivals.data = static_cast<char*>(address(17)) + 2; });
+    reject([&](auto&, auto&, auto& o) { o.data = static_cast<char*>(address(13)) + 2; });
+    reject([&](auto& n, auto&, auto&) { n.gate.data = static_cast<char*>(address(16)) + 4; });
+    reject([&](auto& n, auto&, auto&) { n.weight.data = static_cast<char*>(states.data) + 4; });
+    reject([&](auto& n, auto&, auto&) { n.arrivals.data = static_cast<char*>(key.data) + 4; });
+    reject([](auto&, auto& t, auto&) { t.nb[1] = INT64_MAX - 1; });
+    reject([](auto&, auto& t, auto&) { t.nb[1] = -96; });
+    reject([](auto&, auto& t, auto&) { t.nb[1] = 94; });
+    reject([&](auto&, auto& t, auto&) { t.nb[1] = 128; t.data = static_cast<char*>(out.data) - 256; });
+    return failures;
+}
+
 int expect_rejected(std::int32_t value_heads, std::int32_t width) {
     Tensor key(nullptr, DType::BF16, {kDim, kQkHeads, width, 1});
     Tensor value(nullptr, DType::BF16, {kDim, value_heads, width, 1});
@@ -277,6 +316,7 @@ int expect_rejected(std::int32_t value_heads, std::int32_t width) {
 } // namespace
 
 INFERNIX_OP_TEST(gated_delta_net_replay_record_conv) {
+    if (reject_bad_operands()) { return 1; }
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;

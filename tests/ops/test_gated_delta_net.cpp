@@ -86,6 +86,7 @@ PrecisionProfile prefill_profile(int tokens, bool normalize_qk) {
 }
 
 enum class InputPattern {
+    Reset,
     Ordinary,
     WeakDecay,
     ZeroDecay,
@@ -174,6 +175,14 @@ gdn_ref::Inputs make_inputs(const Case& test_case, std::uint32_t seed,
     round_to_bf16(in.k);
     round_to_bf16(in.v);
     switch (pattern) {
+    case InputPattern::Reset:
+        std::fill(in.g.begin(), in.g.end(), 0.0F);
+        for (int start : {0, 9, 16}) {
+            if (start + 1 >= in.tokens) { break; }
+            in.g[start * in.value_heads] = -33554432.0F;
+            in.g[(start + 1) * in.value_heads] = -1.0F;
+        }
+        break;
     case InputPattern::Ordinary:
         break;
     case InputPattern::WeakDecay:
@@ -1163,6 +1172,11 @@ INFERNIX_OP_TEST(gated_delta_net) {
                          InputPattern::WeakDecay, true, {1024, 1024, 1024, 1024, 1});
     failures += run_case({"raw uneven continuation", 5, 15, 1025, false}, 14125U,
                          InputPattern::ZeroDecay, false, {15, 17, 992, 1});
+    for (int tokens : {15, 16, 19}) {
+        const Case reset{"finite reset and following decay", 1, 3, tokens, true};
+        failures += run_case(reset, 13417U, InputPattern::Reset);
+        if (tokens >= 16) { failures += fp16_accumulate_case(reset, 13417U, InputPattern::Reset); }
+    }
     failures += run_case({"near-zero normalization", 1, 3, 17, true, true}, 14017U);
     // Rows of tiny norm without normalization: the packet's power-of-two row scale and its reciprocal factor.
     failures += run_case({"near-zero raw rows", 1, 3, 257, false, true}, 14018U);

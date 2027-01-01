@@ -4,6 +4,7 @@
 
 #include "ops/linear_attention/gated_delta_net/common.h"
 #include "ops/linear_attention/gated_delta_net/launch.h"
+#include "ops/linear_attention/gated_delta_net/operand_checks.h"
 
 #include <algorithm>
 #include <array>
@@ -369,7 +370,7 @@ void validate_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, c
                                              tensor_range(gate_record, kOp), tensor_range(out, kOp)};
     require_pairwise_disjoint(outputs, "gated_delta_net_replay_record_conv: outputs must not overlap");
     const auto column_span = [&](const Tensor& t) {
-        return make_range(t.data, static_cast<std::size_t>(t.nb[1]) * (t.ne[1] - 1) + 2 * value_heads, kOp);
+        return make_range(t.data, detail::gated_delta_net::gate_extent(t), kOp);
     };
     const std::array<MemoryRange, 9> inputs{tensor_range(qkv, kOp),     tensor_range(conv_weight, kOp),
                                             tensor_range(conv_states, kOp), column_span(a),
@@ -395,6 +396,11 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                         const PackedRows* packed) {
     validate_replay_record_conv(qkv, conv_weight, conv_states, a, b, A_log, dt_bias, scale, ssm_states,
                                 initial_state_slots, key_record, value_record, gate_record, out, packed);
+    if (norm) {
+        detail::gated_delta_net::validate_norm(*norm, out, packed ? packed->sequences : out.ne[3], a, b,
+            {&qkv, &conv_weight, &conv_states, &A_log, &dt_bias, &ssm_states, &initial_state_slots,
+             &key_record, &value_record, &gate_record, packed ? &packed->first : nullptr, packed ? &packed->row : nullptr});
+    }
     const detail::gated_delta_net::RecordConvInputs inputs{qkv, conv_weight, conv_states, a, b, A_log, dt_bias,
                                                            a_direct};
     detail::gated_delta_net::launch_recurrent_record_conv(inputs, key_record.ne[1], scale, ssm_states,
