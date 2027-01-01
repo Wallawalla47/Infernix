@@ -285,6 +285,35 @@ def configure(model, recipe, sources):
 '''
 
 
+def test_recipe_and_override_config_after_replay(tmp_path):
+    from contextlib import ExitStack
+    from tools.convert.model import Model, Parameter
+    from tools.convert.sources.logical import array_source
+
+    recipe = tmp_path / "unbound.py"
+    recipe.write_text(_USES_RECIPE + '    model.config["expert_a4_activations"] = "optional"\n'
+                      '    model.config["dense_weights_default"] = "dense8"\n')
+    override = tmp_path / "override.py"
+    override.write_text('def configure(model, recipe, sources):\n    model.config["rms_norm_eps"] = 1e-5\n')
+    config = {"hidden_size": 64, "rms_norm_eps": 1e-5, "dense_weights_default": "dense8",
+              "expert_a4_activations": "optional", "published": "ignored"}
+
+    def compare(stored):
+        model = Model({"text": {"config": {"hidden_size": 64, "rms_norm_eps": 1e-6}}})
+        for name in ("a", "b"):
+            model.add(Parameter(name, (4, 64), array_source(torch.ones((4, 64), dtype=torch.bfloat16), name),
+                                inputs=("x",)))
+        directory = SimpleNamespace(components={"text": {"config": stored}},
+                                    provenance={"recipe": str(recipe), "override": str(override)})
+        with ExitStack() as stack:
+            return va.replay_and_compare(model, SimpleNamespace(directory=directory), None, None, stack, device="cpu")[1]
+
+    assert compare(config) == {}
+    for field in ("dense_weights_default", "expert_a4_activations", "rms_norm_eps", "hidden_size"):
+        assert compare({k: v for k, v in config.items() if k != field}) == {"text": [field]}
+        assert compare({**config, field: "other"}) == {"text": [field]}
+
+
 def test_uses_must_match_the_replayed_recipe_including_expected_absence(tmp_path):
     # RX-868: a wrong or missing auxiliary, one the recipe never gives, or another policy changes native
     # arithmetic while every weight word still matches.

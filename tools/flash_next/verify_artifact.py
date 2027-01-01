@@ -29,8 +29,9 @@ Every logical parameter the recipe stores as the checkpoint has it must equal th
   its format tag and FP32 multiplier.
 
 Each component's stored config (text, vision, mtp, dflash2) must equal the config the converter rebuilds from the
-checkpoint for every key it derives (``config_differences`` in the report); keys only a recipe adds
-(``expert_a4_activations``) or publication adds are not compared. The per-Use activation policies and auxiliaries
+checkpoint and the recorded recipe and override. The report lists config_differences after replay,
+including expert_a4_activations and dense_weights_default where the recipe sets them.
+Publication-only metadata stays outside the comparison. The per-Use activation policies and auxiliaries
 (activation divisors and scales) come from the recipe, not the checkpoint alone: the artifact's recorded recipe
 (and ``--override``, and its named sources) is run again on the rebuilt model without producing any weight, and its
 Uses are compared with the artifact's (``use_differences``): policy, each auxiliary's word, and an expected absence
@@ -86,8 +87,7 @@ def config_differences(stored: dict, rebuilt: dict) -> list[str]:
     """Keys of the rebuilt config whose stored value differs: the config decides what the native loader expects
     of the stored weights (the GDN output order and `a` form, normalization and PLE settings, the geometry), so
     weights that match the rebuilt model are not qualified against a stored config that says otherwise. The stored
-    config may hold more (publication metadata, the n-gram volume's id and size, what a recipe adds such as
-    ``expert_a4_activations``: none of it derives from the checkpoint); the n-gram table is compared by its format
+    config may hold additional publication metadata. The n-gram table is compared by its format
     and row geometry."""
     differences = []
     for key, want in rebuilt.items():
@@ -95,7 +95,7 @@ def config_differences(stored: dict, rebuilt: dict) -> list[str]:
         if key == "ngram_table" and isinstance(want, dict) and isinstance(have, dict):
             if any(have.get(k) != v for k, v in want.items()):
                 differences.append(key)
-        elif have != want:
+        elif key not in stored or have != want:
             differences.append(key)
     return differences
 
@@ -140,6 +140,12 @@ def replay_recipe(model, provenance: dict, store, drafter, stack, *, device="cpu
     if provenance.get("override"):
         _function(provenance["override"])(model, recipe, sources)
     return recipe.prepare(device=device)
+
+
+def replay_and_compare(model, artifact, store, drafter, stack, *, device):
+    """The recipe and override mutate the logical component configs in place."""
+    prepared = replay_recipe(model, artifact.directory.provenance, store, drafter, stack, device=device)
+    return prepared, component_config_differences(artifact.directory.components, model.components)
 
 
 def expected_uses(prepared) -> dict:
@@ -486,8 +492,8 @@ def main() -> int:
             raise SystemExit("an artifact with a dflash2 component takes --drafter (its checkpoint), and only it")
         model = qwen4.build_model(store, components=components, ngram_format=text["ngram_table"]["format"],
                                       drafter=drafter)
-        report["config_differences"] = component_config_differences(artifact.directory.components, model.components)
-        replayed = replay_recipe(model, artifact.directory.provenance, store, drafter, stack, device=args.expert_device)
+        replayed, report["config_differences"] = replay_and_compare(
+            model, artifact, store, drafter, stack, device=args.expert_device)
         report["use_differences"] = use_differences(
             expected_uses(replayed),
             stored_uses(artifact, [u for u in artifact.directory.uses
