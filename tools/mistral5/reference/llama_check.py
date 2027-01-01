@@ -10,6 +10,7 @@ import numpy as np
 
 from tools.mistral5.reference.capture_checks import _logits, _prompt_logits, _rows
 from tools.mistral5.upstream_check import FORK
+from tools.mistral5.reference import llama_receipt as receipts
 
 VOCAB = 262144
 
@@ -118,9 +119,10 @@ def audit_weights(gguf_path, source):
     import torch
     from safetensors import safe_open
 
-    reader = gguf.GGUFReader(gguf_path)
-    remaining = {t.name: t for t in reader.tensors}
-    if len(remaining) != len(reader.tensors):
+    readers = [gguf.GGUFReader(part) for part in receipts.parts(gguf_path)]
+    tensor_count = sum(len(reader.tensors) for reader in readers)
+    remaining = {t.name: t for reader in readers for t in reader.tensors}
+    if len(remaining) != tensor_count:
         raise ValueError("duplicate GGUF tensor")
     full = source.is_dir()
     with ExitStack() as stack:
@@ -219,7 +221,7 @@ def audit_weights(gguf_path, source):
                     experts += 1
         if keys or remaining:
             raise ValueError(f"unaccounted source or GGUF tensors {sorted(keys)[:3]} {list(remaining)[:3]}")
-    return dict(source=total, gguf=len(reader.tensors), expert_matrices=experts, dropped_scales=dropped)
+    return dict(source=total, gguf=tensor_count, expert_matrices=experts, dropped_scales=dropped)
 
 
 def compare_rows(ref, got, positions):
@@ -308,8 +310,26 @@ def compare_full(capture, exact, sequence, offset, *, native=None):
             "batch_vs_single": compare(batch, single)}
 
 
+def verified_histories(folder, gguf, snapshot):
+    model = receipts.inputs(snapshot, gguf)
+    exact = {f: snapshot.digest(folder / f) for f in ("exact.json", "exact.f32")}
+    sequences = metadata(folder / "exact.json")["sequences"]
+    histories = [receipts.verify(snapshot, model, folder / s["id"], s["tokens"]) for s in sequences]
+    return dict(model=model, histories=histories, exact=exact)
+
+
+def audited_histories(folder):
+    audit = metadata(folder / "llama-audit.json")
+    snapshot = receipts.Snapshot()
+    gguf = Path(audit["model"]["gguf"][0]["path"])
+    if verified_histories(folder, gguf, snapshot) != audit:
+        raise ValueError("capture differs from the completed full weight audit")
+    return snapshot
+
+
 def compare_native(folder, profile):
     """Use the audited full captures to assess a forced native generation run."""
+    snapshot = audited_histories(folder)
     header = metadata(profile / "engine.json")
     meta = metadata(folder / "exact.json")
     sequences = meta["sequences"]
@@ -321,13 +341,16 @@ def compare_native(folder, profile):
     if len(exact) != sum(len(s["positions"]) for s in sequences):
         raise ValueError("inconsistent exact row count")
     offset = 0
+    results = []
     for i, (seq, counts) in enumerate(zip(sequences, header["verification"], strict=True)):
         if not 0 < counts["accepted"] < counts["drafted"]:
             raise ValueError("expected real matches and corrections")
         native = np.memmap(profile / f"{i}.f32", mode="r", dtype="<f4").reshape(-1, VOCAB)
         result = compare_full(folder / seq["id"], exact, seq, offset, native=native)
-        yield dict(result, **counts, profile=header["profile"])
+        results.append(dict(result, **counts, profile=header["profile"]))
         offset += result["positions"]
+    snapshot.finish()
+    yield from results
 
 
 def full_comparison(source, gguf, folder):
@@ -338,6 +361,8 @@ def full_comparison(source, gguf, folder):
     sequences = meta["sequences"]
     if [s["index"] for s in sequences] != [0, 8, 16, 24]:
         raise ValueError("expected four matched domains")
+    snapshot = receipts.Snapshot()
+    audit = verified_histories(folder, gguf, snapshot)
     weights = audit_weights(gguf, source)
     print("weights", json.dumps(weights), flush=True)
     tekken = metadata(source / "tekken.json")
@@ -354,6 +379,8 @@ def full_comparison(source, gguf, folder):
         result = compare_full(folder / seq["id"], exact, seq, offset)
         print("logits", json.dumps(result, allow_nan=False), flush=True)
         offset += len(seq["positions"])
+    snapshot.finish()
+    (folder / "llama-audit.json").write_text(json.dumps(audit, indent=2), encoding="utf-8")
 
 
 def main():
@@ -372,11 +399,15 @@ def main():
         if (manifest != metadata(args.source / "R1-EB" / "report.json")["slice_manifest"] or
                 hashlib.file_digest(stream, "sha256").hexdigest() != manifest["sha256"]):
             raise ValueError("wrong reference slice")
+    snapshot = receipts.Snapshot()
+    meta = metadata(args.source / "engine-R1-EB-lossless" / "engine.json")
+    receipts.verify(snapshot, receipts.inputs(snapshot, args.gguf), args.capture, meta["prompt"] + meta["generated"][:-1])
     vocab = check_vocab(args.capture / "pieces.bin", metadata(source / "tekken.json"))
     print("vocabulary", json.dumps(vocab), flush=True)
     print("logits", json.dumps(compare_history(args.capture, args.source / "engine-R1-EB-lossless",
                                                args.source / "R1-EB"), allow_nan=False), flush=True)
     print("weights", json.dumps(audit_weights(args.gguf, source / "consolidated.safetensors")))
+    snapshot.finish()
     if vocab["mismatches"]:
         raise ValueError("token spellings differ")
 

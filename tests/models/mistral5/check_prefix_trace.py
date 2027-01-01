@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tools.mistral5.reference.llama_check import VOCAB, block_positions, compare_full, compare_rows, metadata
+from tools.mistral5.reference.llama_check import VOCAB, audited_histories, block_positions, compare_full, compare_rows, metadata
 
 TOKENS = 128
 SIGNATURES = {"reference": "mistral5-reference-mxfp8-fp8-blocked",
@@ -113,7 +113,9 @@ def main():
         offset = sum(len(s["positions"]) for s in sequences[:sequences.index(seq)])
         if not np.array_equal(ref[2], rows[offset:offset + TOKENS]):
             raise ValueError("lossless trace differs from certified capture")
+        snapshot = audited_histories(args.capture)
         result = compare_full(args.capture / seq["id"], ref[2], seq, 0)
+        snapshot.finish()
         print(json.dumps(dict(base=args.base, other="llama", **result), allow_nan=False))
 
 

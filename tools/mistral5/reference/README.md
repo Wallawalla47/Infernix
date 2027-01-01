@@ -177,7 +177,13 @@ The standalone probe uses ggml-org/llama.cpp at
 `80ca635e13fe0baadbb82861e5937b0400ce7ba2`. Build a CPU-only Release
 library with `GGML_CUDA=OFF` and `BUILD_SHARED_LIBS=ON`. Compile
 `llama_capture.cpp` as C++20 with the checkout's `include` and
-`ggml/include`, linking to that build's llama import library.
+`ggml/include`, linking to that build's llama and ggml-base libraries.
+Use a clean Git checkout so ggml reports its commit. Leave the same
+`nano-llama-capture` executable on PATH for comparison. The wrapper
+hashes each physical GGUF shard, the probe and all outputs and records
+the linked build, actual context, precision, vocabulary and forced rows.
+Each check prints digest time. A completed full check writes
+`llama-audit.json` for native comparisons. Recreate any older captures.
 Use the pinned checkout's own converter under Python 3.11.
 
 ```sh
@@ -187,7 +193,7 @@ python -B -c 'import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 print(*(d["prompt"] + d["generated"][:-1]))' \
     "$SLICE/engine-R1-EB-lossless/engine.json" > "$WORK/history.txt"
-nano-llama-capture "$WORK/m1.gguf" "$WORK/history.txt" "$WORK/capture"
+python3.11 -B -m tools.mistral5.reference.llama_receipt "$WORK/m1.gguf" "$WORK/history.txt" "$WORK/capture"
 PYTHONPATH="$LLAMA/gguf-py" python -B -m tools.mistral5.reference.llama_check \
     "$SLICE" "$WORK/m1.gguf" "$WORK/capture"
 ```
@@ -228,7 +234,8 @@ d = pathlib.Path(sys.argv[1])
 for s in json.loads((d / "exact.json").read_text(encoding="utf-8"))["sequences"]:
     ids = d / (s["id"] + ".ids")
     ids.write_text(" ".join(map(str, s["tokens"])), encoding="ascii")
-    subprocess.run(["nano-llama-capture", d / "trunk.gguf", ids, d / s["id"]], check=True)
+    from tools.mistral5.reference.llama_receipt import capture
+    capture(d / "trunk.gguf", ids, d / s["id"])
 PY
 PYTHONPATH="$LLAMA/gguf-py" python -B -m tools.mistral5.reference.llama_check \
     --full "$SOURCE" "$WORK/trunk.gguf" "$WORK"

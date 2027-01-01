@@ -96,6 +96,14 @@ void run(const char* gguf, const char* tokens, const fs::path& dir) {
         std::printf("llama.cpp CPU, width %d, rows %d, vocab %d, layers %d\n",
                     width, count, n, llama_model_n_layer(model.get()));
     }
+    // Only a complete capture reports its actual linked build and resolved context.
+    auto profile = output(dir / "profile.txt");
+    profile << ggml_commit() << ' ' << llama_version() << ' ' << ggml_version() << '\n'
+            << llama_n_ctx(ctx.get()) << ' ' << llama_n_batch(ctx.get()) << ' ' << llama_n_ubatch(ctx.get()) << ' '
+            << llama_n_threads(ctx.get()) << ' ' << llama_n_threads_batch(ctx.get()) << ' ' << n << '\n'
+            << weights.n_gpu_layers << ' ' << ggml_type_name(options.type_k) << ' ' << ggml_type_name(options.type_v)
+            << ' ' << (options.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_DISABLED) << '\n';
+    profile.close();
 }
 } // namespace
 
