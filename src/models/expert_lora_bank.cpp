@@ -42,38 +42,16 @@ Matrix by_rank(const std::vector<float>& b, std::size_t experts, std::size_t out
     return m;
 }
 
-// Whether every expert's rows are, rank by rank, one direction times a number of its own, to the precision of a BF16 value (what rounding the rows leaves);
-// then `m` becomes that direction, the largest expert's own row, and `size` [experts, rank] the numbers.
-bool one_direction(Matrix& m, std::vector<double>& size) {
-    if (m.experts < 2) { return false; }
-    constexpr double kResidual = 0x1p-8;
-    std::vector<std::size_t> largest(m.rank);
-    std::vector<double> norm(m.experts * m.rank);
-    size.assign(m.experts * m.rank, 0.0);
-    for (std::size_t j = 0; j < m.rank; ++j) {
-        for (std::size_t e = 0; e < m.experts; ++e) {
-            const float* r = m.row(e, j);
-            double sum     = 0;
-            for (std::size_t i = 0; i < m.width; ++i) { sum += double(r[i]) * r[i]; }
-            norm[e * m.rank + j] = sum;
-            if (sum > norm[largest[j] * m.rank + j]) { largest[j] = e; }
-        }
-        const float* d  = m.row(largest[j], j);
-        const double dd = norm[largest[j] * m.rank + j];
-        if (dd == 0) { continue; }
-        for (std::size_t e = 0; e < m.experts; ++e) {
-            const float* r = m.row(e, j);
-            double dot     = 0;
-            for (std::size_t i = 0; i < m.width; ++i) { dot += double(r[i]) * d[i]; }
-            const double times = dot / dd, rest = norm[e * m.rank + j] - times * dot; // |r - times d|^2
-            if (rest > kResidual * kResidual * norm[e * m.rank + j]) { return false; }
-            size[e * m.rank + j] = times;
-        }
+// Compare the actual packed operands. Folding even an exactly proportional
+// row into the opposite factor can move its BF16 rounding boundary.
+void share_identical(Matrix& m) {
+    if (m.experts < 2) { return; }
+    const auto block = m.rank * m.width;
+    for (std::size_t i = block; i < m.v.size(); ++i) {
+        if (artifact::peft_factor_to_bf16(m.v[i]) != artifact::peft_factor_to_bf16(m.v[i % block])) { return; }
     }
-    Matrix one{std::vector<float>(m.rank * m.width), 1, m.rank, m.width};
-    for (std::size_t j = 0; j < m.rank; ++j) { std::copy_n(m.row(largest[j], j), m.width, one.row(0, j)); }
-    m = std::move(one);
-    return true;
+    m.v.resize(block);
+    m.experts = 1;
 }
 
 void repeat(Matrix& m, std::size_t experts) {
@@ -82,18 +60,6 @@ void repeat(Matrix& m, std::size_t experts) {
     m.v.resize(one.size() * experts);
     for (std::size_t e = 1; e < experts; ++e) { std::copy(one.begin(), one.end(), m.v.begin() + static_cast<std::ptrdiff_t>(e * one.size())); }
     m.experts = experts;
-}
-
-// Row j of each expert times its number.
-void scale_rows(Matrix& m, const std::vector<double>& size, std::size_t experts) {
-    repeat(m, experts);
-    for (std::size_t e = 0; e < experts; ++e) {
-        for (std::size_t j = 0; j < m.rank; ++j) {
-            const auto times = static_cast<float>(size[e * m.rank + j]);
-            float* r         = m.row(e, j);
-            for (std::size_t i = 0; i < m.width; ++i) { r[i] *= times; }
-        }
-    }
 }
 
 struct Pair {
@@ -107,12 +73,8 @@ Pair pair_of(const artifact::PeftExperts& experts, const artifact::PeftExpertMod
     const std::size_t E = m.experts, r = m.rank;
     Pair p{{std::move(f.a), m.shared_a ? 1U : E, r, m.in}, by_rank(f.b, m.shared_b ? 1U : E, m.out, r)};
     for (float& v : p.a.v) { v *= m.scale; }
-    std::vector<double> size;
-    if (one_direction(p.b, size)) {
-        scale_rows(p.a, size, E);
-    } else if (one_direction(p.a, size)) {
-        scale_rows(p.b, size, E);
-    }
+    share_identical(p.a);
+    share_identical(p.b);
     return p;
 }
 

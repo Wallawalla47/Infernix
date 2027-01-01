@@ -2,7 +2,7 @@
 //
 // 1. For every stored form (one module an expert, stacked factors with a shared half, PEFT's fused gate and up rows), each expert's packed factors multiply to
 //    scale * B A of the adapter, value for value within the rounding of the two factors to BF16; an expert or a layer the adapter leaves out has none.
-// 2. A down factor that is one direction times a number for each expert is stored once, and one that differs by more than BF16 rounding is not.
+// 2. Shared storage preserves the independently rounded factors even under cancellation.
 // 3. MoeLora: the router's, the score's and the shared expert's rows stand where their addends' segments say.
 // 4. A shared expert's modules stand beside the routed experts' factors, at its own ranks, and no CPU expert sees them.
 // 5. Two modules on the same rows, a layer the model lacks and more ranks than the kernels take are refused by name.
@@ -88,7 +88,7 @@ void check_product(const std::string& label, const std::uint16_t* a, bool a_shar
     require(worst <= size, label + ": expert " + std::to_string(e) + "'s update is off by " + std::to_string(worst) + " (bound " + std::to_string(size) + ")");
 }
 
-// Two BF16 roundings (2^-9 each) of a rank's products of values up to 5 in size, and the residual a shared direction may leave.
+// Two BF16 roundings (2^-9 each) of a rank's products of values up to 5 in size.
 double bound(int rank, double scale) { return rank * 25.0 * std::fabs(scale) * 0x1p-7; }
 
 void separate_modules() {
@@ -203,7 +203,7 @@ void one_direction(float noise, bool stored_once) {
     for (std::uint32_t e = 0; e < kExperts; ++e) {
         for (std::uint64_t i = 0; i < kHidden; ++i) {
             for (int j = 0; j < kRank; ++j) {
-                b[(e * kHidden + i) * kRank + j] = size[e * kRank + j] * (direction[i * kRank + j] + noise * stray[(e * kHidden + i) * kRank + j]);
+                b[(e * kHidden + i) * kRank + j] = (stored_once ? 1.0f : size[e * kRank + j]) * (direction[i * kRank + j] + noise * stray[(e * kHidden + i) * kRank + j]);
             }
         }
     }
@@ -221,6 +221,23 @@ void one_direction(float noise, bool stored_once) {
                       },
                       bound(kRank, 1));
     }
+}
+
+void cancellation() {
+    constexpr int rank = 2;
+    const sw::TempDir dir("expert_bank_cancellation");
+    std::vector<float> a(kExperts * rank * kInner), b(kExperts * kHidden * rank);
+    a[rank * kInner] = 1;
+    a[(rank + 1) * kInner] = -1;
+    b[0] = b[1] = 1;
+    b[kHidden * rank] = b[kHidden * rank + 1] = 0.5f;
+    b[(kHidden + 1) * rank] = 1.0f / 1024;
+    const ExpertLoraBank bank(written(dir, {{path(0) + ".w2.lora_A.weight", "F32", {kExperts, rank, kInner}, a},
+                                            {path(0) + ".w2.lora_B.weight", "F32", {kExperts, kHidden, rank}, b}},
+                                      rank, rank), kGeometry, 1, layer_of);
+    const auto& f = *bank.host(0);
+    check_product("cancellation", f.down_a, f.down_a_shared, rank, 0, f.down_b, f.down_b_shared, rank,
+                  kInner, kHidden, 1, [](auto i, auto k) { return i == 1 && k == 0 ? 1.0 / 1024 : 0.0; }, 0.0);
 }
 
 // Stacked factors with halves every expert shares, and gate and up rows in one pair.
@@ -327,7 +344,9 @@ int main() {
     try {
         separate_modules();
         one_direction(0.0F, true);
+        one_direction(0.0F, false);
         one_direction(0.1F, false);
+        cancellation();
         shared_halves();
         shared_expert();
         refusals();

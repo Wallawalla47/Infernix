@@ -224,8 +224,9 @@ in 2 bits first, the screen ranks its scores with the adapter's terms (Inkling 2
 an adapter adapts it). The embedding's term is
 added where the row is read, before the model's own scale.
 
-Factors that all experts have in common are stored once. That is most of a refusal adapter: every expert writes along the same
-direction, so Flash-Next's 24,576 experts take 48 MiB for a rank-1 adapter on every layer.
+Factors with identical BF16 entries across all experts are stored once. Even nearly parallel rows can
+carry distinct updates after cancellation. These rows now retain their own values, which can require
+more host and device memory and change outputs relative to builds that merged directions.
 
 Speed against the same artifact without an adapter (NVFP4 Dense8 and QAD Dense8, RTX 5090, `infernix_bench -pg 2048,128 -r 3`, INT8 KV,
 no drafting, 2026-12-24; one start with each adapter on Qwen4-35B-A3B and three on Flash-Next, whose starts without one differed by up to

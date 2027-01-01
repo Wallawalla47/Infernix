@@ -27,8 +27,8 @@ struct SharedExpertModules {
 class ExpertLoraBank {
 public:
     // Reads, scales and rounds every expert factor of the adapter. `layer_of` gives a module path's stored layer (it throws for a path the model does not have);
-    // a layer's modules must adapt different rows. Factors every expert has in common are stored once, also those that are one direction times a number of the
-    // expert's own (what a refusal direction gives), the number then in the other factor. The adapter's refusals are ArtifactErrors that name it. `shared`: each
+    // a layer's modules must adapt different rows. Factors identical across experts after BF16 packing are stored once.
+    // The adapter's refusals are ArtifactErrors that name it. `shared`: each
     // layer's modules of a shared expert in the bank (empty: none), their shapes checked. Of a joined adapter (PeftLoraAdapter::always_on) each adapter's factors are
     // brought into this form alone, so the always-on one's keep the values they have without the other, and stand first (ops::ExpertLoraFactors::Rows::always).
     ExpertLoraBank(std::shared_ptr<const artifact::PeftLoraAdapter> adapter, const artifact::ExpertGeometry& geometry, std::size_t layers,
