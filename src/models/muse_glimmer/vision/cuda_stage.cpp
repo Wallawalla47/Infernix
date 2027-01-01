@@ -17,7 +17,7 @@ namespace infernix::models::muse_glimmer::vision {
 namespace {
 constexpr std::uint32_t H = kCudaVisionHidden, F = 8960, adapter = 4096, llm = 6656;
 constexpr std::uint32_t kMlpRows = 4096; // an MLP runs in slices, so its wide activations stay this small
-constexpr std::uint32_t kTermsRows = 512;
+constexpr std::uint32_t kTermsRows = 512; // fc1_policy()
 
 std::int32_t dim(std::uint32_t value) {
     if (!value || value > std::numeric_limits<std::int32_t>::max()) {
@@ -26,10 +26,12 @@ std::int32_t dim(std::uint32_t value) {
     return static_cast<std::int32_t>(value);
 }
 
+// The MLP's first matrix takes its inputs as three 4-bit terms, 16 bits' precision; an encode of fewer rows has little to gain.
 ops::LinearPolicy fc1_policy(std::uint32_t rows) {
     return rows >= kTermsRows ? ops::LinearPolicy::AllowA4Residual : ops::LinearPolicy::A16Only;
 }
 
+// The terms' planes, whose rows Linear pads to whole tiles of 128: more than `rows` of them, so only Linear can size them.
 std::size_t fc1_workspace_bytes(std::uint32_t rows) {
     return ops::linear_workspace_capacity_bytes(QType::NVFP4, F, H, fc1_policy(rows), 1,
                                                 dim(std::min(rows, kMlpRows)));
@@ -177,16 +179,14 @@ void cuda_tower_layer(const CudaTowerLayer& l, std::uint16_t* residual, const Cu
     launch_mx(l.attention_out, attended, out, rows, mx, codec, stream);
     ops::residual_add(out_t, x, stream);
 
-    // FC1's NVFP4 terms pad the row count. Reuse the codec scratch between the attention and FC2 projections on this stream.
+    // The Q/K/V rows are done with: their place is the MLP's. The codec scratch is idle between two MXFP8 projections, so the
+    // first matrix's planes go there.
     const auto policy = fc1_policy(rows);
-    // The A16 reference path can have no codec scratch. Its Linear call needs no workspace.
-    const DeviceSpan fc1_storage = codec.empty() ? DeviceSpan{attended, h * sizeof(std::uint16_t)}
-                                                : DeviceSpan{codec.data(), codec.size()};
     norm_cuda(l.norm2, x, normed_t, stream);
     for (std::uint32_t at = 0; at < rows; at += kMlpRows) {
         const auto n = std::min(kMlpRows, rows - at);
         auto mid     = matrix(qkv_or_ff, F, n);
-        WorkspaceArena planes(fc1_storage);
+        WorkspaceArena planes(DeviceSpan{codec.data(), codec.size()});
         ops::linear(matrix(normed + std::size_t(at) * H, H, n), l.fc1.matrix, mid, policy, planes, stream);
         cuda_vision_bias_gelu(qkv_or_ff, l.fc1.bias, n, F, stream);
         launch_mx(l.fc2, qkv_or_ff, out + std::size_t(at) * H, n, mx, codec, stream);

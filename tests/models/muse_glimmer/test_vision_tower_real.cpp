@@ -5,7 +5,8 @@
 //   - the projected rows end to end. Fifty blocks multiply any rounding, so their distance from the reference is held to the
 //     distance the reference moves by itself when the last bit of its first block's input changes;
 //   - an image wider than one attention window, and a video encoded in more than one run of frame groups;
-//   - a prompt's rows have the same bits however its calls cut them, and the rows beside them keep theirs.
+//   - a prompt's rows have the same bits however its calls cut them, and the rows beside them keep theirs;
+//   - pictures whose rows the MLP's 4-bit terms pad, in a tower with room for no more than the picture.
 
 #include "models/muse_glimmer/geometry.h"
 #include "models/muse_glimmer/vision/tower.h"
@@ -402,26 +403,39 @@ int main() {
                 }
             }
         }
-        // Cover both FC1 overflow ranges and a passing grid with padded NVFP4 terms.
-        for (const auto& [height, width] : {std::array{280U, 364U}, std::array{504U, 252U}, std::array{280U, 392U}}) {
-            auto image = std::make_shared<std::vector<PromptMedia>>();
-            image->push_back(item(v::Kind::Image, height, width, 1, 3));
-            const auto& picture = image->front();
-            const auto patch_rows = picture.layout.grid_h * picture.layout.grid_w;
-            const auto image_tokens = picture.positions.back() + 4;
-            const auto label = std::to_string(width) + "x" + std::to_string(height);
-
-            VisionTower resident(bindings, store, patch_rows);
-            const auto expected = overlaid(resident, image, image_tokens, image_tokens, device);
-            for (const auto position : picture.positions) {
-                const auto row = std::span(expected).subspan(std::size_t{position} * kTargetHiddenSize, kTargetHiddenSize);
-                require(std::ranges::all_of(row, [](auto value) { return std::isfinite(bf16(value)); }) &&
-                            std::ranges::any_of(row, [](auto value) { return value != kUntouched; }),
-                        label + ": image row was not encoded to finite values");
+        // From 512 patch rows the MLP's first matrix takes its inputs as 4-bit terms, whose planes are padded to whole tiles of 128
+        // rows. 520 and 648 rows lie just past a tile, so the padded planes outgrow a buffer sized by the rows; 560 rows do not.
+        for (const auto& [height, width, rows] : {std::array{280U, 364U, 520U}, std::array{504U, 252U, 648U}, std::array{280U, 392U, 560U}}) {
+            const auto label = std::to_string(width) + " x " + std::to_string(height) + " image, " + std::to_string(rows) + " patch rows";
+            try {
+                const auto image = std::make_shared<std::vector<PromptMedia>>();
+                image->push_back(item(v::Kind::Image, height, width, 1, 3));
+                const PromptMedia& picture = image->front();
+                require(picture.layout.patch_rows() == rows, "the test's size has other patch rows");
+                const std::uint32_t length = picture.positions.back() + 4;
+                VisionTower resident(bindings, store, rows);
+                const auto got = overlaid(resident, image, length, length, device);
+                for (const std::uint32_t at : picture.positions) {
+                    const auto row = std::span(got).subspan(std::size_t{at} * kTargetHiddenSize, kTargetHiddenSize);
+                    require(std::ranges::all_of(row, [](std::uint16_t w) { return std::isfinite(bf16(w)); }) &&
+                                std::ranges::any_of(row, [](std::uint16_t w) { return w != kUntouched; }),
+                            "an image row is missing or not finite");
+                }
+                VisionTower streamed(pinned_bindings, pinned_store, rows, device.transfer_stream);
+                require(overlaid(streamed, image, length, length, device) == got, "a tower streamed from RAM gives other rows");
+                // The terms against the reference, which multiplies the unrounded BF16 inputs. One size: the reference is slow.
+                if (rows == 520) {
+                    const auto began = std::chrono::steady_clock::now();
+                    const auto want  = reference(bindings, store, picture, false);
+                    std::cout << label << ": reference in "
+                              << std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() << " s\n";
+                    require(blocks(bindings, store, want, device), "a block differs from the reference");
+                }
+                std::cout << label << ": encoded, tower buffers " << VisionTower::device_bytes(rows) << " bytes\n";
+            } catch (const std::exception& error) {
+                std::cerr << "FAILED: " << label << ": " << error.what() << '\n';
+                ok = false;
             }
-            VisionTower streamed(pinned_bindings, pinned_store, patch_rows, device.transfer_stream);
-            require(overlaid(streamed, image, image_tokens, image_tokens, device) == expected,
-                    label + ": streamed and resident towers gave different rows");
         }
         // The largest image, four encodes; the first also loads kernels. Reported, not checked.
         for (const bool from_ram : {false, true}) {
