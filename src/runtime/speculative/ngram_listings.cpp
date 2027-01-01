@@ -3,10 +3,30 @@
 #include <nlohmann/json.hpp>
 
 #include <charconv>
+#include <functional>
 #include <limits>
 #include <optional>
 
 namespace infernix::runtime::speculative {
+
+std::shared_ptr<const ListingCache::Entry> ListingCache::find(std::string_view text, ChatRole role, ListingText spelling) const {
+    if (text.size() < 128 || text.size() > kBytes) { return {}; }
+    const auto slot = std::hash<std::string_view>{}(text) % kSlots;
+    std::shared_ptr<const Entry> hit;
+    {
+        const std::lock_guard lock(mutex_);
+        hit = slots_[slot];
+    }
+    return hit && hit->role == role && hit->spelling == spelling && hit->text == text ? hit : nullptr;
+}
+
+void ListingCache::remember(std::string_view text, ChatRole role, ListingText spelling, const Tokens& tokens, std::size_t count) {
+    if (text.size() < 128 || text.size() + count * sizeof(TokenId) + tokens.size() * sizeof(Tokens::value_type) > kBytes) { return; }
+    const auto slot = std::hash<std::string_view>{}(text) % kSlots;
+    auto entry = std::make_shared<const Entry>(Entry{role, spelling, std::string(text), tokens, count});
+    const std::lock_guard lock(mutex_);
+    slots_[slot].swap(entry);
+}
 
 std::vector<std::string> ngram_numbered_sources(std::string_view text, std::string* plain) {
     struct Line {

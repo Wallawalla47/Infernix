@@ -74,13 +74,14 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
                                cudaMemcpyDeviceToDevice, stream));
 }
 
-void Program::store_pairs(const SparseMqaCall& pairs, int width) {
+void Program::store_pairs(const SparseMqaCall& pairs, int width, int offset) {
     const int n = width - 1;
     const auto stream = device_.stream;
-    const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, width);
+    const auto hidden = plan_.hidden.bind(backing_).slice(1, offset, width);
     auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, n);
-    ops::embedding(plan_.ids.bind(backing_).slice(0, 1, n), model_.embedding, embedding, stream);
+    ops::embedding(plan_.ids.bind(backing_).slice(0, offset + 1, n), model_.embedding, embedding, stream);
     mtp_history(model_.draft->stem, embedding, hidden.slice(1, 0, n), *state_.draft, pairs, main_, stream);
+    if (plan_.lanes > 1) { return; } // copy to the actual lane after replay
     const auto carry = plan_.carry.bind(backing_).slice(1, 0, 1);
     CUDA_CHECK(cudaMemcpyAsync(carry.data, hidden.slice(1, n, 1).data, carry.bytes(), cudaMemcpyDeviceToDevice, stream));
 }

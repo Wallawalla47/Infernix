@@ -880,8 +880,16 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         }
         if (pending.width_ > 1 && plan_.mtp) {
             // A copy ran no draft step, so its first pair is not stored yet.
-            record_history(current_[i], static_cast<int>((i + pending.winner_) * pending.width_), static_cast<int>(d.accepted_tokens),
-                           !pending.copied_);
+            const int offset = static_cast<int>((i + pending.winner_) * pending.width_);
+            if (decisions.size() == 2 && !pending.copied_ && pending.width_ == 2 && d.accepted_tokens == 2 &&
+                pair_histories_[i].ready()) {
+                pair_histories_[i].launch(device_.stream);
+                const auto carry = plan_.carry.bind(backing_).slice(1, static_cast<int>(current_[i].lane), 1);
+                const auto last = plan_.hidden.bind(backing_).slice(1, offset + 1, 1);
+                CUDA_CHECK(cudaMemcpyAsync(carry.data, last.data, carry.bytes(), cudaMemcpyDeviceToDevice, device_.stream));
+            } else {
+                record_history(current_[i], offset, static_cast<int>(d.accepted_tokens), !pending.copied_);
+            }
         }
         const auto tokens = pending.tokens().subspan(i * pending.width_, d.accepted_tokens);
         l.tokens.insert(l.tokens.end(), tokens.begin(), tokens.end());

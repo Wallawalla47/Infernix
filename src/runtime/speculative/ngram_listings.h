@@ -10,9 +10,11 @@
 #include "runtime/speculative/record_predictor.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <span>
 #include <string>
@@ -37,11 +39,33 @@ struct ListingOptions {
 std::vector<std::string> listing_sources(std::string_view text, ChatRole role, ListingText spelling,
                                          ListingOptions options = {});
 
+// Per frontend (one tokenizer). Consecutive tool turns resend most
+// messages unchanged. Memoize only complete, ordinary-text encodings.
+// The caller still chooses the suffix that fits this request's budget.
+class ListingCache {
+public:
+    using Tokens = std::vector<std::vector<TokenId>>;
+    struct Entry {
+        ChatRole role;
+        ListingText spelling;
+        std::string text;
+        Tokens tokens;
+        std::size_t count;
+    };
+    std::shared_ptr<const Entry> find(std::string_view text, ChatRole role, ListingText spelling) const;
+    void remember(std::string_view text, ChatRole role, ListingText spelling, const Tokens& tokens, std::size_t count);
+
+private:
+    static constexpr std::size_t kSlots = 256, kBytes = 32 * 1024;
+    std::array<std::shared_ptr<const Entry>, kSlots> slots_;
+    mutable std::mutex mutex_;
+};
+
 // Tokenize at most 'most' tokens across messages. Prefer recent messages
 // when space is short, then return the sources in conversation order.
 template <class Encode>
 [[nodiscard]] std::vector<std::vector<TokenId>> message_listings(std::span<const ChatMessage> messages, std::size_t most,
-                                                                 ListingText spelling, Encode&& encode) {
+                                                                 ListingText spelling, Encode&& encode, ListingCache* cache = nullptr) {
     std::vector<std::vector<std::vector<TokenId>>> results;
     for (const ChatMessage& message : std::views::reverse(messages)) {
         if (!most) { break; }
@@ -49,8 +73,17 @@ template <class Encode>
         for (const MessagePart& part : std::views::reverse(message.parts)) {
             if (!most) { break; }
             if (part.kind != MessagePartKind::Text) { continue; }
+            if (cache) {
+                const auto hit = cache->find(part.text, message.role, spelling);
+                if (hit && hit->count <= most) {
+                    if (hit->count) { results.push_back(hit->tokens); }
+                    most -= hit->count;
+                    continue;
+                }
+            }
             auto sources = listing_sources(part.text, message.role, spelling);
-            if (sources.empty()) { continue; }
+            if (sources.empty() && !cache) { continue; }
+            const auto before = most;
             auto& result = results.emplace_back();
             for (std::string& text : sources) {
                 if (most == 0) { break; }
@@ -59,6 +92,9 @@ template <class Encode>
                 most -= tokens.size();
                 result.push_back(std::move(tokens));
             }
+            // An exhausted budget may have truncated a source.
+            if (cache && most) { cache->remember(part.text, message.role, spelling, result, before - most); }
+            if (result.empty()) { results.pop_back(); }
         }
     }
     std::vector<std::vector<TokenId>> out;

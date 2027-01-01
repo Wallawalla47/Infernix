@@ -188,6 +188,7 @@ struct Frontend::Impl {
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
     std::uint32_t max_context = 0;
+    mutable runtime::speculative::ListingCache listing_cache;
     bool listings             = false; // FrontendOptions::listings
     std::optional<VisionConfig> vision; // images accepted
     std::uint32_t max_cells = 0;        // an image's budget of cells
@@ -799,7 +800,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
             input.messages, impl_->max_context, runtime::speculative::ListingText::JsonString,
             [&](std::string_view text, std::size_t most) {
                 return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
-            });
+            }, &impl_->listing_cache);
         std::size_t remaining = impl_->max_context;
         for (const auto& source : data->listings) { remaining -= source.size(); }
         if (data->tools && remaining > 2) {

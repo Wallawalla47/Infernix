@@ -570,7 +570,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     // The two-segment snapshot calls add about 100 MiB for 16 graphs
     // (234 MiB total). Price each as one and a half ordinary captures
     // in both the fixed-pool and elastic planners.
-    const auto graph_units = graphs ? graphs + (taps + 1) / 2 : 0U;
+    const unsigned histories = stages && o.max_concurrency == 2 && o.max_context > 2 ? 2U : 0U;
+    const auto graph_units = graphs ? graphs + (taps + 1) / 2 + histories : 0U;
     const auto graph_allowance = graph_units * expert_offload::graph_executable_bytes(5);
     const auto fixed_room = after > headroom ? after - headroom : 0;
     const auto budget = fixed_room > graph_allowance ? fixed_room - graph_allowance : 0;

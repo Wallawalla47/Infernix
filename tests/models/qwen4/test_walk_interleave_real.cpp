@@ -4,6 +4,7 @@
 // open tier round (its fetch requests are answered only then), so both requests complete with the
 // greedy ids each gives alone, and no call reports a silent host. The same with a decoding request whose thinking budget
 // closes meanwhile: its forced tokens run between two steps of the walk, which keeps its pins and stream slots.
+// With resident experts the same checks cover a walk between layers of a single 4096-token call.
 // Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact.
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram] infernix_qwen4_walk_interleave_real_test
@@ -72,6 +73,7 @@ infernix::RequestOptions greedy(std::uint32_t tokens) {
     infernix::RequestOptions request;
     request.execution.requested_output_tokens = tokens;
     request.execution.sampling.temperature    = 0.0F;
+    request.execution.allow_prefix_reuse      = false;
     return request;
 }
 
@@ -145,16 +147,23 @@ INFERNIX_REAL_TEST(walk_interleave) {
         options.prefill_chunk   = 1024; // the long prompt walks a span of several calls, step by step
         options.kv_cache        = infernix::KvCacheStorage::Int8Group64;
         options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(24576);
-        // Fewer experts than the artifact holds stay in RAM: the rest are read from the SSD tier,
-        // and the walk's calls publish fetch requests for them.
-        options.expert_ram_bytes      = 24ULL << 30;
         options.context_cache.enabled = false; // every prompt prefills in full, the walk included
         // Solo equality is the exact route's contract (model-quality.md §6.1): the default route's
         // q8-sliced-k and gdn-conv-fused fast paths couple a request to its round.
         options.fast_paths = false;
-        if (infernix::test::resident_experts(options)) {
-            std::printf("SKIP: the routed experts are resident (no layer walk, SSD tier or CPU miss service)\n");
-            return 77;
+        // Resident models walk one wide call at a time, splitting its
+        // layers to serve an existing decoder. Exercise that split too.
+        const bool resident = infernix::test::resident_experts(options);
+        if (resident) {
+            options.prefill_chunk = 4096;
+            options.max_concurrency = 3;
+            options.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(3 * options.max_context);
+            options.context_cache.enabled = true;
+            options.context_cache.host_capacity_bytes = 1ULL << 30;
+        } else {
+            // An explicit RAM share forces offload. Use it only on the
+            // offloaded route so that its walk also exercises SSD fetches.
+            options.expert_ram_bytes = 24ULL << 30;
         }
         options.diagnostic_observer.callback = [&](const infernix::Diagnostic& d) {
             const std::lock_guard<std::mutex> lock(diagnostics_mutex);
@@ -165,7 +174,7 @@ INFERNIX_REAL_TEST(walk_interleave) {
 
         const std::vector<infernix::TokenId> long_prompt = engine.tokenize_text(reports(260));
         std::printf("long prompt: %zu tokens\n", long_prompt.size());
-        check(long_prompt.size() >= 6 * options.prefill_chunk, "the long prompt spans several prefill calls");
+        check(long_prompt.size() >= (resident ? 2 : 6) * options.prefill_chunk, "the long prompt spans several prefill calls");
         constexpr std::uint32_t kStoryTokens = 400, kAnswerTokens = 24;
 
         // The short request decodes; once it has committed a few tokens the long prompt is admitted
@@ -173,12 +182,14 @@ INFERNIX_REAL_TEST(walk_interleave) {
         Timeline story_line, answer_line;
         std::optional<std::vector<infernix::TokenId>> story_ids, answer_ids;
         std::string story_error, answer_error;
+        std::atomic_bool story_done{false};
         std::thread decoder([&] {
             try {
                 story_ids = observed(engine, engine.prepare(story()), greedy(kStoryTokens), story_line);
             } catch (const std::exception& error) { story_error = error.what(); }
+            story_done = true;
         });
-        while (story_line.generated() < 8 && story_error.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+        while (story_line.generated() < 8 && !story_done) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
         const auto admitted = Clock::now();
         try {
             answer_ids = observed(engine, engine.prepare_tokens(long_prompt), greedy(kAnswerTokens), answer_line);
@@ -203,11 +214,40 @@ INFERNIX_REAL_TEST(walk_interleave) {
         }
         check(!silent, "no call reported a silent host expert service");
 
-        // Each request alone (the prefix cache is off, so both prefill in full again).
+        // Each request alone (reuse is off, so both prefill in full again).
         const auto story_alone  = engine.generate(engine.prepare(story()), greedy(kStoryTokens)).generated_token_ids;
         const auto answer_alone = engine.generate(engine.prepare_tokens(long_prompt), greedy(kAnswerTokens)).generated_token_ids;
         check(story_ids && *story_ids == story_alone, "the decoding request's ids equal its solo run");
         check(answer_ids && *answer_ids == answer_alone, "the walked request's ids equal its solo run");
+
+        if (resident && long_prompt.size() >= 8192) {
+            // Two agents share two complete calls alongside an existing reply.
+            // Only these two requests opt into reuse. At the grid boundary
+            // the follower must see the same state as a cold prefill.
+            auto shared = long_prompt;
+            shared.resize(8192);
+            shared.front() = engine.tokenize_text("Records").front();
+            auto left = shared, right = shared;
+            const auto append = [&](auto& ids, const char* question) {
+                const auto suffix = engine.tokenize_text(question);
+                ids.insert(ids.end(), suffix.begin(), suffix.end());
+            };
+            append(left, "Summarize the water levels.");
+            append(right, "Which locations reported birds?");
+            auto reuse = greedy(kAnswerTokens);
+            reuse.execution.allow_prefix_reuse = true;
+            auto active = engine.submit(engine.prepare(story()), greedy(kStoryTokens));
+            // Submit in FIFO order. The short story prompt runs first.
+            auto first_agent = engine.submit(engine.prepare_tokens(left), reuse);
+            auto other_agent = engine.submit(engine.prepare_tokens(right), reuse);
+            auto a = first_agent.wait();
+            auto b = other_agent.wait();
+            check(active.wait().generated_token_ids == story_alone, "decoder beside a shared prefix");
+            check(a.reused_prompt_tokens >= 8192 || b.reused_prompt_tokens >= 8192, "agents shared two prefill calls");
+            check(a.generated_token_ids == engine.generate(engine.prepare_tokens(left), greedy(kAnswerTokens)).generated_token_ids &&
+                  b.generated_token_ids == engine.generate(engine.prepare_tokens(right), greedy(kAnswerTokens)).generated_token_ids,
+                  "shared prefix answers match cold requests");
+        }
 
         // A thinking budget that closes while the other lane's prompt walks: the control's tokens are a call of their own
         // between two steps. Two budgets, since how many tokens decode before the walk's first step varies.
@@ -216,18 +256,21 @@ INFERNIX_REAL_TEST(walk_interleave) {
             thinking.execution.thinking.budget = budget;
             Timeline budgeted, walked;
             std::optional<std::vector<infernix::TokenId>> ids, walked_ids;
-            std::string error_text;
+            std::string error_text, walk_error;
+            std::atomic_bool beside_done{false};
             std::thread beside([&] {
                 try {
                     ids = observed(engine, engine.prepare(story(true)), thinking, budgeted);
                 } catch (const std::exception& error) { error_text = error.what(); }
+                beside_done = true;
             });
-            while (budgeted.generated() < 4 && error_text.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+            while (budgeted.generated() < 4 && !beside_done) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
             const auto from = Clock::now();
             try {
                 walked_ids = observed(engine, engine.prepare_tokens(long_prompt), greedy(kAnswerTokens), walked);
-            } catch (const std::exception& error) { error_text += error.what(); }
+            } catch (const std::exception& error) { walk_error = error.what(); }
             beside.join();
+            error_text += walk_error;
             const std::string what = "a thinking budget of " + std::to_string(budget);
             check(error_text.empty(), what + " closed beside a walk" + (error_text.empty() ? "" : ": " + error_text));
             if (!error_text.empty()) { break; }

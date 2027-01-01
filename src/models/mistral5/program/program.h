@@ -490,7 +490,7 @@ private:
     // `at`: the first column's position after the lane's processed tokens (a pair's second chunk).
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {}, int at = 0);
     // Its graphs' body: the pairs of columns 1 to width - 1 of the only lane's round, and its carry.
-    void store_pairs(const SparseMqaCall& pairs, int width);
+    void store_pairs(const SparseMqaCall& pairs, int width, int offset);
     // Drafts one row and reads their confidence: the drafts to verify.
     int propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedUpload> inputs);
     // The drafts a row can verify this round, or nothing when its
@@ -657,6 +657,7 @@ private:
     void copy_ahead(DeviceSpan ring, int columns);
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
     std::vector<DecodeGraphExecutable> graphs_, stock_graphs_, proposals_, histories_;
+    std::array<DecodeGraphExecutable, 2> pair_histories_;
     std::array<float, kMaxDrafts> odds_{}; // the last proposal's confidence
     void read_results(std::span<const PinnedResult> results);
     // --lora: whether a prompt call of the lane, and the head of a round of `rows`, take the adapter's terms; and the round's

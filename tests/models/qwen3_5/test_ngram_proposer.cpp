@@ -610,6 +610,21 @@ int main() {
                 text = text.substr(0, most);
                 return std::vector<int>(text.begin(), text.end());
             };
+            // Reuse must preserve message boundaries, role, spelling
+            // and priority, even if the next budget cuts through a hit.
+            rs::ListingCache cache;
+            const auto text = "1: long\n2: " + std::string(150, 'x') + " \"quoted\"\n3: end\n";
+            std::vector<ChatMessage> history{message(ChatRole::Tool, {text, text + "more"})};
+            for (const auto role : {ChatRole::Tool, ChatRole::User, ChatRole::Tool}) {
+                history[0].role = role;
+                for (const auto style : {rs::ListingText::Raw, rs::ListingText::JsonString}) {
+                    for (const auto budget : {40U, 1024U, 1024U, 257U, 6U, 2048U}) {
+                        require(rs::message_listings(history, budget, style, bytes, &cache) ==
+                                    rs::message_listings(history, budget, style, bytes),
+                                "cached source changed the admitted proposal tokens");
+                    }
+                }
+            }
             const auto spelled = [&](rs::ListingText spelling, std::size_t most) {
                 std::vector<std::string> out;
                 for (const auto& tokens : rs::message_listings(messages, most, spelling, bytes)) {

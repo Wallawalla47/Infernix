@@ -520,6 +520,7 @@ void control_pairs(const char* path) {
     for (const auto lanes : {1U, 2U}) {
         options.max_concurrency = lanes;
         std::map<int, std::vector<TokenId>> short_replies;
+        std::array<std::vector<TokenId>, 2> pair_replies;
         for (const bool graphs : {false, true}) {
             options.use_cuda_graph = graphs;
             Engine engine = infernix::test::start_engine(options);
@@ -538,6 +539,32 @@ void control_pairs(const char* path) {
                 auto result = engine.generate(engine.prepare_tokens(std::move(ids)), request);
                 if (graphs) { check(result.generated_token_ids == short_replies.at(width), "short prompt graph reply"); }
                 else { short_replies.emplace(width, std::move(result.generated_token_ids)); }
+            }
+            if (lanes == 2) {
+                // After a one-draft round only a matching row needs its next MTP
+                // history entry. Exercise both rows over a page boundary, then
+                // let the longer reply continue with one active lane.
+                const auto submit = [&](int row) {
+                    auto prompt = engine.tokenize_text(row ? "Write a detailed guide to keeping a garden in winter."
+                                                           : "List the capitals of Europe in alphabetical order.");
+                    prompt.resize(121 + row, prompt.back());
+                    RequestOptions request;
+                    request.output.raw = true;
+                    request.stop.include_model_defaults = false;
+                    request.execution.requested_output_tokens = row ? 87 : 63;
+                    request.execution.sampling.temperature = 0.0F;
+                    request.execution.sampling.presence_penalty = row ? 0.1F : 0.0F;
+                    return engine.submit(engine.prepare_tokens(std::move(prompt)), request);
+                };
+                auto first = submit(0);
+                auto second = submit(1);
+                std::array replies{first.wait(), second.wait()};
+                for (std::size_t i = 0; i < replies.size(); ++i) {
+                    auto& reply = replies[i];
+                    check(reply.speculative.accepted_tokens > 0, "pair never accepted a draft");
+                    if (graphs) { check(reply.generated_token_ids == pair_replies[i], "two-lane MTP history"); }
+                    else { pair_replies[i] = std::move(reply.generated_token_ids); }
+                }
             }
         }
     }

@@ -117,9 +117,30 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
                               .positions = at, .batch = 1, .width = w - 1, .context_bound = plan_.context},
                     .index_tables = pages, .index_slots = slots, .max_context = plan_.context,
                     .every_key = plan_.every_key.bind(backing_)};
-                store_pairs(pairs, w);
+                store_pairs(pairs, w, 0);
             });
             auto& exec = histories_.emplace_back();
+            exec.instantiate(definition);
+            exec.upload(stream);
+        }
+    }
+    if (plan_.mtp && plan_.auto_drafts && plan_.lanes == 2 && plan_.context > 2) {
+        // A two-row, one-draft verification already mapped both anchor
+        // columns. Capture their accepted successors independently so a
+        // rejected or cancelled row never advances its draft history.
+        for (int row = 0; row < 2; ++row) {
+            DecodeGraphDefinition definition;
+            definition.capture(stream, [&] {
+                const int offset = row * 2;
+                const SparseMqaCall pair{
+                    .batch = {.block_tables = table, .table_rows = plan_.rows.bind(backing_).slice(0, row, 1),
+                              .positions = plan_.locations.bind(backing_).slice(0, offset, 1),
+                              .batch = 1, .width = 1, .context_bound = plan_.context},
+                    .index_tables = table, .index_slots = plan_.append.bind(backing_).slice(0, offset, 1),
+                    .max_context = plan_.context, .every_key = plan_.every_key.bind(backing_)};
+                store_pairs(pair, 2, offset);
+            });
+            auto& exec = pair_histories_[row];
             exec.instantiate(definition);
             exec.upload(stream);
         }

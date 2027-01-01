@@ -681,6 +681,12 @@ state for the last column. Only the first lane can use the fixed state views in 
 Embeddings and MTP history stay outside the graph. Grouped prompts use their own path.
 Calls with other shapes or incompatible temporary views keep their ordinary execution.
 
+On a two-lane Nano server with automatic MTP, each row of a one-draft verification
+can replay its own history update when both tokens commit. The verification's page
+mapping still names the anchor. The graph stores the target hidden state paired with
+the successor embedding there, then the program saves the last hidden state to the
+physical lane. A rejected draft, cancellation or history copy never takes this shortcut.
+
 Length buckets bound the resource scope; the Program does not duplicate the dispatch boundaries of
 the Attention Op's private kernels.
 

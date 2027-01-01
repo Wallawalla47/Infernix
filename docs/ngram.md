@@ -445,6 +445,10 @@ de-numbered source. Recognized separators include colon-space, tab, an arrow and
 an optional `L` prefix is supported. Indentation, CRLF and terminal newlines are preserved.
 Every model family takes them; Mistral 5 Nano and Inkling 2, whose tool calls carry JSON arguments, take them spelled as a JSON
 string, and with them the rest of each tool result of 64 bytes or more whose spelling differs there (a line break is `\n`).
+Nano reuses complete encodings of repeated user and tool listings within one frontend.
+The cache checks the exact text, role and spelling, and holds at most 256 entries of up to
+32 KiB each in text and token data. Each request still applies its own token budget.
+
 Additional copy sources can also come from user messages and tool results. Complete unified diff
 hunks supply their original and updated lines without patch markers. A multiline JSON string can supply
 decoded text with line breaks and quotes restored, for example the contents of a file returned
