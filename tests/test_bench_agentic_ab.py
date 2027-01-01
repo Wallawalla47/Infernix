@@ -141,11 +141,34 @@ def test_rounds_without_drafts_count():  # IC-D367
     assert analyze.decode_rounds({"speculative": {}}) is None and analyze.decode_rounds({}) is None
 
 
+@pytest.mark.parametrize("known", [0, 1, 4, 5])
+def test_round_coverage_and_cohort_product(known):
+    rows = [{"completion": 11 if i < known else 101, "stream_s": 2.0,
+             "rounds": 5 if i < known else None} for i in range(5)]
+    result = analyze.stream_rate(rows)
+    assert result["known_rounds"] == known and result["tps"]["n"] == 5
+    assert result["tps"]["value"] == (10 * known + 100 * (5 - known)) / 10
+    for key in ("known_tps", "rounds_per_s", "tokens_per_row_round"):
+        metric = result[key]
+        assert metric["n"] == known
+        assert (metric["lo"] is not None) == (known >= 5)
+        assert (metric["hi"] is not None) == (known >= 5)
+    if known:
+        product = result["rounds_per_s"]["value"] * result["tokens_per_row_round"]["value"]
+        assert result["known_tps"]["value"] == product == 5
+    else:
+        assert result["known_tps"]["value"] is None
+    plain = analyze.stream_rate([{"completion": 8, "stream_s": 1, "rounds": 7}])
+    assert plain["tokens_per_row_round"]["value"] == 1
+    zero = analyze.stream_rate([{"completion": 1, "stream_s": 0, "rounds": 0}] * 5)
+    assert zero["tokens_per_row_round"]["value"] is None and zero["known_tps"]["lo"] is None
+
+
 def test_missing_round_counts_are_not_zero_rounds():  # DR-584
     rows = [{"completion": 11, "stream_s": 2.0, "rounds": 5}, {"completion": 11, "stream_s": 2.0, "rounds": None}]
     s = analyze.stream_rate(rows)
     assert s["rounds_per_s"]["value"] == pytest.approx(2.5)        # 5 rounds over the 2 s that had a count
-    assert s["tokens_per_row_round"]["value"] == pytest.approx(11 / 5)
+    assert s["tokens_per_row_round"]["value"] == pytest.approx(10 / 5)
     assert s["tps"]["value"] == pytest.approx(20 / 4)             # token rate still uses every request
 
 
@@ -514,6 +537,22 @@ def test_equal_length_concurrent_requests_are_not_paired_by_guess():  # DR-250
     rows = [{"t_done": 100.0, "usage": {"completion_tokens": 50}}, {"t_done": 300.0, "usage": {"completion_tokens": 50}}]
     events = [{"t": 100.2, "tokens": 50, "accepted": 3, "drafted": 7, "used": False}]
     assert runner.pair_ignis_events(rows, events) == {0: events[0]}
+
+
+def test_ignis_mixed_ambiguity(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "CONTROL_KIND", "ignis")
+    rows = [{"seed": i, "status": "ok", "t_done": t, "finish": "stop",
+             "usage": {"completion_tokens": 1011, "prompt_tokens": 90}} for i, t in enumerate([105., 101.])]
+    events = [{"t": t, "tokens": 1011, "accepted": 700, "drafted": 710, "used": False} for t in (100., 94.)]
+    for order in (rows, rows[::-1]):
+        assert runner.pair_ignis_events(order, events) == {}
+        assert not any(e["used"] for e in events)
+    assert runner.pair_ignis_events([dict(rows[0], t_done=110.)], events) == {}
+    monkeypatch.setattr(runner, "ignis_done_events", lambda path: events)
+    write_jsonl(tmp_path / "client.jsonl", rows)
+    runner.write_client_log(str(tmp_path))
+    records = (tmp_path / "request_log.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(records) == 3 and all(json.loads(row)["speculative"] == {} for row in records[1:])
 
 
 def test_unobserved_rounds_stay_unobserved_in_the_external_log(tmp_path, monkeypatch):  # DR-584

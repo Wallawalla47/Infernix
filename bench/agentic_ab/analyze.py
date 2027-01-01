@@ -210,8 +210,8 @@ def load_arm(run_dir, arm):
                 # measures every engine the same way. Token counts and cache hits are the server's.
                 "ttft": (c["t_first"] - c["t_send"]) if c.get("t_first") and c.get("t_send") else None,
                 "stream_s": (c["t_end"] - c["t_first"]) if c.get("t_first") and c.get("t_end") else None,
-                "spec_accepted": spec.get("accepted_tokens") or 0,
-                "spec_drafted": spec.get("drafted_tokens") or 0,
+                "spec_accepted": spec.get("accepted_tokens"),
+                "spec_drafted": spec.get("drafted_tokens"),
                 "ngram_accepted": spec.get("ngram_accepted_tokens") or 0,
                 "ngram_drafted": spec.get("ngram_drafted_tokens") or 0,
                 # None: the engine reported no round count (not the same as a request of zero rounds).
@@ -269,37 +269,29 @@ def alone_while(spans, seed, t0, t1):
 
 
 def stream_rate(rows):
-    """Output tok/s of client streams: tokens after the first / seconds from the first token to the last,
-    a ratio of sums with a 95 % bootstrap interval over the requests; with it decode rounds/s (the server's
-    round count, not a timer) and tokens per round."""
-    if not rows:
-        return {"n": 0, "seconds": 0.0, "tps": {"value": None, "lo": None, "hi": None},
-                "rounds_per_s": {"value": None, "lo": None, "hi": None},
-                "tokens_per_row_round": {"value": None, "lo": None, "hi": None}}
-    parts = [((x["completion"] - 1), x["stream_s"], x["rounds"], x["completion"]) for x in rows]
-    ratios = {"tps": (0, 1), "rounds_per_s": (2, 1), "tokens_per_row_round": (3, 2)}
-    # A request with no round count (None) is left out of the round ratios, numerator and denominator
-    # alike: a missing count is not a request that took zero rounds.
-    uses_rounds = {"rounds_per_s", "tokens_per_row_round"}
-    samples = {k: [] for k in ratios}
-    rng = random.Random(0)
+    """Client rates over all streams, with a decomposition over measured rounds only."""
+    parts = [(x["completion"] - 1, x["stream_s"], x["rounds"]) for x in rows]
+    known = [p for p in parts if p[2] is not None]
+    out = {"n": len(parts), "seconds": sum(p[1] for p in parts), "known_rounds": len(known)}
 
-    def of(k, group):
-        return [p for p in group if k not in uses_rounds or p[2] is not None]
+    def estimates(group, ratios):
+        # Draw only from this metric's cohort. The three round-based quantities
+        # use the very same resampled requests, including their denominators.
+        rng = random.Random(0)
+        samples = {key: [] for key in ratios}
+        for _ in range(BOOTSTRAP_RESAMPLES if len(group) >= BOOTSTRAP_MIN_BLOCKS else 0):
+            drawn = [group[rng.randrange(len(group))] for _ in group]
+            for key, (num, den) in ratios.items():
+                total = sum(p[den] for p in drawn)
+                if total:
+                    samples[key].append(sum(p[num] for p in drawn) / total)
+        for key, (num, den) in ratios.items():
+            total = sum(p[den] for p in group)
+            out[key] = {"value": sum(p[num] for p in group) / total if total else None,
+                        "n": len(group), "lo": pct(samples[key], 0.025), "hi": pct(samples[key], 0.975)}
 
-    for _ in range(BOOTSTRAP_RESAMPLES if len(parts) >= BOOTSTRAP_MIN_BLOCKS else 0):
-        drawn = [parts[rng.randrange(len(parts))] for _ in parts]
-        for k, (num, den) in ratios.items():
-            use = of(k, drawn)
-            den_sum = sum(p[den] for p in use)
-            if den_sum:
-                samples[k].append(sum(p[num] for p in use) / den_sum)
-    out = {"n": len(parts), "seconds": sum(p[1] for p in parts)}
-    for k, (num, den) in ratios.items():
-        use = of(k, parts)
-        total = sum(p[den] for p in use)
-        out[k] = {"value": sum(p[num] for p in use) / total if total else None,
-                  "lo": pct(samples[k], 0.025), "hi": pct(samples[k], 0.975)}
+    estimates(parts, {"tps": (0, 1)})
+    estimates(known, {"known_tps": (0, 1), "rounds_per_s": (2, 1), "tokens_per_row_round": (0, 2)})
     return out
 
 
@@ -433,6 +425,8 @@ def metrics(A, cold_seeds, big_seeds):
     budget = ((A["start"] or {}).get("server") or {}).get("default_thinking_budget")
     tp = sum(r["prompt"] for r in rows)
     th = sum(r["hit"] for r in rows)
+    counted = [r for r in rows if r["spec_accepted"] is not None and r["spec_drafted"] is not None]
+    drafts = sum(r["spec_drafted"] for r in counted)
     m = {
         "n": len(rows),
         "n_failed": sum(1 for r in A["requests"] if r["cls"] != "aborted" and not r.get("server")),
@@ -469,8 +463,8 @@ def metrics(A, cold_seeds, big_seeds):
         "n_copy": len(copy),
         "completion_tokens": sum(r["completion"] for r in rows),
         "thinking_tokens": sum(r["thinking"] for r in rows),
-        "spec_accept": (sum(r["spec_accepted"] for r in rows) /
-                        max(1, sum(r["spec_drafted"] for r in rows))),
+        "spec_counted": len(counted),
+        "spec_accept": sum(r["spec_accepted"] for r in counted) / drafts if drafts else None,
         "ngram_accepted": sum(r["ngram_accepted"] for r in rows),
         "ngram_drafted": sum(r["ngram_drafted"] for r in rows),
         "wall_seconds": A["meta"].get("wall_seconds"),
@@ -608,9 +602,10 @@ def headline_specs(c):
         ("Output tok/s, one request decoding", ("decode", "one", "tps"), ntok, "rel", None),
         ("Output tok/s, all decoding at the run's own batching", ("decode", "all", "tps"), ntok,
          "rel", None),
-        ("Decode rounds/s, one request decoding (engine speed)",
+        ("Output tok/s, one request with known rounds", ("decode", "one", "known_tps"), ntok, "rel", None),
+        ("Decode rounds/s, one request with known rounds",
          ("decode", "one", "rounds_per_s"), f1, "rel", None),
-        ("Tokens per round, one request decoding (speculative acceptance)",
+        ("Post-prefill tokens per round, one request with known rounds",
          ("decode", "one", "tokens_per_row_round"), f2, "rel", None),
         ("Workload wall time (min, lower is better)", ("wall_seconds",), f1, "rel", 60.0),
     ]
@@ -1054,12 +1049,11 @@ def main(argv):
              "requests."
              % (per_arm(lambda m: "%d / %s" % (m["decode"]["one"]["n"], f1(m["decode"]["one"]["seconds"]))),
                 per_arm(lambda m: f1(m["decode"]["all"]["seconds"]))))
-    L.append("- Output tok/s = decode rounds/s x tokens per round. Rounds/s is the engine's own "
-             "speed and barely moves with the text; tokens per round is speculative acceptance, "
-             "which moves with what the model happened to write (file copies accept far more than "
-             "fresh reasoning), so it carries most of the interval on output tok/s. Compare "
-             "rounds/s for kernel and host speed, and tokens per round for drafting; each arm "
-             "samples its own text, so acceptance differs between runs as well as builds. Tokens "
+    L.append("- For the streams with known round counts (%s), post-prefill tok/s equals decode rounds/s "
+             "times post-prefill tokens per round. Missing counts contribute only to the overall client rate. "
+             "Each interval needs at least five requests in its own cohort."
+             % per_arm(lambda m: "%d of %d" % (m["decode"]["one"]["known_rounds"], m["decode"]["one"]["n"])))
+    L.append("- Tokens "
              "per request-round: the server's round counts. Over every streamed request (tok/s: %s; "
              "file-writing turns: %s), what one stream saw, including other requests' batching and prefill."
              % (per_arm(lambda m: m["output_tps"], ntok),
@@ -1075,8 +1069,9 @@ def main(argv):
                 per_arm(lambda m: m["thinking_budget_hits"]),
                 per_arm(lambda m: "%s of %s" % (ntok(m["budget_hit_ngram"]),
                                                 ntok(m["budget_hit_tokens"])))))
-    L.append("- Speculative acceptance of drafted tokens: %s. Ngram drafting accepted %s."
+    L.append("- Speculative acceptance of drafted tokens: %s (requests with both counters: %s). Ngram drafting accepted %s."
              % (per_arm(lambda m: m["spec_accept"], ppct),
+                per_arm(lambda m: "%d of %d" % (m["spec_counted"], m["n"])),
                 per_arm(lambda m: "%s of %s drafted tokens (%s of output)"
                         % (ntok(m["ngram_accepted"]), ntok(m["ngram_drafted"]),
                            ppct(m["ngram_accepted"] / max(1, m["completion_tokens"]))))))

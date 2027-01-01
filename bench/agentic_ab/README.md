@@ -252,10 +252,12 @@ prompt 24K tokens under `--max-context`.
   them; brackets are 95 % bootstrap intervals over those requests. The *all* row is every streamed
   token over the time at least one request was streaming, at the batching the run produced: other
   requests' prefill during that time counts against it, as a user would see it.
-- **Output tok/s = decode rounds/s × tokens per round** (one request decoding). Rounds come from
-  the server's round counts, those without drafts included. Tokens per round is speculative acceptance: it moves with what the
-  model happened to write (a file copy accepts several times more than fresh reasoning). Each arm
-  samples its own text, so acceptance also differs between repeated runs of one build.
+- For one-request streams with known round counts, **post-prefill tok/s = decode rounds/s ×
+  post-prefill tokens per round**. Both rates exclude each prompt's first output token, which
+  prefill produces. The report gives the known count and its own token rate alongside the
+  all-stream client rate. Round metrics include rounds without drafts. Confidence intervals
+  require at least five requests in the corresponding cohort. Ambiguous Ignis events leave
+  draft and round counts unknown.
 - **Output volume** is sampled, not controlled: the notes give each arm's completion and thinking
   totals and how many turns ran into the thinking budget. A few long turns shift cache
   pressure, batching and wall time, so compare seeds before attributing them to a build.

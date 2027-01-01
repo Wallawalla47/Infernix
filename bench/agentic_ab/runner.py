@@ -677,15 +677,15 @@ def write_client_log(arm_dir):
                                "model_thinking_tokens": (u.get("completion_tokens_details") or {})
                                .get("reasoning_tokens") or 0,
                                "prefix_reuse_path": CONTROL_KIND, "finish_reason": o.get("finish")},
-                    "speculative": dict({"accepted_tokens": accepted,
-                                         "drafted_tokens": t.get("draft_n") or 0},
-                                        **({"rounds": rounds} if rounds is not None else {}))})
+                    "speculative": ({"accepted_tokens": accepted, "drafted_tokens": t.get("draft_n") or 0,
+                                     "rounds": rounds} if rounds_known else {})})
     with open(os.path.join(arm_dir, "request_log.jsonl"), "w", encoding="utf-8") as f:
         for o in out:
             f.write(json.dumps(o) + "\n")
     log("%s request log: %d requests from the client rows%s" % (
         CONTROL_KIND, len(rows),
-        ", %d matched to its log's draft counts" % matched if CONTROL_KIND == "ignis" else ""))
+        ", %d of %d eligible requests matched to draft counts" % (matched, sum(not r.get("timings") for r in rows))
+        if CONTROL_KIND == "ignis" else ""))
 
 
 def pair_ignis_events(rows, done, window=10.0):
@@ -701,11 +701,12 @@ def pair_ignis_events(rows, done, window=10.0):
         cand[n] = [k for k, e in enumerate(done) if e["tokens"] == tokens and abs(e["t"] - o["t_done"]) < window]
     taken = {}
     for n, ks in cand.items():
-        if len(ks) == 1:
-            taken.setdefault(ks[0], []).append(n)
+        # Even a row with several candidates competes for every one of them.
+        for k in ks:
+            taken.setdefault(k, []).append(n)
     out = {}
     for k, ns in taken.items():
-        if len(ns) == 1 and not done[k]["used"]:
+        if len(ns) == 1 and len(cand[ns[0]]) == 1 and not done[k]["used"]:
             done[k]["used"] = True
             out[ns[0]] = done[k]
     return out
