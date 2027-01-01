@@ -105,7 +105,8 @@ void HostPressure::maintain(bool idle) {
     monitor_.set_busy(busy);
     if (busy) { return; }
     if (ram_resize_) {
-        const RamResize done = *std::exchange(ram_resize_, std::nullopt);
+        RamResize done = *std::exchange(ram_resize_, std::nullopt);
+        if (done.shrinking_experts) { done.experts = tier->released_bytes(); }
         const bool more      = monitor_.resized(done.release || done.prefix + done.experts == 0, shrinkable(), growable());
         if (done.trim) {
             report_trim(done.asked_at, done.prefix);
@@ -134,7 +135,8 @@ void HostPressure::maintain(bool idle) {
         const std::uint64_t aim = cache_ ? cache_.release(decision.release, worker) : 0;
         if (aim < decision.release && tier && experts_.quiet()) {
             experts_.synchronize();
-            resize.experts = tier->shrink(decision.release - aim, worker);
+            tier->shrink(decision.release - aim, worker);
+            resize.shrinking_experts = true;
         }
     } else {
         if (!idle && tier && tier->retired_chunk_bytes() != 0 && Clock::now() < next_chunk_growth_) { return; }

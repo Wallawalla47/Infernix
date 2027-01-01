@@ -21,6 +21,7 @@
 // of VRAM frames after a round's boundary: the device's record table names no slot that the loan's refills took.
 #include "test_temp_path.h"
 #include "core/host_memory_worker.h"
+#include "core/host_memory.h"
 #include "core/vram_budget.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_store.h"
@@ -105,9 +106,10 @@ void settle_worker() {
 }
 
 std::uint64_t shrink(HostExpertTier& tier, std::uint64_t bytes) {
-    const std::uint64_t released = tier.shrink(bytes, ram_worker());
+    tier.shrink(bytes, ram_worker());
     settle_worker();
-    return released;
+    check(!tier.releasing(), "the completed worker has no pending releases");
+    return tier.released_bytes();
 }
 
 // A growth as the idle Engine runs it: started, linked once it landed, and the room filled from the artifact.
@@ -1580,6 +1582,34 @@ void test_growth_faults(const ExpertStore& store) {
 // slots), so shrink gives back the lowest-ranked held keys' records (their pages decommitted), and growth commits them
 // again and refills them with the best-ranked keys without a host copy.
 void test_resize_unpinned(const ExpertStore& store) {
+    {
+        int chunks = 0;
+        HostExpertTier tier(store, refusing_options(chunks));
+        const auto before = tier.unpinned_committed();
+        infernix::testing::refuse_next_decommit();
+        check(shrink(tier, 2 * kRecord) == 0 && tier.unpinned_committed() == before && tier.growable_bytes() == 0,
+              "discard refusal leaves records backed without growth credit");
+        infernix::testing::refuse_host_worker_posts(1);
+        check(shrink(tier, 2 * kRecord) == 2 * kRecord && tier.unpinned_committed() == before - 2 &&
+              tier.growable_bytes() == 2 * kRecord, "retry refused records even when the worker queue refuses a job");
+    }
+    {
+        int chunks = 0;
+        HostExpertTier tier(store, refusing_options(chunks));
+        std::vector<std::uint32_t> ranked(kKeys);
+        for (std::uint32_t k = 0; k < kKeys; ++k) { ranked[k] = k; }
+        check(tier.prefill(ranked) == 14 && tier.fill_unpinned(ranked, {}) == 46, "fill before partial refusal");
+        const std::vector<std::uint32_t> hot{58};
+        tier.record_uses(0, hot, 100.0);
+        // Retire records 57 and 59 in two ranges. Only the latter succeeds.
+        infernix::testing::refuse_next_decommit();
+        check(shrink(tier, 2 * kRecord) == kRecord && tier.unpinned_committed() == 45 &&
+              tier.growable_bytes() == kRecord && matches(tier.unpinned_record(58), 58),
+              "a partial release keeps the backed range and reports the other");
+        check(shrink(tier, kRecord) == kRecord && tier.unpinned_committed() == 44 &&
+              grow(tier, 2 * kRecord) == 2 * kRecord && tier.unpinned_committed() == 46,
+              "retry and regrow the two ranges exactly once");
+    }
     int chunks = 0;
     HostExpertTier tier(store, refusing_options(chunks));
     std::vector<std::uint32_t> ranked(kKeys);

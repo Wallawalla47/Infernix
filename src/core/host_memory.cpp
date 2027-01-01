@@ -525,16 +525,23 @@ ResidentHostBuffer::~ResidentHostBuffer() {
 #endif
 }
 
-void ResidentHostBuffer::decommit(std::size_t offset, std::size_t bytes) noexcept {
-    if (bytes == 0) { return; }
+namespace {
+std::atomic<bool> refuse_discard{false};
+}
+void testing::refuse_next_decommit() noexcept { refuse_discard = true; }
+
+ResidentHostBuffer::Disposition ResidentHostBuffer::decommit(std::size_t offset, std::size_t bytes) noexcept {
+    if (bytes == 0) { return Disposition::Released; }
     std::byte* at = data_ + offset;
 #ifdef _WIN32
-    (void)::VirtualUnlock(at, bytes); // fails on pages the OS never locked, which decommit alike
-    (void)::VirtualFree(at, bytes, MEM_DECOMMIT);
+    const bool unlocked = ::VirtualUnlock(at, bytes) != 0;
+    if (refuse_discard.exchange(false) || !::VirtualFree(at, bytes, MEM_DECOMMIT)) {
+        return unlocked ? Disposition::BackedUnlocked : Disposition::BackedLockUnknown;
+    }
     // The minimum shrinks by the pages it covered (never below the slack it was raised with). What it could not
     // be lowered by (the OS refused, or the slack's floor) stays in it and in raised_: recorded, so the range's
     // recommit raises by that much less and raised_ stays what the minimum really grew by.
-    if (raised_ == 0) { return; } // never raised (the lock was refused at construction): nothing covers the pages
+    if (raised_ == 0) { return Disposition::Released; } // never raised (the lock was refused at construction): nothing covers the pages
     const std::size_t lowered = std::min(bytes, raised_ > kWorkingSetSlack ? raised_ - kWorkingSetSlack : 0);
     SIZE_T minimum = 0, maximum = 0;
     DWORD flags    = 0;
@@ -547,9 +554,12 @@ void ResidentHostBuffer::decommit(std::size_t offset, std::size_t bytes) noexcep
         not_lowered_ += bytes;
     }
 #else
-    (void)::munlock(at, bytes);
-    (void)::madvise(at, bytes, MADV_DONTNEED);
+    const bool unlocked = ::munlock(at, bytes) == 0;
+    if (refuse_discard.exchange(false) || ::madvise(at, bytes, MADV_DONTNEED) != 0) {
+        return unlocked ? Disposition::BackedUnlocked : Disposition::BackedLockUnknown;
+    }
 #endif
+    return Disposition::Released;
 }
 
 bool ResidentHostBuffer::recommit(std::size_t offset, std::size_t bytes) {

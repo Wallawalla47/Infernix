@@ -1113,24 +1113,28 @@ std::vector<std::uint32_t> HostExpertTier::ranked_without_copy() const {
     return ranked;
 }
 
-std::uint64_t HostExpertTier::shrink(std::uint64_t bytes, HostMemoryWorker& worker) {
+void HostExpertTier::shrink(std::uint64_t bytes, HostMemoryWorker& worker) {
+    if (releasing()) { throw std::logic_error("SSD tier: overlapping RAM shrinks"); }
+    released_bytes_ = 0;
     if (round_open()) { throw std::logic_error("SSD tier: a RAM shrink with a round open"); }
     if (growth_.valid()) { throw std::logic_error("SSD tier: a RAM shrink while a growth is under way"); }
     forget_kept();
     settle_fills(); // their records and ring slots are settled before any is given back
-    if (bytes == 0) { return 0; }
+    if (bytes == 0) { return; }
     // A stopped agent's reads may still land in a slot or a record (nothing tracks them any more): none is given back.
-    if (!failure().empty()) { return 0; }
+    if (!failure().empty()) { return; }
     // The last round's demands, fetches and their copies land first (a fetch's copy is a ticket in flight); then no
     // read or copy into a slot or a record is left but the stream's (into lent slots) and the refills' (shrink_order).
     drain();
     {
         std::lock_guard<std::mutex> lock(copy_mutex_);
-        if (!copies_.empty() || !compressions_.empty()) { return 0; } // not provably quiet
+        if (!copies_.empty() || !compressions_.empty()) { return; } // not provably quiet
     }
-    std::uint64_t released = shrink_unpinned(bytes, worker);
-    if (released < bytes) { released += shrink_pinned(bytes - released, worker); }
-    return released;
+    // At most one job per tier. Allocate both future slots before retirement,
+    // even for a pinned-only tier or a partial release spanning both tiers.
+    releases_.reserve(2);
+    const auto scheduled = shrink_unpinned(bytes, worker);
+    if (scheduled < bytes) { released_bytes_ = shrink_pinned(bytes - scheduled, worker); }
 }
 
 std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWorker& worker) {
@@ -1141,7 +1145,7 @@ std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWor
     // The lowest-ranked held keys' records, ties to the later filled (the startup fill takes the best first): read only
     // past the free records.
     std::vector<std::uint32_t> held;
-    if (static_cast<std::uint64_t>(unpinned_free_.size()) * record < bytes) {
+    if (static_cast<std::uint64_t>(refused_.size() + unpinned_free_.size()) * record < bytes) {
         for (std::uint32_t key = 0; key < keys(); ++key) {
             if (unpinned_of_[key] >= 0) { held.push_back(key); }
         }
@@ -1150,14 +1154,18 @@ std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWor
             return va < vb || (va == vb && unpinned_of_[a] > unpinned_of_[b]);
         });
     }
-    const std::size_t most = unpinned_free_.size() + held.size();
+    const std::size_t most = refused_.size() + unpinned_free_.size() + held.size();
     std::vector<std::uint32_t> given; // record indices
     given.reserve(most);
-    std::vector<std::pair<std::size_t, std::size_t>> ranges;
-    ranges.reserve(most);
+    discards_.reserve(most);
+    refused_.reserve(most);
     unpinned_decommitted_.reserve(unpinned_decommitted_.size() + most);
-    releases_.reserve(releases_.size() + 1U);
     std::uint64_t released = 0;
+    while (released < bytes && !refused_.empty()) {
+        given.push_back(refused_.back());
+        refused_.pop_back();
+        released += record;
+    }
     while (released < bytes && !unpinned_free_.empty()) {
         given.push_back(unpinned_free_.back());
         unpinned_free_.pop_back();
@@ -1180,22 +1188,19 @@ std::uint64_t HostExpertTier::shrink_unpinned(std::uint64_t bytes, HostMemoryWor
     for (std::size_t i = 0; i < given.size();) {
         std::size_t end = i + 1;
         while (end < given.size() && given[end] == given[end - 1] + 1) { ++end; }
-        ranges.emplace_back(static_cast<std::size_t>(given[i] * record), static_cast<std::size_t>((end - i) * record));
+        discards_.push_back({given[i], given[end - 1] + 1});
         i = end;
     }
-    if (!ranges.empty()) {
-        const auto decommit = [buffer = unpinned_.get(), ranges = std::move(ranges)] {
-            for (const auto& [offset, length] : ranges) { buffer->decommit(offset, length); }
+    if (!discards_.empty()) {
+        const auto decommit = [this, record]() noexcept {
+            for (auto& range : discards_) {
+                range.result = unpinned_->decommit(range.first * record, (range.end - range.first) * record);
+            }
         };
-        // A job the worker could not take (an allocation failing under the very memory pressure a shrink answers)
-        // runs here instead: the records already left the free list and their keys, so they leave the memory too.
-        std::future<void> job;
-        try {
-            job = worker.post(decommit);
-        } catch (...) { decommit(); }
-        if (job.valid()) { releases_.push_back(std::move(job)); }
+        // All destination lists have room even if the worker cannot allocate a job.
+        try { releases_.push_back(worker.post(decommit)); }
+        catch (...) { decommit(); }
     }
-    unpinned_decommitted_.insert(unpinned_decommitted_.end(), given.begin(), given.end());
     return released;
 }
 
@@ -1268,11 +1273,21 @@ bool HostExpertTier::releasing() {
         job.get();
         return true;
     });
-    return !releases_.empty();
+    if (!releases_.empty()) { return true; }
+    // A refused discard can have unlocked pages. Quarantine the whole
+    // range until another shrink succeeds. No reuse or growth credit yet.
+    for (const auto& range : discards_) {
+        const bool gone = range.result == ResidentHostBuffer::Disposition::Released;
+        auto& destination = gone ? unpinned_decommitted_ : refused_;
+        for (auto i = range.first; i < range.end; ++i) { destination.push_back(i); }
+        if (gone) { released_bytes_ += (range.end - range.first) * store_.record_bytes(); }
+    }
+    discards_.clear();
+    return false;
 }
 
 std::uint64_t HostExpertTier::begin_growth(std::uint64_t bytes, HostMemoryWorker& worker) {
-    if (growth_.valid()) { return 0; }
+    if (growth_.valid() || releasing()) { return 0; }
     std::vector<std::pair<std::size_t, std::uint64_t>> chunks; // index, bytes
     std::uint64_t asked = 0;
     for (std::size_t i = 0; i < pinned_.chunks.size(); ++i) {

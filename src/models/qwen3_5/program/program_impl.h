@@ -1136,6 +1136,7 @@ public:
     // The resize under way: a release or a growth, the reading that asked for it, and what each tier gave back or took
     // back so far.
     struct RamResize {
+        bool shrinking_experts = false;
         bool release           = false;
         bool trim              = false; // the start's trim (trim_host_tier)
         std::uint64_t asked_at = 0;

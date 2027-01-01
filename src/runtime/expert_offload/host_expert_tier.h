@@ -370,10 +370,11 @@ public:
     // then whole pinned chunks, those holding the least valuable residents first (decayed LFU): their slots are
     // retired (HostTier::retire) and the chunks released (Options::release). The transit region (records of several
     // sizes) and a chunk holding a bounce slot stay; a chunk with a pinned or lent slot, or a slot an issued refill
-    // still reads into, is passed over. Waits for the agent's demands first. Returns the bytes given back (out of
-    // service now, their memory released on `worker` next); the keys whose host copy changed are dirty (take_dirty),
+    // still reads into, is passed over. Waits for the agent's demands first. Read released_bytes() after releasing() is false.
+    // Keys whose host copy changed are dirty (take_dirty),
     // and the caller uploads the device's record table before the next round.
-    std::uint64_t shrink(std::uint64_t bytes, HostMemoryWorker& worker);
+    void shrink(std::uint64_t bytes, HostMemoryWorker& worker);
+    [[nodiscard]] std::uint64_t released_bytes() const noexcept { return released_bytes_; }
     // Starts taking back at most `bytes`, up to the startup sizes: retired chunks are allocated again
     // (Options::allocate, until it refuses one), then decommitted unpinned records committed again (until the OS
     // refuses), on `worker`. Returns the bytes asked for (0: none to take, or a growth is under way).
@@ -603,6 +604,13 @@ private:
         std::uint32_t records = 0;
     };
     std::future<Growth> growth_;
+    struct Discard {
+        std::uint32_t first, end;
+        ResidentHostBuffer::Disposition result = ResidentHostBuffer::Disposition::BackedLockUnknown;
+    };
+    std::vector<Discard> discards_; // worker owns the results until the release jobs land
+    std::vector<std::uint32_t> refused_; // still backed, retry before retiring more keys
+    std::uint64_t released_bytes_ = 0;
     std::vector<std::future<void>> releases_; // a shrink's decommits and chunk releases on the worker
     std::vector<std::uint32_t> recommitting_;
     bool room_unfilled_      = false;

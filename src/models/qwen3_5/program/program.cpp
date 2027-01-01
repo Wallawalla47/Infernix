@@ -375,7 +375,8 @@ void detail::ProgramImpl::maintain_ram(bool idle) {
     ram_->set_busy(busy);
     if (busy) { return; }
     if (ram_resize_) {
-        const RamResize done = *std::exchange(ram_resize_, std::nullopt);
+        RamResize done = *std::exchange(ram_resize_, std::nullopt);
+        if (done.shrinking_experts) { done.experts = tier->released_bytes(); }
         const bool took      = done.prefix + done.experts != 0;
         const bool more      = ram_->resized(done.release || !took, ram_shrinkable(), ram_growable());
         if (done.trim) {
@@ -413,7 +414,8 @@ void detail::ProgramImpl::maintain_ram(bool idle) {
         if (aim < decision.release) {
             if (auto* quiet = quiet_expert_tier()) {
                 device.synchronize();
-                resize.experts = quiet->shrink(decision.release - aim, worker);
+                quiet->shrink(decision.release - aim, worker);
+                resize.shrinking_experts = true;
             }
         }
     } else {

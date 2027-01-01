@@ -69,6 +69,7 @@ private:
     void report(const char* text) const noexcept;
 
     struct RamResize {
+        bool shrinking_experts = false;
         bool release            = false;
         bool trim               = false;
         std::uint64_t asked_at  = 0;
