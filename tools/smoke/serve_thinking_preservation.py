@@ -353,7 +353,7 @@ def main() -> None:
                 detail = "\n".join(tail)
                 raise SystemExit(f"{error}\n\nlast server log lines:\n{detail}") from error
             finally:
-                serve_process.stop(process, timeout=15)
+                serve_process.stop(process, timeout=15, log=server_log, require_clean=True)
 
 
 if __name__ == "__main__":

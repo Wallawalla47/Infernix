@@ -4,6 +4,12 @@ Maintainer orchestration for the public `infernix_bench` throughput tool, servin
 runners, and the external Serve TTFT client. Correctness is owned by the affected suites under
 [`tests/`](../../tests/README.md).
 
+Owned server runs record shutdown separately in `*.shutdown.jsonl`. Unexpected prior exit,
+failed signalling or forced termination leaves the measurements for diagnosis and disqualifies
+the arm. The serial corpus also checks the selected CUDA ordinal, physical GPU UUID, driver,
+runtime and server profile before pooling rows, including when resuming a completed directory.
+Keep the server logs and shutdown receipts with the results. Use a separate directory per GPU.
+
 ## External Serve TTFT
 
 [`ttft/README.md`](ttft/README.md) defines the black-box latency benchmark. The measurement runner

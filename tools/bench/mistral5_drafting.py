@@ -44,7 +44,7 @@ def prompts():
 
 
 def generate(model, prompt, sampled):
-    draw = {"seed": 9017} if sampled else {"temperature": 0}
+    draw = {"seed": 9017} if sampled else {"temperature": 0, "seed": 9017}
     payload = json.dumps({"model": model, **draw, "max_tokens": 128, "reasoning_effort": "low",
                           "messages": [{"role": "user", "content": prompt}]}).encode()
     client = http.client.HTTPConnection(HOST, PORT, timeout=50)
@@ -61,8 +61,21 @@ def generate(model, prompt, sampled):
         client.close()
 
 
+def runtime_profile(start):
+    # Bind execution choices, excluding per-artifact signatures and generated paths.
+    engine = start["engine"]
+    artifact = start["artifact"]
+    return dict(environment=start["environment"],
+                engine={k: engine[k] for k in (
+                    "device", "max_context", "kv_cache", "prefill_chunk", "max_concurrency", "cuda_graph",
+                    "fast_paths", "speculative_backend", "speculative_draft_window", "spec_min_p", "proposal_head",
+                    "ngram_draft_window", "draft_tree_nodes", "draft_tree_paths", "expert_tail_skip", "logits_dtype")},
+                paths={k: artifact[k] for k in ("temporary_switches", "fast_paths", "fast_path_configuration")},
+                defaults=start["sampling_defaults"])
+
+
 def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sampled=False, layout=None,
-            weights=None, spec_min_p=None, head=None, trace=None, sampled_drafts=False):
+            weights=None, spec_min_p=None, head=None, trace=None, sampled_drafts=False, receipt=None):
     arm = f"{layout}-" if layout else "seed-" if seeded else "eager-" if eager else ""
     if head:
         arm = head + "-" + arm
@@ -98,7 +111,7 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
     rows = []
     server_log = prefix.with_suffix(".log")
     started = time.perf_counter()
-    with RunningServe(command, server_log, 90):
+    with RunningServe(command, server_log, 90) as owned:
         ready = time.perf_counter() - started
         workloads = list(prompts())
         phases = (("first", sampled), ("repeat", sampled))
@@ -113,6 +126,8 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
                 timings, elapsed = generate(artifact.stem, prompt, draw)
                 rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed, ready=ready,
                                  weights=weights or "auto", spec_min_p=spec_min_p if depth else None, head=head))
+    if not owned.shutdown["clean"]:
+        raise ValueError(f"unqualified server shutdown: {owned.shutdown}")
     observed = server_log.read_text(encoding="utf-8", errors="replace")
     if sampled_drafts != ("sampled-mtp-drafts candidate" in observed):
         raise ValueError("unexpected sampled MTP selection")
@@ -125,9 +140,22 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
     if seeded != ("routed experts from the calibrated order" in observed):
         raise ValueError("unexpected expert startup policy")
     with log.open(encoding="utf-8") as f:
-        records = [r for r in map(json.loads, f) if "result" in r]
+        events = list(map(json.loads, f))
+    records = [r for r in events if "result" in r]
+    if receipt is not None:
+        start, = [r for r in events if r["event"] == "server_start"]
+        if any(r["server_instance_id"] != start["server_instance_id"] for r in records):
+            raise ValueError("unmatched server instance")
+        receipt.update(runtime_profile(start), workload=[])
+
     for row, record in zip(rows, records, strict=True):
         t, result, spec = row["timings"], record["result"], record["speculative"]
+        if receipt is not None:
+            digest = result["prompt_ids_sha256"]
+            if len(bytes.fromhex(digest)) != 32:
+                raise ValueError("missing prompt ID digest")
+            receipt["workload"].append(dict(name=row["name"], phase=row["phase"], prompt_ids_sha256=digest,
+                                            sampling=record["request"]["sampling"], max_tokens=128))
         if depth and (spec["backend"] != "mtp" or spec["draft_window"] != depth):
             raise ValueError("requested MTP configuration was not active")
         ids = result["generated_token_ids"]

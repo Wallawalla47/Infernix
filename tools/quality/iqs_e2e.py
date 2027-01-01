@@ -92,7 +92,7 @@ def server(exe: str, artifact: str, extra: list[str], log: Path, concurrency: in
                     time.sleep(2)
             yield Client(base, model)
         finally:
-            serve_process.stop(proc, timeout=120)
+            serve_process.stop(proc, timeout=120, log=log, require_clean=True)
 
 
 class Client:

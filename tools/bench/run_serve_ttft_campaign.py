@@ -321,6 +321,7 @@ def _stage_weights(source: Path, *, direct: bool = False) -> tuple[Path, dict[st
 
 class RunningServe:
     def __init__(self, command: Sequence[str], log_path: Path, startup_timeout: float) -> None:
+        self.shutdown = None
         self.command = list(command)
         self.log_path = log_path
         if not _valid_timeout(startup_timeout):
@@ -397,11 +398,14 @@ class RunningServe:
             time.sleep(0.1)
 
     def stop(self) -> None:
-        if self.process is not None:
-            serve_process.stop(self.process, timeout=15)
-        if self._log is not None:
-            self._log.close()
-            self._log = None
+        try:
+            if self.process is not None:
+                self.shutdown = serve_process.stop(self.process, timeout=15, log=self.log_path)
+                self.process = None
+        finally:
+            if self._log is not None:
+                self._log.close()
+                self._log = None
 
 
 def _server_command(
@@ -787,6 +791,7 @@ def run_campaign(args: argparse.Namespace) -> int:
             serve_log = Path(plan["serve_log"])
             request_log_jsonl = Path(plan["request_log_jsonl"])
             request_log_jsonl.parent.mkdir(parents=True, exist_ok=True)
+            owned = None
             phase = "serve_start"
             print(
                 f"[{index}/{total}] {definition.name} "
@@ -798,11 +803,12 @@ def run_campaign(args: argparse.Namespace) -> int:
                     plan["server_command"],
                     serve_log,
                     args.startup_timeout_seconds,
-                ):
+                ) as owned:
                     phase = "runner"
                     returncode = _run_client(plan["runner_command"], progress_path, args.case_timeout_seconds)
                 phase = "artifact"
                 run = _read_run(raw_path)
+                run["server_shutdown"] = owned.shutdown
                 diagnostic_error = attach_generation_diagnostics(run, request_log_jsonl)
                 if diagnostic_error is not None:
                     run["diagnostic_error"] = diagnostic_error
@@ -815,6 +821,9 @@ def run_campaign(args: argparse.Namespace) -> int:
                     raise CampaignError(
                         f"runner returned {returncode}, status={run.get('status')!r}"
                     )
+                if not owned.shutdown["clean"]:
+                    phase = "server_shutdown"
+                    raise CampaignError(f"unqualified server shutdown: {owned.shutdown}")
                 completed_runs.append(raw_path)
                 resume = next(
                     (request for request in run["requests"] if request["role"] == "resume"),
@@ -839,6 +848,8 @@ def run_campaign(args: argparse.Namespace) -> int:
                 failures.append(failure)
                 _write_json(output_dir / "failures.json", failures)
                 print(f"  failed: {error}", file=sys.stderr, flush=True)
+                if owned is not None and not (owned.shutdown or {}).get("clean"):
+                    break
     except KeyboardInterrupt:
         manifest["status"] = "interrupted"
         manifest["completed_at"] = dt.datetime.now().astimezone().isoformat()

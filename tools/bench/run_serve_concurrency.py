@@ -993,6 +993,9 @@ def run_point(
                     record = corpus.build_result_record(
                         spec, prefill_signature, request_payload(point, job), response, event
                     )
+                    hardware = {k: server_start["environment"][k] for k in
+                                ("device", "gpu_uuid", "gpu_name", "cuda_driver_version", "cuda_runtime_version")}
+                    record["measured_with"] = dict(hardware=hardware, startup=corpus.startup_identity(server_start, hardware))
                     corpus.append_record(handle, record)
                     records[corpus.record_key(record)] = record
                     metrics = record["metrics"]
@@ -1035,11 +1038,14 @@ def run_point(
         campaign_start,
         campaign_end,
     )
+    report["server_shutdown"] = server.shutdown
     point_path = output_dir / "points" / f"{point.key}.json"
     point_path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
     )
+    if not server.shutdown["clean"]:
+        raise corpus.CampaignError(f"unqualified server shutdown: {server.shutdown}")
     if point.suite == "decode-saturation":
         result_text = (
             f"steady={report['metrics']['steady']['decode_tokens_per_second']:.1f}tok/s "

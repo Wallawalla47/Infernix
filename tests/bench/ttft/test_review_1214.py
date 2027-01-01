@@ -76,7 +76,7 @@ def test_staging_preserves_the_artifacts_companions(tmp_path: Path, ram: Path) -
 
 
 def _run_main(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: dict | None, returncode: int,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: dict | None, returncode: int, clean=True,
 ) -> tuple[int, dict]:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
@@ -84,7 +84,7 @@ def _run_main(
     (tmp_path / "custom.ninfer").touch()
     monkeypatch.setattr(campaign, "_stage_weights",
                         lambda source, *, direct=False: (tmp_path / "staged.ninfer", {"source": str(source)}))
-    monkeypatch.setattr(campaign, "RunningServe", lambda *_a: nullcontext())
+    monkeypatch.setattr(campaign, "RunningServe", lambda *_a: nullcontext(SimpleNamespace(shutdown={"clean": clean})))
 
     def run_client(command: list[str], _progress: Path, _deadline: float | None = None) -> int:
         raw = Path(command[command.index("--output") + 1])
@@ -99,6 +99,16 @@ def _run_main(
     status = campaign.main(["--case", "cold-short", "--serve", "serve",
                             "--artifact", "custom.ninfer", "--output-dir", "out"])
     return status, json.loads((tmp_path / "out/manifest.json").read_text())
+
+
+def test_shutdown_failure_retains_diagnostics_without_qualifying(tmp_path, monkeypatch):
+    status, manifest = _run_main(tmp_path, monkeypatch,
+                                 {"server": {"model": "m"}, "constructed": True, "requests": []}, 0, False)
+    assert status == 1 and manifest["completed_runs"] == 0 and manifest["valid_artifact_count"] == 1
+    failed, = json.loads((tmp_path / "out/failures.json").read_text())
+    assert failed["phase"] == "server_shutdown"
+    raw = json.loads(Path(failed["raw"]).read_text())
+    assert raw["constructed"] and not raw["server_shutdown"]["clean"]
 
 
 def test_failed_attempt_is_not_a_completed_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

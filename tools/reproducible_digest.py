@@ -317,7 +317,7 @@ def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route
                 for item in requests:
                     post(port, item, args.timeout, model)
         finally:
-            serve_process.stop(process, timeout=120)
+            serve_process.stop(process, timeout=120, log=log, require_clean=True)
     return log
 
 

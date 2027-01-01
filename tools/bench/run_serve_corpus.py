@@ -12,10 +12,12 @@ import http.client
 import json
 import math
 import os
+import shutil
 import statistics
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 from urllib.parse import quote
@@ -212,6 +214,9 @@ class RunningServer:
         self.port = port
         self.log_path = log_path
         self.process: subprocess.Popen[bytes] | None = None
+        self.launch_log = log_path.with_name(f"{log_path.name}.{uuid.uuid4().hex}")
+        self.receipt = Path(str(self.launch_log) + ".shutdown.jsonl")
+        self.shutdown = None
         self.tail: ServerLogTail | None = None
 
     def __enter__(self) -> "RunningServer":
@@ -225,7 +230,8 @@ class RunningServer:
 
     def stop(self) -> None:
         if self.process is not None:
-            serve_process.stop(self.process, timeout=15)
+            self.shutdown = serve_process.stop(self.process, timeout=15, log=self.launch_log)
+            self.process = None
 
     def wait_until_ready(self) -> dict[str, Any]:
         if self.process is None or self.tail is None:
@@ -788,6 +794,45 @@ def artifact_identity(artifact: Path) -> list[dict[str, Any]]:
     return out
 
 
+def cuda_identity(device: int) -> dict[str, Any]:
+    """Query the same visible CUDA ordinal as Serve, including on a complete resume."""
+    import ctypes as ct
+    try:
+        driver = ct.WinDLL("nvcuda.dll") if os.name == "nt" else ct.CDLL("libcuda.so.1")
+        runtime = ct.WinDLL(shutil.which("cudart64_13.dll") or "cudart64_13.dll") if os.name == "nt" else ct.CDLL("libcudart.so.13")
+        ordinal, version = ct.c_int(), ct.c_int()
+        name, uid = ct.create_string_buffer(256), ct.create_string_buffer(16)
+
+        def checked(fn, *args):
+            if fn(*args):
+                raise CampaignError(f"CUDA device {device}: {fn.__name__} failed")
+
+        def release(fn):
+            checked(fn, ct.byref(version))
+            return f"{version.value // 1000}.{version.value % 1000 // 10}"
+
+        checked(driver.cuInit, 0)
+        checked(driver.cuDeviceGet, ct.byref(ordinal), device)
+        checked(driver.cuDeviceGetUuid_v2, uid, ordinal)
+        checked(driver.cuDeviceGetName, name, len(name), ordinal)
+        return dict(device=device, gpu_uuid=f"GPU-{uuid.UUID(bytes=uid.raw)}", gpu_name=name.value.decode(),
+                    cuda_driver_version=release(driver.cuDriverGetVersion),
+                    cuda_runtime_version=release(runtime.cudaRuntimeGetVersion))
+    except (OSError, AttributeError) as error:
+        raise CampaignError(f"cannot identify CUDA device {device}: {error}") from error
+
+
+def startup_identity(start: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:
+    env = start["environment"]
+    if not expected or any(env.get(k) != v for k, v in expected.items()):
+        raise CampaignError("server_start CUDA device differs from the campaign")
+    return dict(environment=env, engine={k: start["engine"][k] for k in
+                ("device", "cuda_graph", "max_context", "kv_cache", "prefill_chunk", "fast_paths",
+                 "speculative_backend", "speculative_draft_window", "proposal_head")},
+                artifact={k: start["artifact"][k] for k in
+                          ("fast_paths", "fast_path_configuration", "temporary_switches")})
+
+
 def foreign_reason(record: dict[str, Any], measured_with: dict[str, Any]) -> str | None:
     """Why a stored row was not measured with this command's executable and artifact files, or None."""
     recorded = record.get("measured_with")
@@ -800,6 +845,15 @@ def foreign_reason(record: dict[str, Any], measured_with: dict[str, Any]) -> str
                 f"{measured_with['serve']['sha256'][:12]})")
     if recorded.get("artifact_files") != measured_with["artifact_files"]:
         return "it was measured with other artifact files (name, size, modification time)"
+    actual = recorded.get("hardware")
+    if not actual or actual != measured_with["hardware"]:
+        return "different or unidentified CUDA device or runtime"
+    profile = recorded.get("startup")
+    try:
+        if startup_identity(profile, actual) != profile:
+            return "inconsistent startup profile"
+    except (CampaignError, TypeError, KeyError, AttributeError):
+        return "missing or incompatible startup profile"
     return None
 
 
@@ -813,6 +867,8 @@ def load_existing_records(
     records: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
     if not path.exists():
         return records
+    profiles = {}
+    receipts = {}
     try:
         with path.open("r", encoding="utf-8") as handle:
             for line_number, line in enumerate(handle, start=1):
@@ -848,6 +904,16 @@ def load_existing_records(
                     )
                 if measured_with is not None:
                     foreign = foreign_reason(record, measured_with[spec.target])
+                    if not foreign:
+                        profile = record["measured_with"]["startup"]
+                        if profiles.setdefault((spec.target, spec.speculative_mode), profile) != profile:
+                            foreign = "inconsistent server startup profiles"
+                        receipt = record.get("shutdown_receipt")
+                        if receipt and receipt not in receipts:
+                            file = path.parent / receipt
+                            receipts[receipt] = file.is_file() and json.loads(file.read_text(encoding="utf-8")).get("clean") is True
+                        if not receipts.get(receipt):
+                            foreign = "server shutdown was unconfirmed or abnormal"
                     if foreign is not None:
                         raise CampaignError(
                             f"{path}:{line_number}: this result cannot be continued: {foreign}; use a new output "
@@ -998,7 +1064,8 @@ def run_block(
 ) -> None:
     first = block_specs[0]
     if measured_with is not None and measured_with != {
-        "serve": executable_identity(serve), "artifact_files": artifact_identity(first.artifact)
+        "serve": executable_identity(serve), "artifact_files": artifact_identity(first.artifact),
+        "hardware": cuda_identity(device)
     }:
         raise CampaignError(f"{serve} or {first.artifact} was replaced while the campaign ran: use a new output directory")
     server_log = (
@@ -1032,6 +1099,13 @@ def run_block(
                 f"{', '.join(changed)}: use a new output directory"
             )
 
+        if measured_with is None:
+            raise CampaignError("missing campaign device identity")
+        startup = startup_identity(server_start, measured_with["hardware"])
+        for row in records.values():
+            if (row["target"], row["speculative_mode"]) == (first.target, first.speculative_mode):
+                if row["measured_with"]["startup"] != startup:
+                    raise CampaignError("the server startup profile changed, use a new output directory")
         connection = http.client.HTTPConnection(
             "127.0.0.1", port, timeout=REQUEST_TIMEOUT_SECONDS
         )
@@ -1055,7 +1129,8 @@ def run_block(
                 last_request_id = request_id
                 record = build_result_record(spec, prefill_signature, payload, response, request_done)
                 record["artifact_size_bytes"] = artifact_bytes
-                record["measured_with"] = measured_with
+                record["measured_with"] = dict(measured_with, startup=startup)
+                record["shutdown_receipt"] = str(server.receipt.relative_to(output_dir))
                 append_record(run_handle, record)
                 records[spec.key] = record
                 completed = completed_before_block + block_index
@@ -1066,6 +1141,8 @@ def run_block(
                 )
         finally:
             connection.close()
+    if not server.shutdown["clean"]:
+        raise CampaignError(f"unqualified server shutdown: {server.shutdown}")
 
 
 def metric_values(records: Iterable[dict[str, Any]], name: str) -> list[float]:
@@ -1101,6 +1178,7 @@ def select_records(
 
 
 SUMMARY_FIELDS = (
+    "device", "gpu_uuid", "gpu_name", "cuda_driver_version", "cuda_runtime_version",
     "section",
     "target",
     "prefill_signature",
@@ -1161,7 +1239,14 @@ def summary_row(
     kv_dtypes = {record["kv_dtype"] for record in records}
     if len(kv_dtypes) != 1:
         raise CampaignError("summary group mixes KV dtypes")
+    identity = records[0].get("measured_with", {})
+    if not identity.get("hardware") or not identity.get("startup") or any(
+        (r.get("measured_with") or {}).get(k) != identity[k]
+        for r in records for k in ("hardware", "startup")
+    ):
+        raise CampaignError("summary group mixes or lacks GPU and startup identities")
     row: dict[str, Any] = {
+        **identity["hardware"],
         "section": section,
         "target": target,
         "prefill_signature": next(iter(prefill_signatures)),
@@ -1472,10 +1557,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     (output_dir / "server").mkdir(parents=True, exist_ok=True)
     run_path = output_dir / "run.jsonl"
     serve_identity = executable_identity(serve)
-    measured_with = {
-        target: {"serve": serve_identity, "artifact_files": artifact_identity(path)} for target, path in artifacts
-    }
     with campaign_lock(output_dir), gpu_session.session():
+        hardware = cuda_identity(args.device)
+        measured_with = {
+            target: dict(serve=serve_identity, artifact_files=artifact_identity(path), hardware=hardware)
+            for target, path in artifacts
+        }
         records = load_existing_records(run_path, expected_specs, measured_with)
         print(f"resume state: {len(records)}/{total} formal request(s) complete", flush=True)
         end_open_line(run_path)

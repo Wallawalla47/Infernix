@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
 
+from tools import gpu_session
 from tools.bench.mistral5_drafting import compare, measure
 from tools.expert_cache_replay.host_tier import PREFILL, VERIFY, read_trace
 
@@ -107,6 +110,36 @@ def qualify(path, report):
     return dict(artifact_id=identity, trunk=trunk, trial=trial)
 
 
+@contextmanager
+def trial_frames(count):
+    name = "INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES"
+    old = os.environ.get(name)
+    os.environ[name] = str(count)
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop(name)
+        else:
+            os.environ[name] = old
+
+
+def executable_digest(serve):
+    with serve.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def check_control(info, other):
+    if info["targets"] != other["targets"]:
+        raise ValueError("the plain target differs between variants")
+    for key in ("serve_sha256", "profiles"):
+        if info[key] != other.get(key):
+            raise ValueError(f"target parity only: different or missing control {key}")
+    return dict(control_artifact=other["artifact_id"], variant_artifact=info["artifact_id"],
+                control_encoding=other["trial"]["encoding"], variant_encoding=info["trial"]["encoding"],
+                control_forms=other["trial"]["forms"], variant_forms=info["trial"]["forms"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("artifact", "report", "serve", "out"):
@@ -120,7 +153,8 @@ def main():
         parser.error("expected a feasible frame count and distinct positive depths")
     artifact, serve = args.artifact.resolve(strict=True), args.serve.resolve(strict=True)
     info = qualify(artifact, args.report)
-    info.update(frames=args.frames, head=args.head, weights="mixed8", kv="int8", sample_seed=9017, levels={})
+    info.update(frames=args.frames, head=args.head, weights="mixed8", kv="int8", sample_seed=9017, levels={},
+                serve_sha256=executable_digest(serve), profiles={})
     other = None
     if args.control:
         other = json.loads(args.control.read_text(encoding="utf-8"))
@@ -131,26 +165,37 @@ def main():
             raise ValueError("different MTP sources")
     folder = args.out.resolve()
     folder.mkdir(parents=True, exist_ok=False)
-    os.environ["INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES"] = str(args.frames)
-    for depth in [0, *args.depths]:
-        trace = folder / f"k{depth}.trace"
-        rows = measure(serve, artifact, folder, depth, seeded=True, weights="mixed8", head=args.head, trace=trace)
-        requests = list(pair_rounds(read_trace(trace), rows, args.frames, depth))
-        targets = [{k: r[k] for k in ("phase", "name", "ids", "finish")} |
-                   {"tokens": r["timings"]["prompt_n"]} for r in rows]
-        if not depth:
-            plain = rows
-            info["targets"] = targets
-            if other and targets != other["targets"]:
-                raise ValueError("the plain target differs between variants")
-        else:
-            list(compare(plain, rows))
-            info["levels"][depth] = {}
-            for phase in ("greedy", "sampled"):
-                subset = [r for r in requests if r["phase"] == phase]
-                result = totals(subset, depth)
-                info["levels"][depth][phase] = dict(result, details=subset)
-                print(depth, phase, json.dumps(result, allow_nan=False), flush=True)
+    with gpu_session.session(), trial_frames(args.frames):
+        for depth in [0, *args.depths]:
+            trace = folder / f"k{depth}.trace"
+            profile = info["profiles"][str(depth)] = {}
+            rows = measure(serve, artifact, folder, depth, seeded=True, weights="mixed8", head=args.head,
+                           trace=trace, receipt=profile)
+            if executable_digest(serve) != info["serve_sha256"]:
+                raise ValueError("server binary replaced during acceptance trial")
+            if depth and profile["workload"] != info["profiles"]["0"]["workload"]:
+                raise ValueError("different sampling or tokenized prompts at this depth")
+            requests = list(pair_rounds(read_trace(trace), rows, args.frames, depth))
+            targets = [{k: r[k] for k in ("phase", "name", "ids", "finish")} |
+                       {"tokens": r["timings"]["prompt_n"]} for r in rows]
+            if not depth:
+                plain = rows
+                info["targets"] = targets
+            else:
+                list(compare(plain, rows))
+                info["levels"][depth] = {}
+                for phase in ("greedy", "sampled"):
+                    subset = [r for r in requests if r["phase"] == phase]
+                    result = totals(subset, depth)
+                    info["levels"][depth][phase] = dict(result, details=subset)
+                    print(depth, phase, json.dumps(result, allow_nan=False), flush=True)
+    if other is not None:
+        try:
+            info["comparison"] = check_control(info, other)
+        except ValueError as error:
+            info["comparison_error"] = str(error)
+            (folder / "unqualified.json").write_text(json.dumps(info, allow_nan=False, indent=2), encoding="utf-8")
+            raise
     (folder / "acceptance.json").write_text(json.dumps(info, allow_nan=False, indent=2), encoding="utf-8")
 
 

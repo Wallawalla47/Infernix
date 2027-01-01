@@ -519,11 +519,20 @@ def test_an_output_directory_is_continued_only_by_the_build_and_artifact_that_fi
     spec = dataclasses.replace(spec, artifact=artifact.resolve())
     second = dataclasses.replace(spec, seed=8)
     measured, summaries = [], []
+    gpu = dict(gpu_uuid="GPU-1", gpu_name="test", cuda_runtime_version="13.4", cuda_driver_version="13.5")
+    monkeypatch.setattr(corpus, "cuda_identity", lambda device: dict(gpu, device=device))
+    start = dict(environment=dict(gpu, device=0),
+                 engine=dict(device=0, cuda_graph=True, max_context=512, kv_cache="int8", prefill_chunk=512,
+                             fast_paths=[], speculative_backend="mtp", speculative_draft_window=3, proposal_head="full"),
+                 artifact=dict(fast_paths=[], fast_path_configuration="", temporary_switches="probe"))
+
 
     def run_block(serve_, block, fixtures, out, port, device, handle, records, done, total, measured_with=None):
         for item in block:
             record = build_result_record(spec, "sig", payload, response, event)
-            record.update(seed=item.seed, measured_with=measured_with,
+            (out / "shutdown.jsonl").write_text('{"clean":true}')
+            record.update(seed=item.seed, shutdown_receipt="shutdown.jsonl",
+                          measured_with=dict(measured_with, startup=corpus.startup_identity(start, measured_with["hardware"])),
                           request=corpus.request_payload(item.model_id, item.fixture, item.seed))
             if len(measured) == stop_after[0]:
                 raise corpus.CampaignError("interrupted")
@@ -545,12 +554,42 @@ def test_an_output_directory_is_continued_only_by_the_build_and_artifact_that_fi
     with pytest.raises(corpus.CampaignError, match="interrupted"):
         corpus.main(command)
     stop_after[0] = -1
+    partial = (out / "run.jsonl").read_bytes()
+    with pytest.raises(corpus.CampaignError, match="CUDA device"):
+        corpus.main(command + ["--device", "1"])
+    assert (out / "run.jsonl").read_bytes() == partial
     os.utime(serve, ns=(1, 1))  # the same build, touched
     assert corpus.main(command) == 0  # resumes: only the missing request is measured
     assert measured == [spec.seed, 8] and len(summaries) == 1
     assert corpus.main(command) == 0 and measured == [spec.seed, 8]
     rows = (out / "run.jsonl").read_bytes()
 
+    a, b = map(json.loads, rows.splitlines())
+    def summarize(group):
+        return corpus.summary_row("section", spec.target, "group", "example", spec.speculative_mode,
+                                  spec.sampling_mode, group)
+
+    assert summarize([a, b])["gpu_uuid"] == "GPU-1"
+    b["measured_with"]["hardware"]["gpu_uuid"] = "GPU-2"
+    b["measured_with"]["startup"]["environment"]["gpu_uuid"] = "GPU-2"
+    assert summarize([b])["gpu_uuid"] == "GPU-2"
+    with pytest.raises(corpus.CampaignError, match="GPU"):
+        summarize([a, b])
+    b["measured_with"].pop("hardware")
+    with pytest.raises(corpus.CampaignError, match="GPU"):
+        summarize([b])
+
+    for args in [command + ["--device", "1"], command]:
+        if args is command:
+            gpu["gpu_uuid"] = "GPU-rebound"
+        with pytest.raises(corpus.CampaignError, match="CUDA device"):
+            corpus.main(args)
+        assert (out / "run.jsonl").read_bytes() == rows
+    gpu["gpu_uuid"] = "GPU-1"
+    (out / "shutdown.jsonl").write_text('{"clean":false}')
+    with pytest.raises(corpus.CampaignError, match="shutdown"):
+        corpus.main(command)
+    (out / "shutdown.jsonl").write_text('{"clean":true}')
     serve.write_bytes(b"build two")
     with pytest.raises(corpus.CampaignError, match="another infernix-serve.*new output directory"):
         corpus.main(command)

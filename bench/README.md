@@ -253,7 +253,11 @@ or a subset such as `--depths 1 3`. Every request checks output
 IDs and termination against K0. The harness sets the trial frame
 cap for the child processes and verifies actual frames in every
 round. It pairs the route trace with the committed draft counts to
-measure conditional acceptance. Use a fresh output directory.
+measure conditional acceptance. Use a fresh output directory. Format controls require the
+same depths, executable digest, resolved device, fast paths, temporary switches,
+sampling and prepared token IDs. Each arm records the common trunk and the
+artifact containing its draft weights. A runtime mismatch leaves the measurements
+in `unqualified.json` without qualifying a format comparison.
 The traces and fixed capacity make these acceptance runs unsuitable
 for reporting deployment speed.
 

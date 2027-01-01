@@ -106,3 +106,56 @@ class AcceptanceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_format_trial_requires_runtime_and_prompt_identity():
+    import pytest
+    from tools.bench.mistral5_acceptance import check_control
+
+    control = dict(artifact_id="a", trial=dict(encoding="bf16", forms=["bf16"]), targets=[dict(ids=[1, 2])],
+                   serve_sha256="build", profiles={"0": dict(paths={"temporary_switches": "off"},
+                                                             workload=[dict(prompt_ids_sha256="x", sampling={"seed": 1})])})
+    variant = copy.deepcopy(control)
+    variant.update(artifact_id="b", trial=dict(encoding="mx", forms=["mx"]))
+    assert check_control(variant, control)["variant_encoding"] == "mx"
+    for change in ("switch", "binary", "prompt", "sampling"):
+        other = copy.deepcopy(variant)
+        if change == "switch":
+            other["profiles"]["0"]["paths"]["temporary_switches"] = "on"
+        elif change == "binary":
+            other["serve_sha256"] = "rebuilt"
+        else:
+            other["profiles"]["0"]["workload"][0]["sampling" if change == "sampling" else "prompt_ids_sha256"] = "other"
+        with pytest.raises(ValueError, match="target parity only"):
+            check_control(other, control)
+
+
+def test_series_keeps_one_reservation_and_restores_switch(tmp_path, monkeypatch):
+    import os
+    import sys
+    from tools.bench import mistral5_acceptance as campaign
+
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "gpu.lock"))
+    monkeypatch.delenv("INFERNIX_GPU_SESSION", raising=False)
+    monkeypatch.setenv("INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES", "20")
+    monkeypatch.setattr(sys, "argv", ["trial", "--serve", sys.executable, "--artifact", sys.executable,
+                                    "--out", str(tmp_path / "out"), "--report", "mock", "--depths", "1", "3"])
+    sessions = []
+
+    def fake_measure(serve, artifact, folder, depth, **options):
+        sessions.append((os.environ["INFERNIX_GPU_SESSION"], depth))
+        assert campaign.gpu_session._try_lock(campaign.gpu_session.lock_path()) is None
+        assert os.environ["INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES"] == "4096"
+        options["receipt"]["workload"] = ["test"]
+        return []
+
+    monkeypatch.setattr(campaign, "measure", fake_measure)
+    monkeypatch.setattr(campaign, "qualify", lambda *_: {})
+    monkeypatch.setattr(campaign, "read_trace", lambda *_: ())
+    monkeypatch.setattr(campaign, "pair_rounds", lambda *_: ())
+    monkeypatch.setattr(campaign, "totals", lambda *_: {})
+    campaign.main()
+    assert [n for _, n in sessions] == [0, 1, 3]
+    assert len(set(t for t, _ in sessions)) == 1
+    assert os.environ["INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES"] == "20"
+    assert "INFERNIX_GPU_SESSION" not in os.environ

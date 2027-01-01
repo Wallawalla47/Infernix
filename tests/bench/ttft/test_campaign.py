@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from types import SimpleNamespace
 import json
 from pathlib import Path
 
@@ -55,7 +56,7 @@ def test_campaign_records_and_runs_explicit_baseline_commands(
 
     def running(command: list[str], *_args: object) -> object:
         started.append(command)
-        return nullcontext()
+        return nullcontext(SimpleNamespace(shutdown={"clean": True}))
 
     def run_client(command: list[str], _progress: Path, _deadline: float | None = None) -> int:
         raw = Path(command[command.index("--output") + 1])

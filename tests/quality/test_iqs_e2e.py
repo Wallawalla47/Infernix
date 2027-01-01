@@ -208,8 +208,11 @@ def test_a_server_that_survives_the_timeout_is_killed_and_reaped(tmp_path, monke
 
     monkeypatch.setattr(iqs_e2e.subprocess, "Popen", lambda *a, **k: Process())
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b'{"data": [{"id": "m"}]}'))
-    with iqs_e2e.server("exe", "art", [], tmp_path / "log"):
-        pass
+    with pytest.raises(RuntimeError, match="unqualified server shutdown"):
+        with iqs_e2e.server("exe", "art", [], tmp_path / "log"):
+            pass
+    receipt = json.loads((tmp_path / "log.shutdown.jsonl").read_text())
+    assert receipt["forced"] and not receipt["clean"] and receipt["returncode"] == 0
     import signal
     import sys
     expected = signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM
