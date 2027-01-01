@@ -44,6 +44,8 @@ public:
 
     struct Table {
         std::unique_ptr<ResidentHostBuffer> rows;
+        NgramTableConfig validated;
+        std::filesystem::path source;
         double seconds = 0.0; // the read, its memory included
         double waited  = 0.0; // of them, what take() waited
     };

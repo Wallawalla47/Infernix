@@ -139,6 +139,7 @@ struct NgramTableConfig {
     std::uint64_t blocks          = 0;
     std::uint64_t file_bytes      = 0;
     std::array<std::uint8_t, 16> volume_id{};
+    bool operator==(const NgramTableConfig&) const = default;
 };
 
 struct PleConfig {

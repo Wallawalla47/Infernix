@@ -545,13 +545,31 @@ int main() {
             q4::NgramTableConfig longer = table;
             longer.blocks += 1024;
             q4::NgramTableRead cut(path, longer);
+            auto other = table;
+            other.volume_id[0] ^= 1;
+            q4::NgramTableRead wrong_id(path, other);
+            other = table;
+            other.fp8_scale = 0x3f80;
+            q4::NgramTableRead wrong_scale(path, other);
+            other = table;
+            other.format = q4::NgramRowFormat::Nvfp4;
+            q4::NgramTableRead wrong_format(path, other);
             int refused = 0;
-            for (q4::NgramTableRead* read : {&absent, &cut}) {
+            for (q4::NgramTableRead* read : {&absent, &cut, &wrong_id, &wrong_scale, &wrong_format}) {
                 try {
                     (void)read->take();
                 } catch (const std::exception&) { ++refused; }
             }
-            check(refused == 2, "a table read that failed was handed over");
+            check(refused == 5, "a table read that failed was handed over");
+            // A different valid pre-read must not supply the consumer's payload.
+            const auto second = infernix::test::unique_temp_path("infernix_other_volume.ngram");
+            {
+                q4::NgramTableRead foreign(second, make_volume(second));
+                threw = false;
+                try { q4::NgramVolume bad(path, table, &foreign); } catch (const std::runtime_error&) { threw = true; }
+                check(threw, "a different pre-read path was accepted");
+            }
+            std::filesystem::remove(second);
             { const q4::NgramTableRead dropped(path, table); }
             q4::NgramTableRead once(path, table);
             (void)once.take();

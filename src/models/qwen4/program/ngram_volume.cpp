@@ -60,6 +60,50 @@ constexpr KnownFp8Volume kKnownFp8Volumes[] = {
     {{0x59, 0xE5, 0xD7, 0x7E, 0x80, 0x2A, 0xC9, 0x5D, 0x8F, 0xAF, 0x0A, 0x80, 0x0B, 0x8F, 0x23, 0x01}, 0x3951},
 };
 
+std::uint16_t fp8_scale_of(const std::byte* p, const NgramTableConfig& table) {
+    const auto bits = read_le<std::uint16_t>(p + kScaleOffset);
+    if (!bits) {
+        for (const KnownFp8Volume& known : kKnownFp8Volumes) {
+            if (known.id == table.volume_id) { return known.scale; }
+        }
+    }
+    return bits;
+}
+
+// Check the very handle supplying the rows, including a speculative resident
+// read that began before weight loading. Own-table scales live in the artifact.
+void validate_volume(const ReadOnlyFile& file, const std::filesystem::path& path, const NgramTableConfig& table) {
+    if (table.header_bytes < 4096 || table.header_bytes % 4096 || !table.block_bytes || table.block_bytes % 4096 ||
+        table.file_bytes < table.header_bytes || (table.file_bytes - table.header_bytes) % table.block_bytes ||
+        table.blocks != (table.file_bytes - table.header_bytes) / table.block_bytes) {
+        throw std::runtime_error(path.string() + ": inconsistent n-gram table extent");
+    }
+    if (file.current_bytes() != table.file_bytes) {
+        throw std::runtime_error(path.string() + ": n-gram volume size differs from the artifact's table");
+    }
+    alignas(4096) std::array<std::byte, 4096> header{};
+    if (file.read_direct(0, header) != 4096) {
+        throw std::runtime_error(path.string() + ": short n-gram volume header");
+    }
+    const std::byte* p = header.data();
+    if (std::memcmp(p, kMagic, 8) != 0 || read_le<std::uint32_t>(p + 8) != kVersion ||
+        read_le<std::uint32_t>(p + 12) != table.header_bytes || read_le<std::uint64_t>(p + 16) != table.rows ||
+        read_le<std::uint32_t>(p + 24) != table.row_bytes ||
+        read_le<std::uint32_t>(p + 28) != table.rows_per_block ||
+        read_le<std::uint32_t>(p + 32) != table.block_bytes || read_le<std::uint64_t>(p + 36) != table.blocks ||
+        std::memcmp(p + 44, table.volume_id.data(), 16) != 0) {
+        throw std::runtime_error(path.string() + ": n-gram volume does not belong to this artifact");
+    }
+    static_assert(kHeaderSize == 60);
+    const auto tag = read_le<std::uint16_t>(p + kFormatOffset);
+    const auto expected = 1U + static_cast<unsigned>(table.format);
+    if ((tag ? tag != expected : expected > 3) ||
+        (table.fp8_scale && fp8_scale_of(p, table) != *table.fp8_scale) ||
+        (table.nvfp4_scale && read_le<std::uint32_t>(p + kNvfp4ScaleOffset) != *table.nvfp4_scale)) {
+        throw std::runtime_error(path.string() + ": n-gram format or scale differs from the resolved volume");
+    }
+}
+
 double seconds_since(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
@@ -78,6 +122,7 @@ void NgramTableRead::run() {
     try {
         const auto start = std::chrono::steady_clock::now();
         const ReadOnlyFile file(path_, FileMapping::None);
+        validate_volume(file, path_, table_);
         auto rows = std::make_unique<ResidentHostBuffer>(NgramVolume::resident_bytes(table_));
         // Each read keeps 16 reads of 8 MiB in flight on Windows.
         constexpr std::size_t kPiece = std::size_t{256} << 20;
@@ -88,7 +133,7 @@ void NgramTableRead::run() {
                 throw std::runtime_error(path_.string() + ": short n-gram volume read");
             }
         }
-        read_ = {.rows = std::move(rows), .seconds = seconds_since(start)};
+        read_ = {.rows = std::move(rows), .validated = table_, .source = path_, .seconds = seconds_since(start)};
     } catch (...) { failure_ = std::current_exception(); }
 }
 
@@ -114,25 +159,12 @@ NgramVolume::NgramVolume(const std::filesystem::path& path, const NgramTableConf
     ring_storage_.assign(kInFlight * table.block_bytes + 4096, std::byte{0});
     const auto base = reinterpret_cast<std::uintptr_t>(ring_storage_.data());
     ring_           = ring_storage_.data() + ((4096 - base % 4096) % 4096);
-    if (file_.current_bytes() != table.file_bytes) {
-        throw std::runtime_error(path.string() + ": n-gram volume size differs from the artifact's table");
-    }
-    std::span<std::byte> header(ring_, 4096);
-    if (file_.read_direct(0, header) != 4096) {
-        throw std::runtime_error(path.string() + ": short n-gram volume header");
-    }
-    const std::byte* p = header.data();
-    if (std::memcmp(p, kMagic, 8) != 0 || read_le<std::uint32_t>(p + 8) != kVersion ||
-        read_le<std::uint32_t>(p + 12) != table.header_bytes || read_le<std::uint64_t>(p + 16) != table.rows ||
-        read_le<std::uint32_t>(p + 24) != table.row_bytes ||
-        read_le<std::uint32_t>(p + 28) != table.rows_per_block ||
-        read_le<std::uint32_t>(p + 32) != table.block_bytes || read_le<std::uint64_t>(p + 36) != table.blocks ||
-        std::memcmp(p + 44, table.volume_id.data(), 16) != 0) {
-        throw std::runtime_error(path.string() + ": n-gram volume does not belong to this artifact");
-    }
-    static_assert(kHeaderSize == 60);
+    validate_volume(file_, path, table);
     if (resident != nullptr) {
         NgramTableRead::Table read = resident->take();
+        if (read.source != path || read.validated != table) {
+            throw std::runtime_error(path.string() + ": pre-read belongs to another n-gram table");
+        }
         resident_                  = std::move(read.rows);
         resident_seconds_          = read.seconds;
         resident_waited_           = read.waited;
@@ -430,10 +462,7 @@ NgramTableConfig resolve(const std::filesystem::path& path, const PleConfig& ple
     require_whole(out.file_bytes);
     if (out.format == NgramRowFormat::Fp8E4m3) {
         // Its header's scale, or a published volume's known one.
-        std::uint16_t scale = read_le<std::uint16_t>(p + kScaleOffset);
-        for (const KnownFp8Volume& known : kKnownFp8Volumes) {
-            if (scale == 0 && known.id == out.volume_id) { scale = known.scale; }
-        }
+        const auto scale = fp8_scale_of(p, out);
         if (!valid_fp8_scale(scale)) {
             fail("this FP8 n-gram volume records no scale, so it can only serve the artifact it was written for; "
                  "use the BF16 or IQ4_NL volume, or NVIDIA's published FP8 volume");
