@@ -53,6 +53,9 @@ import workload
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, REPO)
+from tools import gpu_session, serve_process  # noqa: E402
+
 # Machine-specific locations come from the environment (main() refuses to start without them).
 DEPLOY = os.environ.get("AB_DEPLOY")
 LAUNCH_BAT = os.environ.get("AB_LAUNCH_BAT") or (
@@ -483,9 +486,8 @@ class Serve:
                             if kv[0].upper().startswith("INFERNIX_TMP_"))
         log("launch: %s%s" % (subprocess.list2cmdline(args), " (env %s)" % switches if switches else ""))
         with open(self.serve_log, "w", encoding="utf-8") as sf:
-            self.proc = subprocess.Popen(args, cwd=os.path.dirname(self.request_log), stdout=sf,
-                                         stderr=subprocess.STDOUT, env=self.env,
-                                         creationflags=CREATE_NEW_PROCESS_GROUP)
+            self.proc = serve_process.start(args, cwd=os.path.dirname(self.request_log), stdout=sf,
+                                            stderr=subprocess.STDOUT, env=self.env)
         deadline = time.time() + load_timeout
         while time.time() < deadline:
             if self.proc.poll() is not None:
@@ -512,13 +514,8 @@ class Serve:
         raise RuntimeError("serve not ready within %ds; see %s" % (load_timeout, self.serve_log))
 
     def stop(self):
-        if self.proc and self.proc.poll() is None:
-            subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
-                           capture_output=True)
-            try:
-                self.proc.wait(timeout=90)
-            except Exception:
-                self.proc.kill()
+        if self.proc:
+            serve_process.stop(self.proc)
         self.wait_idle()
         wait_ram_released()
 
@@ -616,7 +613,15 @@ class ExternalServe:
                 self.proc.wait(timeout=90)
             except Exception:
                 pass
-        Serve.stop(self)
+        if self.proc and self.proc.poll() is None:
+            subprocess.run(["taskkill", "/PID", str(self.proc.pid), "/T", "/F"],
+                           capture_output=True)
+            try:
+                self.proc.wait(timeout=90)
+            except Exception:
+                self.proc.kill()
+        self.wait_idle()
+        wait_ram_released()
 
 
 def write_client_log(arm_dir):
@@ -1405,6 +1410,11 @@ def main():
         if not os.path.exists(exe):
             raise SystemExit("missing serve executable or engine config: %s" % exe)
 
+    with gpu_session.session():
+        run_comparison(args, arms, seeds, plans, out_dir, model, bat_ctx, treat_flags, ctrl_flags, alt_flags, dropped)
+
+
+def run_comparison(args, arms, seeds, plans, out_dir, model, bat_ctx, treat_flags, ctrl_flags, alt_flags, dropped):
     t0 = time.time()
     ctx = args.ctx or (calibrate_ctx(CONTROL_MODEL or model, without(ctrl_flags, {"--max-context"}), bat_ctx, out_dir)
                        if "control" in arms else bat_ctx)

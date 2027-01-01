@@ -174,6 +174,7 @@ def run_matrix(tmp_path: Path, monkeypatch, weights: Path, *, resume: bool, retu
     from tools.bench import run_infernix_bench_matrix as matrix
 
     tree = fake_matrix_tree(tmp_path)
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
     executed: list[list[str]] = []
 
     def fake_run(command, stdout_path, stderr_path) -> int:

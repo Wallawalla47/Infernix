@@ -14,6 +14,11 @@ from tools.quality import certify, iqs
 from tools.quality.shadow.files import capture_digest
 
 
+@pytest.fixture(autouse=True)
+def mock_gpu(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
+
+
 def plan(tmp_path: Path, keys: tuple[str, ...], mode: str = "full", extra: tuple[str, ...] = (),
          out: str = "run") -> tuple[list[dict], dict]:
     local = {k: {"path": f"/models/{k}.infernix", "ngram_volume": f"/models/{k}.ngram",

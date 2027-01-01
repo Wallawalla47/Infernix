@@ -33,6 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools import gpu_session  # noqa: E402
 from tools.bench.artifact_parts import declared_parts  # noqa: E402
 from tools.bench.make_bench_corpus import parse_ids_text  # noqa: E402
 
@@ -678,6 +679,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.bench.is_file():
         raise SystemExit(f"bench binary not found after build: {args.bench}")
 
+    with gpu_session.session():
+        return run_cases(args, out_dir, log_dir, cases, command_records, failures)
+
+
+def run_cases(args, out_dir, log_dir, cases, command_records, failures) -> int:
     succeeded: set[str] = set()  # the cases whose report is a result: reused, or written by a child that succeeded
     for index, record in enumerate(command_records, start=1):
         case = cases[index - 1]

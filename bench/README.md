@@ -19,6 +19,17 @@ TTFT, cold prefill and output rates. It and the decode-saturation suite of
 [README](../README.md#benchmarks). The older serve A/B rig
 under [`ab/`](ab/README.md) predates the `e31bc99b` merge.
 
+The A/B runners, native matrix and serving campaigns share the [test session reservation](../tests/README.md#gpu-sessions).
+Wrap a custom benchmark or an independent series of CLI launches in `python -m tools.gpu_session -- COMMAND ...`.
+Checking for an idle GPU between launches alone can let two models size themselves against the same free memory.
+
+When a Python benchmark starts its own `infernix-serve`, use
+[`serve_process.start` and `serve_process.stop`](../tools/serve_process.py) in a `try/finally`.
+On Windows the server gets its own process group and receives Ctrl+Break so it can finish
+CUDA cleanup and any configured shutdown saves. A forced stop immediately after a reply can
+log NVIDIA event 153 even when the request succeeded. The helper warns if it has to force
+an exit because signalling failed or the shutdown deadline expired.
+
 [`engine_quality/`](engine_quality/) holds the output-quality comparison's configurations, the other
 engines' logits patches and the vLLM checkpoint script; [Quality](../docs/quality.md) describes the
 method and how to repeat it.
@@ -70,7 +81,8 @@ temperature other than 0 needs a `seed`. `warmup` (optional) replaces the first,
   the tool restores or removes the initial expert ranks and both CPU rate files before launching each arm.
 - A start is disturbed when other processes use more than `--max-other-cpu` percent of the CPU for
   two samples in a row. It is kept in the report and repeated at most `--retries` times.
-- `--lock FILE` (repeatable) is held for the run. `--yield-seconds` frees the locks between blocks.
+- `--lock FILE` (repeatable) adds a lock for the run. `--yield-seconds` releases the runner's locks,
+  including the GPU reservation, between blocks. A surrounding session keeps its own reservation.
 - `DIR/<block>-<arm>/` holds each start's logs. `runs.jsonl`, `summary.json` and `report.md` list
   every start. The same command resumes a stopped run at the next missing start.
 

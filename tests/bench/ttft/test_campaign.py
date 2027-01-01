@@ -9,6 +9,11 @@ import pytest
 from tools.bench import run_serve_ttft_campaign as campaign
 
 
+@pytest.fixture(autouse=True)
+def mock_gpu(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
+
+
 def test_profile_config_does_not_inherit_product_arguments(tmp_path: Path) -> None:
     config = tmp_path / "baseline.json"
     config.write_text(json.dumps({"profiles": {"old": ["--old-option", "4"]}}))

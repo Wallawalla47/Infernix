@@ -59,6 +59,7 @@ from pathlib import Path
 from typing import Sequence
 
 sys.path.append(str(Path(__file__).resolve().parents[1]))  # the repository root (a -I run adds no script directory)
+from tools import gpu_session, serve_process  # noqa: E402
 from tools.artifact.reader import Artifact  # noqa: E402
 from tools.file_set import refuse_collisions  # noqa: E402
 
@@ -304,7 +305,7 @@ def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route
     argv = serve_argv(serve, model, route, port, log, state, extra)
     require_free(port)
     with open(out / f"{tag}.serve.log", "w", encoding="utf-8") as stream:
-        process = subprocess.Popen(argv, stdout=stream, stderr=subprocess.STDOUT)
+        process = serve_process.start(argv, stdout=stream, stderr=subprocess.STDOUT)
         try:
             wait_ready(port, process, args.timeout, log)
             model = served_model(port)
@@ -316,12 +317,7 @@ def run_process(tag: str, args: argparse.Namespace, out: Path, model: str, route
                 for item in requests:
                     post(port, item, args.timeout, model)
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+            serve_process.stop(process, timeout=120)
     return log
 
 
@@ -482,6 +478,12 @@ def main() -> int:
     except (OSError, ValueError) as error:
         print(f"reproducible_digest: {error}", file=sys.stderr)
         return 2
+    with gpu_session.session():
+        return compare_runs(args, alone, requests, warmup, models, sent, baseline, routes)
+
+
+def compare_runs(args, alone, requests, warmup, models, sent, baseline, routes) -> int:
+    labels = [item["label"] for item in requests]
     differed, failed = [], []
     recorded: dict[str, dict] = {}
     for entry in models:

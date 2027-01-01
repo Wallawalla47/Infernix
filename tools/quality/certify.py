@@ -63,6 +63,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from xml.etree import ElementTree
 
+from tools import gpu_session
 from tools.quality.iqs_e2e import SPECDIST_SAMPLES, exposure_profile, sufficient_exposure
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1243,6 +1244,9 @@ def main(argv: list[str] | None = None) -> int:
     cert = commands.add_parser("certificate")
     cert.add_argument("run")
     args = parser.parse_args(argv)
+    if args.command == "run" and not args.dry_run:
+        with gpu_session.session():
+            return run_command(args)
     return {"plan": plan_command, "run": run_command, "certificate": certificate_command}[args.command](args)
 
 

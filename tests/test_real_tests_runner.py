@@ -53,6 +53,7 @@ int main() { getenv("INFERNIX_TEST_ARTIFACT"); test_env("INFERNIX_TEST_LORA"); }
 def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for name in [v for v in real_tests.os.environ if v.startswith("INFERNIX_")]:
         monkeypatch.delenv(name)
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
     tests = tmp_path / "tests"
     tests.mkdir()
     (tests / "shared.h").write_text('constexpr auto kTokenizer = "INFERNIX_TEST_TOKENIZER_DIR";\n')

@@ -221,6 +221,12 @@ Read the authority relevant to the current decision; this is not a mandatory rea
 Use `cmake --build <build-dir> -j` by default. Adjust parallelism when actual resource pressure
 causes failures or interferes with the task, and briefly explain why.
 
+Keep one [GPU session](tests/README.md#gpu-sessions) for the whole test or benchmark batch.
+CTest and the campaign runners reserve it automatically. For standalone experiments, older
+builds and custom drivers, wrap the outer command with `py -3.11 -m tools.gpu_session --`
+on Windows or `python3.11 -m tools.gpu_session --` on Linux. Wait for its GPU children before
+returning. Leave CPU-only commands outside the reservation.
+
 Use a Python 3.11 interpreter explicitly (on Windows `py -3.11`, on Linux `python3.11` or the
 maintainer environment's interpreter); the default `python`/`python3` may be a different version.
 Use it only after selecting that environment or checking its version. Normal resources are the

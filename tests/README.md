@@ -54,7 +54,42 @@ Alternatively, `cmake --preset dev` enables products, tests and benchmarks toget
 After building, `ctest --preset dev` runs the same CTest suite with the same concurrency. See
 [Build system](../docs/maintainer/build-system.md) for local interpreter presets.
 
-The suite is safe to run concurrently on one GPU. `tests/CMakeLists.txt` applies two rules to
+### GPU sessions
+
+CTest reserves the GPU once for a run containing GPU tests. The `infernix_gpu_session` setup
+fixture waits for the preceding session before a GPU test starts. The reservation lasts until
+CTest exits, including the gaps between executables. CPU tests can still run while the fixture
+waits. CPU-only selections and `ctest -N` take no reservation. Keep fixture setup enabled.
+The fixture adds one entry to GPU reports. Eligible tests within the run still share the card
+at the requested `-j` setting.
+
+The smoke sweeps, operator memory checks, certification runs, reproducibility comparisons
+and benchmark campaigns take the same reservation around their model runs. For a direct
+test executable, a one-off CLI experiment or a sequence of commands, wrap the **outermost**
+driver so ownership covers startup, teardown and every interval between launches. For example,
+from the checkout root on Windows run
+
+```powershell
+py -3.11 -m tools.gpu_session -- build-windows/tests/Release/infernix_device_test.exe
+py -3.11 -m tools.gpu_session -- pwsh -File .local/my-model-batch.ps1
+```
+
+On Linux use `python3.11 -m tools.gpu_session -- COMMAND ...`. In Python, import
+`gpu_session` from `tools` and place the batch inside `with gpu_session.session():`.
+Wait for all children before leaving the
+session and preserve the inherited environment when starting a nested campaign.
+
+The reservation uses an exclusive Windows file handle or Linux flock on
+`.local/gpu/gpu.lock` in the main checkout, shared by linked worktrees. Separate checkouts
+on the same host can set `INFERNIX_GPU_LOCK` to the same absolute path. This assumes one
+test GPU. The file persists after release. Never delete it or use its existence to decide
+whether the card is busy. Ordinary product launches, older builds without the fixture,
+and other programs cannot be excluded unless they use the same protocol. Avoid simultaneous
+native Windows and WSL GPU runs.
+
+### Scheduling within CTest
+
+`tests/CMakeLists.txt` applies these rules to
 every registered entry after all registrations: an entry whose name contains `_real` (it loads a
 real artifact and holds most of the device and its pinned host memory) gets `RUN_SERIAL`, the
 `gpu;real` labels and skip code 77, and every entry without its own `TIMEOUT` gets one (900 s, or
@@ -88,7 +123,7 @@ few milliseconds hold only with the GPU to themselves, and entries whose memory 
 counts need it, each with its reason beside its registration. The twelve softmax attention entries,
 whose oracles use every host thread, take turns in three resource-lock chains (`tests/ops/tests.cmake`)
 balanced by their times at `-j 8`; together they and the serial entries set the run's length.
-`RUN_SERIAL` orders entries within one `ctest` run only: another program's load still reaches them.
+`RUN_SERIAL` orders entries within one `ctest` run. The session reservation orders cooperating runs.
 
 The chat-template reference test uses Python Jinja2.
 
@@ -1106,8 +1141,8 @@ py -3.11 tools/smoke/options.py --artifacts LOCAL.json --infernix build/apps/Rel
 ```
 
 `--list` prints the rows and which can run here. `--quick` runs one row an artifact and every row that has stopped an
-engine. `--only PART` picks rows. `--baseline EXE` runs a failing row once more on another build. `--lock FILE` holds a
-lock file while each row runs. A row ends as ok, failed or not run. A second run with the same engine file skips the
+engine. `--only PART` picks rows. `--baseline EXE` runs a failing row once more on another build. `--lock FILE` holds an
+additional lock while each row runs. A row ends as ok, failed or not run. A second run with the same engine file skips the
 rows that passed (`--again` runs them too). The exit status is 1 when a row failed, 2 when nothing ran, else 0.
 
 ## Real-model test runner

@@ -42,6 +42,7 @@ print(", ".join(str(i) for i in range(1, 61)))
 
 @pytest.fixture
 def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
     engine = tmp_path / "engine.py"
     engine.write_text(FAKE_ENGINE, encoding="utf-8")
     monkeypatch.setattr(options, "engine_command", lambda exe: [sys.executable, str(exe)])

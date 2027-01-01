@@ -32,6 +32,7 @@ class Done:
 def run(monkeypatch, tmp_path, capsys):
     """main() over a listing; the checker's stand-in writes its report from the test's own folder, as the real one does."""
     folder = tmp_path / "tests of the build"
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
     folder.mkdir()
 
     def go(tests, *arguments):

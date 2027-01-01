@@ -29,6 +29,9 @@ from xml.etree import ElementTree
 
 import artifacts
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools import gpu_session  # noqa: E402
+
 TESTS = Path(__file__).resolve().parents[2] / "tests"
 FAMILIES = ("qwen3_5", "qwen4", "inkling2", "mistral5", "muse_glimmer")
 # The entry that stands for whichever artifact the Qwen4 tests run on (--qwen4-artifact).
@@ -483,7 +486,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.out is None:
         parser.error("--out is needed to run tests")
-    return run(args.build.resolve(), plans, args.out.resolve())
+    with gpu_session.session():
+        return run(args.build.resolve(), plans, args.out.resolve())
 
 
 if __name__ == "__main__":

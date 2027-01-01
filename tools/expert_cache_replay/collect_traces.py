@@ -39,6 +39,7 @@ import sys
 import time
 from pathlib import Path
 
+from tools import gpu_session
 from . import calibrated_order as co
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -278,8 +279,9 @@ def main(argv=None):
         tasks.extend(agent_tasks(args.agent_plan, args.max_new))
     args.out.mkdir(parents=True, exist_ok=True)
     print(f'{len(tasks)} tasks per arm: ' + ', '.join(sorted({d for _, d, _ in tasks})), flush=True)
-    for arm in arms:
-        run_arm(args, arm, flags[arm], tasks)
+    with gpu_session.session():
+        for arm in arms:
+            run_arm(args, arm, flags[arm], tasks)
     return 0
 
 

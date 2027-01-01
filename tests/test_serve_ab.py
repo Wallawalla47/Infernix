@@ -1,8 +1,8 @@
 """Tests of bench/serve_ab.py, the served A/B comparison.
 
 CPU only: the servers are a small Python HTTP server written here, and the CPU and GPU readings are
-scripted. Nothing starts infernix-serve, runs nvidia-smi or depends on the machine's load. The server
-lifecycle is Windows only (taskkill), so the tests that start servers are too.
+scripted. Nothing starts infernix-serve, runs nvidia-smi or depends on the machine's load. The fake
+server handles the Windows runner's Ctrl+Break so the tests can check shutdown.
 """
 from __future__ import annotations
 
@@ -22,10 +22,10 @@ sys.path.insert(0, str(ROOT / "bench"))
 
 import serve_ab  # noqa: E402
 
-windows = pytest.mark.skipif(sys.platform != "win32", reason="the server lifecycle uses taskkill")
+windows = pytest.mark.skipif(sys.platform != "win32", reason="the fake server uses Windows Ctrl+Break")
 
 FAKE_SERVER = r'''
-import json, sys, threading
+import json, signal, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 flags = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -79,7 +79,13 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(("data: %s\n\ndata: [DONE]\n\n" % json.dumps({"id": name})).encode())
 
 
-ThreadingHTTPServer((flags["--host"], int(flags["--port"])), Handler).serve_forever()
+def stop(*args):
+    print("orderly stop", flush=True)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGBREAK, stop)
+ThreadingHTTPServer((flags["--host"], int(flags["--port"])), Handler).serve_forever(poll_interval=0.02)
 '''
 
 
@@ -115,6 +121,7 @@ def fast_time():
 
 @pytest.fixture
 def rig(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
     monkeypatch.setattr(serve_ab.runner, "time", fast_time())
     monkeypatch.setattr(serve_ab.runner, "wait_ram_released", lambda: None)
     # Windows takes a full second to give up on a closed port; the test's port is a free one.
@@ -174,6 +181,8 @@ def test_a_slower_build_is_resolved_from_the_server_logs(rig):
     report = (out / "report.md").read_text(encoding="utf-8")
     assert serve_ab.VERDICT_RULE in report and "15801" in report
     assert (out / "1-A" / "request_log.jsonl").exists() and (out / "1-A" / "serve.log").exists()
+    for run in records(out):
+        assert "orderly stop" in (out / run["dir"] / "serve.log").read_text(encoding="utf-8")
 
 
 @windows

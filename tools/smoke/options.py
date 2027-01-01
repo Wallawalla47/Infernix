@@ -26,6 +26,9 @@ from pathlib import Path
 
 import artifacts
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools import gpu_session  # noqa: E402
+
 PROMPT = "Count from 1 to 60 in figures, separated by commas. Write nothing else."
 WANTED = ",".join(str(i) for i in range(1, 61))
 ROW_SECONDS = 420
@@ -356,7 +359,10 @@ def main(argv: list[str] | None = None) -> int:
         if exe is not None and not exe.is_file():
             print(f"no such engine: {exe}", file=sys.stderr)
             return 2
-    return run(rows, entries, args)
+    if args.lock and args.lock.resolve() == gpu_session.lock_path():
+        args.lock = None  # already held across the entire sweep
+    with gpu_session.session():
+        return run(rows, entries, args)
 
 
 if __name__ == "__main__":

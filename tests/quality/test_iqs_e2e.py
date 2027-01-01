@@ -194,8 +194,8 @@ def test_a_server_that_survives_the_timeout_is_killed_and_reaped(tmp_path, monke
         def poll(self):
             return None
 
-        def terminate(self):
-            events.append("terminate")
+        def send_signal(self, sig):
+            events.append(sig)
 
         def kill(self):
             events.append("kill")
@@ -210,7 +210,10 @@ def test_a_server_that_survives_the_timeout_is_killed_and_reaped(tmp_path, monke
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b'{"data": [{"id": "m"}]}'))
     with iqs_e2e.server("exe", "art", [], tmp_path / "log"):
         pass
-    assert events == ["terminate", "wait 120", "kill", "wait 60"]
+    import signal
+    import sys
+    expected = signal.CTRL_BREAK_EVENT if sys.platform == "win32" else signal.SIGTERM
+    assert events == [expected, "wait 120", "kill", "wait 60"]
 
     class Unkillable(Process):
         def wait(self, timeout=None):

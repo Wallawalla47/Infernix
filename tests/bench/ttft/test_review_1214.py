@@ -79,6 +79,7 @@ def _run_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, artifact: dict | None, returncode: int,
 ) -> tuple[int, dict]:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
     (tmp_path / "serve").touch()
     (tmp_path / "custom.ninfer").touch()
     monkeypatch.setattr(campaign, "_stage_weights",

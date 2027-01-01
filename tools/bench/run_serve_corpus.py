@@ -25,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools import gpu_session, serve_process  # noqa: E402
 from tools.bench.artifact_parts import declared_parts  # noqa: E402
 
 MANIFEST_PATH = REPO_ROOT / "examples/cli/manifest.json"
@@ -215,7 +216,7 @@ class RunningServer:
 
     def __enter__(self) -> "RunningServer":
         initial_offset = self.log_path.stat().st_size if self.log_path.exists() else 0
-        self.process = subprocess.Popen(self.command, cwd=REPO_ROOT)
+        self.process = serve_process.start(self.command, cwd=REPO_ROOT)
         self.tail = ServerLogTail(self.log_path, self.process, initial_offset)
         return self
 
@@ -223,14 +224,8 @@ class RunningServer:
         self.stop()
 
     def stop(self) -> None:
-        if self.process is None or self.process.poll() is not None:
-            return
-        self.process.terminate()
-        try:
-            self.process.wait(timeout=15.0)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+        if self.process is not None:
+            serve_process.stop(self.process, timeout=15)
 
     def wait_until_ready(self) -> dict[str, Any]:
         if self.process is None or self.tail is None:
@@ -1480,7 +1475,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     measured_with = {
         target: {"serve": serve_identity, "artifact_files": artifact_identity(path)} for target, path in artifacts
     }
-    with campaign_lock(output_dir):
+    with campaign_lock(output_dir), gpu_session.session():
         records = load_existing_records(run_path, expected_specs, measured_with)
         print(f"resume state: {len(records)}/{total} formal request(s) complete", flush=True)
         end_open_line(run_path)

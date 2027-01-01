@@ -300,6 +300,7 @@ def test_windows_command_line_splitting_round_trips_list2cmdline():
 
 
 def test_nano_collection_preserves_tasks_and_respects_mandatory_reasoning(monkeypatch, tmp_path):
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
     calls = []
     monkeypatch.setattr(ct, 'run_arm', lambda args, arm, flags, tasks: calls.append((arm, flags, tasks)))
     argv = ['--mistral5', '--artifact', 'nano', '--serve', 'server', '--max-new', '256', '--out', str(tmp_path)]

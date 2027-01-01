@@ -21,6 +21,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import gpu_session  # noqa: E402
+
 # Entries that do not work under the checker, tried on 27 December 2026 (none of them named an access outside a buffer):
 UNSUITED = {
     "infernix_device_test": "spins for ever",
@@ -42,6 +45,8 @@ def entries(build: Path, config: str, match: str, skip: str) -> tuple[list[dict]
                             capture_output=True, text=True, encoding="utf-8", check=True)
     found, unbuilt = [], []
     for test in json.loads(listed.stdout)["tests"]:
+        if test["name"] == "infernix_gpu_session":  # the runner owns the whole pass
+            continue
         if not re.search(match, test["name"]) or (skip and re.search(skip, test["name"])):
             continue
         if "command" not in test:
@@ -85,6 +90,11 @@ def main() -> int:
         parser.error("compute-sanitizer is not on PATH (it comes with the CUDA toolkit)")
     out = (args.out or args.build / "op_memcheck").resolve() # each program runs in a folder of its own
     out.mkdir(parents=True, exist_ok=True)
+    with gpu_session.session():
+        return run_tests(tests, sanitizer, out, unbuilt)
+
+
+def run_tests(tests, sanitizer, out, unbuilt):
     bad = []
     for test in tests:
         report = out / f"{test['name']}.txt"

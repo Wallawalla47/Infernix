@@ -18,6 +18,17 @@ infernix_finish_real_families()
 include(${PROJECT_SOURCE_DIR}/tools/flash_next_probe/probes.cmake)
 include(${PROJECT_SOURCE_DIR}/tools/kernel_routes/kernel_routes.cmake)
 
+# One reservation for this CTest invocation, not one per executable. Use the
+# base interpreter: on Windows a venv's redirector would be the fixture's
+# parent instead of CTest. The fixture needs only the standard library.
+execute_process(COMMAND "${Python3_EXECUTABLE}" -S -c "import sys; print(sys._base_executable)"
+  OUTPUT_VARIABLE session_python OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/GpuSession.cmake")
+add_test(NAME infernix_gpu_session
+  COMMAND "${session_python}" -S "${PROJECT_SOURCE_DIR}/tools/gpu_session.py" --ctest)
+set_tests_properties(infernix_gpu_session PROPERTIES
+  FIXTURES_SETUP infernix_gpu LABELS gpu TIMEOUT 86400)
+
 # Suite-wide scheduling rules, applied after every registration so new entries follow them:
 # - an entry that loads a real artifact (name contains "_real") holds most of the device and its
 #   pinned host memory, so it runs alone (RUN_SERIAL), labelled "gpu;real" (`ctest -LE real`
@@ -49,6 +60,9 @@ foreach(test_name IN LISTS infernix_registered_tests)
   endif()
   if("cpu" IN_LIST test_labels AND "gpu" IN_LIST test_labels)
     message(FATAL_ERROR "${test_name}: labelled both cpu and gpu")
+  endif()
+  if("gpu" IN_LIST test_labels AND NOT test_name STREQUAL "infernix_gpu_session")
+    set_property(TEST ${test_name} APPEND PROPERTY FIXTURES_REQUIRED infernix_gpu)
   endif()
   get_test_property(${test_name} TIMEOUT test_timeout)
   if(NOT test_timeout)

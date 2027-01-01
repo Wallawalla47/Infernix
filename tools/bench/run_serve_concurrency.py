@@ -26,6 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools import gpu_session  # noqa: E402
 from tools.bench import run_serve_corpus as corpus  # noqa: E402
 
 
@@ -647,8 +648,7 @@ def wait_for_final_throughput(
     """Waits until the throughput records account for every completed request's decode tokens.
 
     The last stats interval of a point is written at the next interval tick after its final
-    request completes. A server stopped by a signal flushes it on shutdown, but on Windows
-    `terminate()` ends the process at once, so the point waits for that tick instead. A log that
+    request completes. Wait for that full interval before stopping the server. A log that
     never catches up is left to analyze_point's consistency check."""
     deadline = time.monotonic() + 5.0 * STATS_INTERVAL_MS / 1000.0 + 2.0
     while time.monotonic() < deadline:
@@ -1303,8 +1303,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     reports: list[dict[str, Any]] = []
-    for point in points:
-        reports.append(run_point(serve, point, fixtures, output_dir, args))
+    with gpu_session.session():
+        for point in points:
+            reports.append(run_point(serve, point, fixtures, output_dir, args))
 
     add_speedups(reports)
     write_summaries(reports, output_dir)

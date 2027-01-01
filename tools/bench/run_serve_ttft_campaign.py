@@ -23,6 +23,7 @@ from typing import Any, Sequence
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from tools import gpu_session, serve_process
 from tools.bench.artifact_parts import declared_parts
 from tools.bench.ttft.cases import CASES, CaseDefinition
 from tools.bench.ttft.diagnostics import attach_generation_diagnostics
@@ -333,7 +334,7 @@ class RunningServe:
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self._log = self.log_path.open("wb")
         try:
-            self.process = subprocess.Popen(
+            self.process = serve_process.start(
                 self.command,
                 cwd=REPO_ROOT,
                 stdout=self._log,
@@ -396,14 +397,8 @@ class RunningServe:
             time.sleep(0.1)
 
     def stop(self) -> None:
-        process = self.process
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=15.0)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        if self.process is not None:
+            serve_process.stop(self.process, timeout=15)
         if self._log is not None:
             self._log.close()
             self._log = None
@@ -654,6 +649,11 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(argv)
+    with gpu_session.session():
+        return run_campaign(args)
+
+
+def run_campaign(args: argparse.Namespace) -> int:
     for required in (args.serve, args.artifact, RUNNER):
         if not required.is_file():
             raise SystemExit(f"required campaign input is missing: {required}")

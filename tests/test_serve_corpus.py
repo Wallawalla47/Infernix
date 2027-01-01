@@ -511,6 +511,7 @@ def test_an_output_directory_is_continued_only_by_the_build_and_artifact_that_fi
                                                                                        capsys) -> None:
     """IC-D27: a finished directory printed "block complete" for a new build and rewrote the summary from the old
     build's rows."""
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
     spec, payload, response, event, _ = result_fixture(tmp_path)
     serve, artifact = tmp_path / "infernix-serve.exe", tmp_path / "m.infernix"
     serve.write_bytes(b"build one")

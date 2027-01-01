@@ -23,6 +23,7 @@ import math
 from pathlib import Path
 import time
 
+from tools import gpu_session
 from tools.bench.run_serve_ttft_campaign import HOST, PORT, REPO_ROOT, RunningServe, _server_command
 
 
@@ -249,6 +250,11 @@ def main():
         parser.error("the confidence cut requires unscreened proposals")
     if args.spec_min_p is not None and not 0 <= args.spec_min_p <= 1:
         parser.error("--spec-min-p must be between 0 and 1")
+    with gpu_session.session():
+        return run_campaign(args, parser)
+
+
+def run_campaign(args, parser):
     folder = args.out.resolve()
     folder.mkdir(parents=True)
     if args.sampled_abba:

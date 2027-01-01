@@ -17,11 +17,12 @@ requests.json: {"requests": [{"label": "x", "group": "w", "body": {...}}],
                 "warmup": {...}}
 Paths in arms.json are best absolute: each server runs in its start's own directory.
 
-The server lifecycle (launch, readiness, kill and wait for the exit, GPU idle, host RAM settled,
+The server lifecycle (launch, readiness, orderly shutdown, GPU idle, host RAM settled,
 expert state reset) is bench/agentic_ab/runner.py's.
 """
 import argparse
 import collections
+import contextlib
 import hashlib
 import http.client
 import json
@@ -39,6 +40,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "age
 
 import analyze  # noqa: E402
 import runner  # noqa: E402
+from tools import gpu_session  # noqa: E402
 
 ARMS = ("A", "B", "C")
 MIN_BLOCKS = analyze.BOOTSTRAP_MIN_BLOCKS
@@ -657,7 +659,8 @@ class Locks:
     """Lock files taken all or none, created exclusively; only our own are removed."""
 
     def __init__(self, paths):
-        self.paths = paths
+        self.paths = [p for p in paths if os.path.realpath(p) != str(gpu_session.lock_path())]
+        self.gpu = contextlib.ExitStack()
         self.text = "owner=serve_ab pid=%d token=%08x" % (os.getpid(), random.getrandbits(32))
 
     def acquire(self, wait_seconds):
@@ -666,7 +669,12 @@ class Locks:
         while True:
             busy = self._try()
             if busy is None:
-                return
+                try:
+                    self.gpu.enter_context(gpu_session.session(timeout=0))
+                    return
+                except TimeoutError:
+                    self.release()
+                    busy = gpu_session.lock_path()
             if deadline is not None and time.monotonic() >= deadline:
                 raise SystemExit("lock is held: %s" % busy)
             time.sleep(LOCK_POLL_S)
@@ -682,6 +690,7 @@ class Locks:
         return None
 
     def release(self):
+        self.gpu.close()
         for path in self.paths:
             try:
                 with open(path, encoding="utf-8", errors="replace") as f:

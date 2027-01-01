@@ -6,12 +6,18 @@ import argparse
 import json
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tools import gpu_session, serve_process
 
 
 class TestFailure(RuntimeError):
@@ -298,7 +304,7 @@ def main() -> None:
 
     port = args.port or free_port()
     base_url = f"http://127.0.0.1:{port}"
-    with tempfile.TemporaryDirectory(prefix=f"infernix-{args.backend}-thinking-") as temporary:
+    with gpu_session.session(), tempfile.TemporaryDirectory(prefix=f"infernix-{args.backend}-thinking-") as temporary:
         temporary_path = Path(temporary)
         request_log = temporary_path / "requests.jsonl"
         server_log = temporary_path / "server.log"
@@ -331,7 +337,7 @@ def main() -> None:
             "--greedy",
         ]
         with server_log.open("w", encoding="utf-8") as output:
-            process = subprocess.Popen(
+            process = serve_process.start(
                 command,
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -347,13 +353,7 @@ def main() -> None:
                 detail = "\n".join(tail)
                 raise SystemExit(f"{error}\n\nlast server log lines:\n{detail}") from error
             finally:
-                if process.poll() is None:
-                    process.terminate()
-                    try:
-                        process.wait(timeout=15)
-                    except subprocess.TimeoutExpired:
-                        process.kill()
-                        process.wait(timeout=15)
+                serve_process.stop(process, timeout=15)
 
 
 if __name__ == "__main__":

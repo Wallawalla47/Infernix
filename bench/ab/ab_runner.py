@@ -32,6 +32,9 @@ import ab_workloads
 
 # Outputs (report, arm logs, done marker) are written next to this script.
 AB_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(os.path.dirname(AB_DIR)))
+from tools import gpu_session, serve_process  # noqa: E402
+
 # Paths come from AB_* environment variables (see README.md):
 #   AB_DEPLOY (required: the deploy directory the servers run in), AB_MODEL, AB_CONTROL_EXE,
 #   AB_TREATMENT_EXE, AB_PRODUCTION_BAT, AB_HOST, AB_PORT
@@ -52,7 +55,6 @@ PRODUCTION_BAT = os.environ.get(
 REPORT = os.path.join(AB_DIR, "ab_report.md")
 DONE = os.path.join(AB_DIR, "AB_DONE.txt")
 RUNNER_LOG = os.path.join(AB_DIR, "runner.log")
-CREATE_NEW_PROCESS_GROUP = 0x00000200
 
 HOST = os.environ.get("AB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AB_PORT", "8080"))
@@ -187,8 +189,7 @@ def start_serve(exe, flags, log_path, serve_log):
     args = build_args(exe, flags, log_path)
     log("LAUNCH: " + " ".join(args) + "   [serve stdout/stderr -> " + os.path.basename(serve_log) + "]")
     sf = open(serve_log, "w", encoding="utf-8")
-    proc = subprocess.Popen(args, cwd=DEPLOY, stdout=sf, stderr=subprocess.STDOUT,
-                            creationflags=CREATE_NEW_PROCESS_GROUP)
+    proc = serve_process.start(args, cwd=DEPLOY, stdout=sf, stderr=subprocess.STDOUT)
     try:
         time.sleep(3)
         deadline = time.time() + 420
@@ -217,27 +218,15 @@ def start_serve(exe, flags, log_path, serve_log):
     except Exception:
         # Never leave a half-started serve holding :8080 or the GPU (a later probe or arm
         # would otherwise deadlock on port binding).
-        if proc.poll() is None:
-            log("killing un-started serve (pid %s)" % proc.pid)
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           capture_output=True, cwd=DEPLOY)
-            try:
-                proc.wait(timeout=30)
-            except Exception:
-                proc.kill()
+        serve_process.stop(proc, timeout=30)
         raise
     finally:
         sf.close()
 
 
 def stop_serve(proc):
-    log("stopping serve (pid %s) via taskkill /T /F" % proc.pid)
-    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                   capture_output=True, cwd=DEPLOY)
-    try:
-        proc.wait(timeout=90)
-    except Exception:
-        proc.kill()
+    log("stopping serve (pid %s)" % proc.pid)
+    serve_process.stop(proc)
     wait_gpu_idle()  # let the GPU release its memory before the next arm / production loads
 
 
@@ -734,6 +723,11 @@ def main():
         log("DRY RUN: treatment flags -> %d flags" % len(treat_flags))
         return
 
+    with gpu_session.session():
+        run_comparison(ctrl_flags, treat_flags, groups, dropped)
+
+
+def run_comparison(ctrl_flags, treat_flags, groups, dropped):
     # Production was just closed; make sure its GPU memory is fully released before loading the
     # control model (otherwise the control serve can OOM on a GPU still holding the old model).
     failure = None

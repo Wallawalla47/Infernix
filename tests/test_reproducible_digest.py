@@ -13,6 +13,11 @@ from tools.artifact.schema import ResourceSpec, encode_directory, plan_objects
 from tools.artifact.writer import ArtifactWriter
 
 
+@pytest.fixture(autouse=True)
+def mock_gpu(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
+
+
 def write_log(path, records):
     path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
 

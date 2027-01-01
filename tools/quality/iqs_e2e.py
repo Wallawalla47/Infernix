@@ -41,6 +41,11 @@ from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from tools import gpu_session, serve_process
+
 ROOT = Path(__file__).resolve().parents[2]
 TASKS = ROOT / "eval" / "corpora" / "iqs-1" / "tasks"
 
@@ -70,7 +75,7 @@ def server(exe: str, artifact: str, extra: list[str], log: Path, concurrency: in
     args = [exe, artifact, "--port", str(port), "--max-concurrency", str(concurrency), "--log-level", "warning"] + extra
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("ab") as out:
-        proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT)
+        proc = serve_process.start(args, stdout=out, stderr=subprocess.STDOUT)
         try:
             base = f"http://127.0.0.1:{port}"
             deadline = time.time() + startup_s
@@ -87,15 +92,7 @@ def server(exe: str, artifact: str, extra: list[str], log: Path, concurrency: in
                     time.sleep(2)
             yield Client(base, model)
         finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=120)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=60)  # reaped before the next arm starts its server on the same GPU
-                except subprocess.TimeoutExpired:
-                    raise RuntimeError(f"infernix-serve (pid {proc.pid}) did not exit after being killed") from None
+            serve_process.stop(proc, timeout=120)
 
 
 class Client:
@@ -692,7 +689,11 @@ def main(argv: list[str] | None = None) -> int:
     args.log = args.log or args.out.with_suffix(".serve.log")
     started = time.time()
     try:
-        result = CHECKS[args.check](args)
+        if args.check == "sensitivity":
+            result = CHECKS[args.check](args)
+        else:
+            with gpu_session.session():
+                result = CHECKS[args.check](args)
     except Exception as error:  # a failed run is a failed check, recorded with its cause
         result = {"passed": False, "detail": f"{type(error).__name__}: {error}"}
     result["check"] = args.check
