@@ -804,7 +804,7 @@ def build_model(
     if "dflash2" in selected:
         records["dflash2"] = {"config": dflash2_config(drafter.config, config), "target": "text"}
     refs, resources, count, special = load_resources(
-        base.root,
+        base.root, pipeline="qwen4",
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
         video_processor_class=video_processor_class(config),
@@ -930,7 +930,7 @@ def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -
     config = dflash2_config(draft.config, target)
     config["target_config"] = {key: target[key] for key in DFLASH2_TARGET_FIELDS}
     _, _, count, special = load_resources(
-        base.root, vocab_size=target["vocab_size"], overrides=qwen4_resource_overrides(base.root, None)
+        base.root, pipeline="qwen4", vocab_size=target["vocab_size"], overrides=qwen4_resource_overrides(base.root, None)
     )
     if config["dflash_config"]["selector_top_k"] > count:
         raise ValueError("DFlash2 selector_top_k exceeds public token domain")

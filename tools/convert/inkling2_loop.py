@@ -320,7 +320,7 @@ def build_dflash2_companion(base: SafetensorsSource, draft: SafetensorsSource) -
 
     target = dflash2_target(base.config)
     config = dflash2_config(draft.config, target)
-    _, _, count, special = load_resources(base.root, vocab_size=target["vocab_size"], qwen_normalizers=False)
+    _, _, count, special = load_resources(base.root, vocab_size=target["vocab_size"], pipeline="inkling2_loop")
     if count != target["vocab_size"]:
         raise ValueError(f"the tokenizer's {count} public tokens differ from the model's {target['vocab_size']} rows")
     if config["dflash_config"]["selector_top_k"] > count:
@@ -934,7 +934,7 @@ def build_model(
     if "vision" in selected:
         records["vision"] = {"config": vision_config(base.config, config), "target": "text"}
     refs, resources, count, special = load_resources(
-        base.root, vocab_size=config["vocab_size"], overrides=resource_overrides, qwen_normalizers=False,
+        base.root, vocab_size=config["vocab_size"], overrides=resource_overrides, pipeline="inkling2_loop",
         required_stop_token="<|content_model_end_sampling|>",
     )
     if count != config["vocab_size"]:

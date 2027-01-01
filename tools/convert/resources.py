@@ -91,6 +91,8 @@ def validate_sampling(value: dict, path: Path) -> None:
 # src/models/qwen3_5/frontend/tokenizer.cpp: the runtime tokenizer validates
 # tokenizer.json's Split pattern for exact equality and rejects any artifact whose
 # pattern differs.
+INKLING_SPLIT_PATTERN = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+
 STD_QWEN_SPLIT_PATTERN = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
     r"|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -346,13 +348,12 @@ def load_resources(
     vocab_size: int,
     vision_config: Mapping[str, int] | None = None,
     overrides: Mapping[str, str | Path] | None = None,
-    qwen_normalizers: bool = True,
+    pipeline: str = "qwen",
     required_stop_token: str | None = None,
     video_processor_class: str | None = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, bytes], int, tuple[int, ...]]:
-    """The selected resources' bytes, the public token count and the special token ids. ``qwen_normalizers``
-    rewrites Qwen tokenizer resources to the forms the Qwen frontend requires; other families (Inkling2Loop) keep
-    their resources byte for byte. ``required_stop_token``: a token the generation config must stop at (Inkling's
+    """The selected resources' bytes, the public token count and the special token ids. Qwen and Qwen4 normalize split metadata.
+    Other families keep their resources byte for byte. ``required_stop_token``: a token the generation config must stop at (Inkling's
     end-of-sampling control). ``video_processor_class``: the processor_class the video preprocessor config must
     name (the Qwen4 family's, which selects the frame wrapper in the frontend: ``qwen4.video_processor_class``)."""
     overrides = {} if overrides is None else dict(overrides)
@@ -412,10 +413,12 @@ def load_resources(
             payloads[object_id] = data
     tokenizer_json = parsed["tokenizer.json"]
     tokenizer_config = parsed["tokenizer_config.json"]
-    if qwen_normalizers:
+    if pipeline not in ("qwen", "qwen4", "inkling2_loop"):
+        raise ValueError(f"unknown tokenizer pipeline {pipeline}")
+    if pipeline != "inkling2_loop":
         _apply_qwen_normalizers(tokenizer_json, tokenizer_config, payloads)
     _validate_structures(tokenizer_json, tokenizer_config)
-    _validate_pipeline_options(tokenizer_json)
+    _validate_pipeline_options(tokenizer_json, pipeline)
     _validate_added_tokens(tokenizer_json, tokenizer_config)
     _validate_merges(tokenizer_json)
     count, special = token_domain(tokenizer_json, tokenizer_config, vocab_size)
@@ -469,9 +472,33 @@ def _validate_structures(tokenizer: dict, config: dict) -> None:
         raise ValueError("tokenizer_config.json added_tokens_decoder must be an object (write {} for none)")
 
 
-def _validate_pipeline_options(tokenizer: dict) -> None:
-    """The pipeline options src/text/tokenizer.cpp validate_pipeline refuses when stated, whatever the architecture."""
+def _validate_pipeline_options(tokenizer: dict, pipeline: str) -> None:
+    """Match native validate_pipeline after supported source metadata rewrites."""
+    def typed(part, name):
+        return isinstance(part, dict) and part.get("type") == name
+
+    qwen = pipeline == "qwen"
+    if "normalizer" in tokenizer:
+        norm = tokenizer["normalizer"]
+        if not (typed(norm, "NFC") if qwen else norm is None):
+            raise ValueError(f"tokenizer.json normalizer is not supported by {pipeline}")
+    if "pre_tokenizer" in tokenizer:
+        pre = tokenizer["pre_tokenizer"]
+        parts = pre.get("pretokenizers") if typed(pre, "Sequence") else None
+        if not isinstance(parts, list) or len(parts) != 2:
+            raise ValueError("tokenizer.json pre_tokenizer must be Sequence(Split, ByteLevel)")
+        split, byte = parts
+        pattern = INKLING_SPLIT_PATTERN if pipeline == "inkling2_loop" else STD_QWEN_SPLIT_PATTERN
+        if (not typed(split, "Split") or not isinstance(split.get("pattern"), dict)
+                or split["pattern"].get("Regex") != pattern or split.get("behavior") != "Isolated"
+                or split.get("invert", False) is not False):
+            raise ValueError(f"tokenizer.json pre_tokenizer.Split is not supported by {pipeline}")
+        if (not typed(byte, "ByteLevel") or byte.get("add_prefix_space") is not False
+                or byte.get("use_regex") is not False):
+            raise ValueError("tokenizer.json pre_tokenizer.ByteLevel requires add_prefix_space=false and use_regex=false")
     model = tokenizer["model"]
+    if model.get("ignore_merges", not qwen) is not (not qwen):
+        raise ValueError(f"tokenizer.json model.ignore_merges is not supported by {pipeline}")
     if model.get("byte_fallback", False) is not False:
         raise ValueError("tokenizer.json model.byte_fallback is not supported")
     dropout = model.get("dropout")

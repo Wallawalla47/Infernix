@@ -24,8 +24,8 @@ LOCAL = [0, 1, 2, 4]
 CORE = (2, 4)
 NVFP4_LAYERS = range(4)  # layers 4 and 5 are MXFP8
 DRAFT_LAYERS, DRAFT_INTER, MARKOV = 2, 96, 8
-# A two-part Split pattern: the Qwen normalizer would rewrite it; Inkling must keep it.
-SPLIT = r"[^\r\n\p{L}\p{N}]?\p{L}+|\s+"
+# Exact native split pattern. The Qwen normalizer would rewrite it, Inkling must keep it.
+SPLIT = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
 
 
 def _config() -> dict:

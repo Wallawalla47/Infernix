@@ -348,7 +348,7 @@ def test_absent_merges_and_added_tokens_become_the_empty_arrays_the_loader_requi
     assert stored["model"]["merges"] == [] and stored["added_tokens"] == []
     _write_text_resources(tmp_path, {"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}}}, {})
     with pytest.raises(ValueError, match="merges must be an array"):
-        load_resources(tmp_path, vocab_size=2, qwen_normalizers=False)
+        load_resources(tmp_path, vocab_size=2, pipeline="inkling2_loop")
 
 
 @pytest.mark.parametrize("config, tokenizer_extra, message", [
@@ -391,10 +391,10 @@ def test_a_required_stop_token_must_be_among_the_stop_ids(tmp_path):
     for eos, accepted in ((2, True), ([0, 2], True), (0, False)):
         (tmp_path / "generation_config.json").write_text(json.dumps({"eos_token_id": eos}))
         if accepted:
-            load_resources(tmp_path, vocab_size=4, qwen_normalizers=False, required_stop_token="<end>")
+            load_resources(tmp_path, vocab_size=4, pipeline="inkling2_loop", required_stop_token="<end>")
         else:
             with pytest.raises(ValueError, match="must include <end>"):
-                load_resources(tmp_path, vocab_size=4, qwen_normalizers=False, required_stop_token="<end>")
+                load_resources(tmp_path, vocab_size=4, pipeline="inkling2_loop", required_stop_token="<end>")
 
 
 def test_nonfinite_json_constants_and_repeated_sampling_members_are_refused(tmp_path):
@@ -463,3 +463,37 @@ def test_qwen4_requires_the_video_processor_class_the_frontend_binds_its_wrapper
             with pytest.raises(ValueError, match="processor_class must be"):
                 load_resources(tmp_path, **kwargs)
         load_resources(tmp_path, vocab_size=2, vision_config=vision)  # another family does not name one
+
+
+@pytest.mark.parametrize("pipeline", ["qwen", "qwen4", "inkling2_loop"])
+def test_explicit_pipeline(tmp_path, pipeline):
+    from tools.convert.resources import INKLING_SPLIT_PATTERN
+
+    pattern = INKLING_SPLIT_PATTERN if pipeline == "inkling2_loop" else STD_QWEN_SPLIT_PATTERN
+    split = {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated"}
+    byte = {"type": "ByteLevel", "add_prefix_space": False, "use_regex": False}
+    pre = {"type": "Sequence", "pretokenizers": [split, byte]}
+    model = {"type": "BPE", "vocab": {"a": 0}, "ignore_merges": pipeline != "qwen"}
+    model["merges"] = []
+    tok = {"added_tokens": [], "normalizer": {"type": "NFC"} if pipeline == "qwen" else None,
+           "pre_tokenizer": pre, "model": model}
+
+    def check():
+        _write_text_resources(tmp_path, tok, {"added_tokens_decoder": {}})
+        load_resources(tmp_path, vocab_size=4, pipeline=pipeline)
+
+    check()
+    cases = [(tok, "normalizer", {"type": "NFKC"}), (tok, "pre_tokenizer", byte),
+             (tok, "normalizer", None if pipeline == "qwen" else {"type": "NFC"}),
+             (model, "ignore_merges", pipeline == "qwen"),
+             (byte, "add_prefix_space", True), (byte, "use_regex", True)]
+    if pipeline == "inkling2_loop":
+        cases += [(split, "behavior", "Removed"), (split, "invert", True),
+                  (split, "pattern", {"Regex": STD_QWEN_SPLIT_PATTERN})]
+    for obj, key, value in cases:
+        saved = obj.copy()
+        obj[key] = value
+        with pytest.raises(ValueError, match="normalizer|pre_tokenizer|ignore_merges"):
+            check()
+        obj.clear()
+        obj.update(saved)

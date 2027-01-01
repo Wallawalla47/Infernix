@@ -473,7 +473,7 @@ def build_model(
     if "mtp" in selected:
         records["mtp"] = {"config": {"architectures": ["Qwen4ExpMTP"]}, "target": "text"}
     refs, resources, count, special = load_resources(
-        base.root,
+        base.root, pipeline="qwen4",
         vocab_size=config["vocab_size"],
         vision_config=records["vision"]["config"] if "vision" in selected else None,
         video_processor_class=qwen4.video_processor_class(config),
