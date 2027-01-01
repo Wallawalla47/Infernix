@@ -154,7 +154,7 @@ def compressed_matrix_source(
 
     def read(begin: int, end: int) -> torch.Tensor:
         if begin == end:
-            return torch.empty(0, dtype=torch.float32)
+            return torch.empty(0, dtype=torch.float32 if format == "fp8_e4m3fn_row_bf16" else torch.float64)
         first, last = begin // k, (end + k - 1) // k
         words = encoded(first, last)
         if format == "fp8_e4m3fn_row_bf16":
@@ -168,44 +168,17 @@ def compressed_matrix_source(
                 words.codes.view(torch.float8_e4m3fn).double()
                 * words.scales.double()[:, None]
             )
-        elif format == "nvfp4_mul":
-            codes = torch.stack((words.codes & 15, words.codes >> 4), dim=-1).reshape(last - first, k)
-            values = (
-                _E2M1_F64[codes.long()]
-                * words.scales.view(torch.float8_e4m3fn).double().repeat_interleave(16, dim=1)
-                * float(struct.unpack("<f", words.weight_multiplier)[0])
-            )
         else:
-            codes = torch.stack((words.codes & 15, words.codes >> 4), dim=-1).reshape(
-                last - first, k
-            )
-            values_table = torch.tensor(
-                [
-                    0.0,
-                    0.5,
-                    1.0,
-                    1.5,
-                    2.0,
-                    3.0,
-                    4.0,
-                    6.0,
-                    -0.0,
-                    -0.5,
-                    -1.0,
-                    -1.5,
-                    -2.0,
-                    -3.0,
-                    -4.0,
-                    -6.0,
-                ]
-            )
-            values = values_table[codes.long()]
-            scales = (
-                words.scales.view(torch.float8_e4m3fn)
-                .float()
-                .repeat_interleave(16, dim=1)
-            )
-            values = values * scales / struct.unpack("<f", words.weight_divisor)[0]
+            # Decode a block at a time within the requested rows. E2M1 x E4M3 is exact
+            # in binary64. Keep the quotient wide through the final cast, without an
+            # expanded scale plane or an intermediate FP32 rounding at a BF16 tie.
+            codes = torch.stack((words.codes & 15, words.codes >> 4), dim=-1).reshape(last - first, k // 16, 16)
+            values = _E2M1_F64[codes.long()]
+            values.mul_(words.scales.view(torch.float8_e4m3fn).double().unsqueeze(-1))
+            if format == "nvfp4_mul":
+                values.mul_(struct.unpack("<f", words.weight_multiplier)[0])
+            else:
+                values.div_(struct.unpack("<f", words.weight_divisor)[0])
         return values.reshape(-1)[begin - first * k : end - first * k]
 
     def input_scale() -> bytes:

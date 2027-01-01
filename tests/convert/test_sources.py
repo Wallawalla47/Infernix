@@ -16,6 +16,38 @@ from tools.convert.sources.compressed_tensors import (
 from tools.convert.sources.logical import select_rows
 
 
+def test_nvfp4_divisor_bf16_single_rounding(tmp_path):
+    import struct
+    from fractions import Fraction
+    from safetensors.torch import save_file
+    from tools.convert.methods import bf16_from_float64
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    codes = torch.full((128, 32), 0x91, dtype=torch.uint8)
+    codes[:, 1] = 0x80
+    scales = torch.full((128, 4), 0x3c, dtype=torch.uint8).view(torch.float8_e4m3fn)
+    for bits in (0x401c09c0, 0x401c09c1, 0x401c09c2):
+        divisor = struct.unpack("<f", struct.pack("<I", bits))[0]
+        path = tmp_path / f"{bits}.safetensors"
+        save_file({"p.weight_packed": codes, "p.weight_scale": scales,
+                   "p.weight_global_scale": torch.tensor([divisor], dtype=torch.float32)}, str(path))
+        exact = Fraction(3, 4) / Fraction(divisor)
+        # In this binade the BF16 spacing is 2^-9. Round a rational directly to its nearest grid point.
+        expected = 0x3e80 + round(exact * 512) - 128
+        with SafetensorsSource(path) as source:
+            matrix = compressed_matrix_source(source, "p", (128, 64), "nvfp4")
+            flat = matrix.values(64, 68)
+            assert flat.dtype == torch.float64 and flat[0].item() == float(exact)
+            assert flat.float()[0].item() == struct.unpack("<f", struct.pack("<f", float(exact)))[0]
+            words = bf16_from_float64(flat).view(torch.int16).int() & 0xffff
+            assert words.tolist() == [expected, expected | 0x8000, 0, 0x8000]
+            stored = matrix.read_encoded(0, 128)
+            assert torch.equal(stored.codes, codes) and torch.equal(stored.scales, scales.view(torch.uint8))
+            assert stored.weight_divisor == struct.pack("<I", bits)
+            if bits == 0x401c09c1:
+                assert expected == 0x3e9d and flat.float().bfloat16().view(torch.int16)[0].item() == 0x3e9e
+
+
 def test_nvfp4_source_preserves_words_and_decodes_independently(tmp_path):
     codes = torch.tensor(
         [[0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE]] * 2, dtype=torch.uint8

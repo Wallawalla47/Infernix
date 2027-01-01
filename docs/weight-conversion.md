@@ -414,6 +414,9 @@ positive finite E4M3FN group scale and keeps the one with the least squared reco
 max-magnitude target at the same divisor. Both round codes to nearest with ties to even. They quantize weights only: an `AllowA4` use still needs its activation
 divisor supplied through `recipe.use`, so for an uncalibrated parent use `A16Only`.
 `import_encoded` preserves compatible code and scale words, including NVFP4's matrix weight divisor.
+For value conversion, the NVFP4 reader evaluates the represented E2M1 code times the block
+scale divided by the FP32 divisor in binary64. A BF16 cast rounds once from that value.
+At a rounding boundary this can change converted weights. Encoded imports retain their source words.
 It does not dequantize and requantize them. `cast_direct` rounds exact binary64 source values (an
 MXFP8 or weight-only NVFP4 matrix's) to BF16 once, to nearest even. `cast_exact` converts the same way
 but fails when any stored value differs from its source value, as an FP32 tensor that BF16 cannot hold
