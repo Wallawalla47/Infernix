@@ -134,24 +134,24 @@ of 580 or later; on Linux, build from source
 ([quick start](https://github.com/Wallawalla47/Infernix#quick-start-linux)).
 
 ```bat
-infernix-serve.exe qwen3_8_27b_nvfp4-nvidia.ninfer --host 127.0.0.1 --port 8080 --max-context 240000 --max-concurrency 2 --spec dflash2 --draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15 --ngram-min-match 12 --kv-dtype int8 --preserve-thinking --host-context-mib 52000 --pending-timeout-ms 900000 --prefill-chunk 4096 --kv-capacity auto --vram-headroom-mib 0 --log-colours on --ngram-archive-mib 2048 --ngram-session-mib 256 --ngram-native-sessions --request-log-jsonl log.json --default-thinking-budget 16384 --thinking-budget-message "Considering the limited time available to the user, I must stop thinking now. Time to act:" --tolerant-tool-calls
+infernix-serve.exe qwen3_8_27b_nvfp4-nvidia.ninfer --host 127.0.0.1 --port 8080 --max-context 240000 --max-concurrency 2 --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --host-context-mib 52000 --pending-timeout-ms 900000 --prefill-chunk 4096 --kv-capacity auto --vram-headroom-mib 0 --log-colours on --ngram-archive-mib 2048 --ngram-session-mib 256 --ngram-native-sessions --request-log-jsonl log.json --default-thinking-budget 16384 --thinking-budget-message "Considering the limited time available to the user, I must stop thinking now. Time to act:" --tolerant-tool-calls
 ```
 
-It runs DFlash2 speculative decoding with 7 draft tokens, the indexed proposal head
-(`--lm-head-draft`) and n-gram copy drafting, int8 KV, and the hybrid prefix cache with a
+It runs DFlash2 speculative decoding (`--draft-tokens auto`: a block of 15 drafts verified at the
+width their probabilities favour, 7 in rounds of several requests) and n-gram copy drafting, int8 KV, and the hybrid prefix cache with a
 52,000 MiB tier in system RAM (`--host-context-mib`). `--kv-capacity auto` sizes the KV pool to the
 free VRAM. Lower `--host-context-mib` on a machine with less system RAM, and on a single 32 GB GPU
 stop any other resident model first. Add `--prefix-cache-file PATH` to keep the prefix cache across
 restarts. `infernix-serve.exe --help` lists every option.
 
-**Faster decode with DSpine for long agent and coding sessions (Infernix only):** download Tencent's DSpine drafter, converted for Infernix ([`drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix`](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/tree/main/drafter) in the [QAD-Exact repository](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact), 1.53 GiB; `hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --local-dir .`), and replace the drafting options with `--spec dspine --draft-model drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --draft-tokens auto --ngram-draft-tokens auto` and drop `--lm-head-draft` (Infernix `main` at `e095b683a` or later). On short chats it is 8-10 % slower than DFlash2. Measured on this artifact on an RTX 5090: at one request it decoded 12 % faster than the DFlash2 drafter on code and 7 % on sampled docs; with two to four requests decoding together, 7-9 % faster on code and level on sampled docs ([the drafter's README](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/blob/main/drafter/README.md) has the tables).
+**Faster decode with DSpine for long agent and coding sessions (Infernix only):** download Tencent's DSpine drafter, converted for Infernix ([`drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix`](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/tree/main/drafter) in the [QAD-Exact repository](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact), 1.53 GiB; `hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --local-dir .`), and replace the drafting options with `--spec dspine --draft-model drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --draft-tokens auto --ngram-draft-tokens auto` (Infernix `main` at `e095b683a` or later). On short chats it is 8-10 % slower than DFlash2. Measured on this artifact on an RTX 5090: at one request it decoded 12 % faster than the DFlash2 drafter on code and 7 % on sampled docs; with two to four requests decoding together, 7-9 % faster on code and level on sampled docs ([the drafter's README](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/blob/main/drafter/README.md) has the tables).
 
 **With NInfer:** the artifact also runs on [NInfer](https://github.com/Neroued/ninfer) and on
 [ninfer-custom](https://github.com/Wallawalla47/ninfer-custom) with `ninfer-serve` and the same
-command; drop any option that engine's `ninfer-serve --help` does not list.
+command, but with `--draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15` for the drafting; drop any option that engine's `ninfer-serve --help` does not list.
 
 **Tested** on 2026-10-09 on an RTX 5090 (Windows) with the Infernix `windows-2026.10.09` release:
-the command above (on another port) started with this artifact and served a chat request, a
+the command above (on another port, with `--draft-tokens 7 --lm-head-draft --ngram-draft-tokens 15`) started with this artifact and served a chat request, a
 streamed request, a tool call, and Anthropic Messages and Responses requests.
 
 - **Images and video:** add `--vision`. `--vision-offload on` keeps the vision tower in system RAM
@@ -162,7 +162,7 @@ streamed request, a tool call, and Anthropic Messages and Responses requests.
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-NInferV3/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-NInferV3/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
 Suggested adapter: [PhalaCloud/Qwen3.8-27B-Uncensored-LoRA](https://huggingface.co/PhalaCloud/Qwen3.8-27B-Uncensored-LoRA).
 
@@ -175,7 +175,7 @@ hf download wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-NInferV3 ablation/gate-v1/gate
 hf download PhalaCloud/Qwen3.8-27B-Uncensored-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/Qwen3.8-27B-Uncensored-LoRA
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
 --dynamic-lora adapters/Qwen3.8-27B-Uncensored-LoRA --ablation-gate ablation/gate-v1/gate.safetensors
@@ -382,7 +382,7 @@ depth 1 is the base model exactly. The adapter's authors report gains on reasoni
 (LiveCodeBench v6, AIME, MMLU-Pro) with fewer thinking tokens at `T = 2` and `T = 3`; see their card for those
 results and their method.
 
-It needs an Infernix build from `main` at commit `ec6403088` (2026-12-06) or later; no release has it yet.
+It needs Infernix windows-2026.12.07 or later (`main` at `ec6403088`, 2026-12-06, or later).
 
 ```text
 hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-NInferV3 --include "loop-adapter/*" --local-dir <nvme dir>

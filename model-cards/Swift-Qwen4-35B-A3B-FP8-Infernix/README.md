@@ -65,7 +65,7 @@ DeltaNet and sparse attention) are Swift's own BF16 values, as UkisAI describes 
 | `Swift-Qwen4-35B-A3B-FP8-Infernix-00002-of-00002.infernix` | 8,110,240,000 | its second file, opened from beside the first |
 | `Swift-Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix.conversion.json` | 737,681 | the converter's per-tensor report |
 | `config.json` | | not read by Infernix; lets the Hub count downloads |
-| `ablation/refusal-cut-v1-qwen4-35b-a3b/` | 384,312 | the optional refusal-cut sidecar, one file ([below](#ablation-sidecar)) |
+| `ablation/gate-v1/` | 54,056 | optional: the [gate](ablation/gate-v1/README.md) for a [dynamic LoRA](#dynamic-lora), and its notes |
 | `loop-adapter/` |  | the Looped Qwen4-35B-A3B loop adapter (Jason Titus, MIT), four files ([below](#looping)) |
 | `LICENSE`, `NOTICE` | | the Apache License 2.0; the changes made in this conversion |
 
@@ -142,8 +142,8 @@ infernix-serve.exe Swift-Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix --ng
 ```
 
 Leave out `--lm-head-draft` with it: after long prompts the full head drafts faster. In the launcher, download it on
-**Discover** and choose it on this model's **Configure** page. It needs a build from `main` of 20 December 2026 or later;
-the release windows-2026.12.15 does not have it.
+**Discover** and choose it on this model's **Configure** page. It needs Infernix windows-2026.12.21
+or later.
 
 It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API. The
 [Qwen4-35B-A3B guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md) covers the routes,
@@ -151,9 +151,9 @@ reasoning effort, tools, images and video, experts in RAM, and conversion; every
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix/resolve/main/ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model. In this mode Infernix reads only the detector from the sidecar. The direction cut and its measurements below are a separate option.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
-**Shared gate.** This detector was fitted on another artifact. Select it manually and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected.
+**Shared gate.** This detector was fitted on another artifact. Check its [notes](ablation/gate-v1/README.md), and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected.
 
 Use a PEFT adapter trained for this Swift checkpoint. Put `adapter_config.json` and `adapter_model.safetensors` in `adapters/my-adapter`.
 
@@ -162,13 +162,13 @@ Use a PEFT adapter trained for this Swift checkpoint. Put `adapter_config.json` 
 **CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
 
 ```sh
-hf download wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors --local-dir .
+hf download wallawalla47/Swift-Qwen4-35B-A3B-FP8-Infernix ablation/gate-v1/gate.safetensors --local-dir .
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
---dynamic-lora adapters/my-adapter --ablation-gate ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors
+--dynamic-lora adapters/my-adapter --ablation-gate ablation/gate-v1/gate.safetensors
 ```
 
 ## Checks
@@ -203,26 +203,6 @@ this artifact beyond the checks above, so the base FP8 artifact's
 [drafting figures](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-FP8-Infernix#drafting) do not carry over.
 `--spec auto` takes DFlash2, as on the base model; in the short checks above DFlash2 ran with the proposal head and MTP
 without it, so they do not compare the two drafters.
-
-## Ablation sidecar
-
-`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds a copy of the optional refusal-cut sidecar for Infernix's `--ablate`
-published with the base Qwen4-35B-A3B artifacts (one file, 384 KB). It removes refusals by projecting a refusal
-direction out of the attention and MLP outputs of a band of layers; with `--dynamic-ablation on`, a gate reads the
-model's hidden state at the end of each user message and sends only the conversations it judges likely to be refused
-to the cut. Its fitting and its measured results (on the base model) are on the
-[base FP8 artifact's card](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-FP8-Infernix#ablation-sidecar).
-
-```bat
-infernix-serve.exe <artifact> <your usual options> ^
-  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\refusal-cut-v1-qwen4-35b-a3b.safetensors --dynamic-ablation on
-```
-
-**It was fitted on the base model, not on Swift.** Swift's attention weights differ from Qwen's, so the refusal
-direction, the band and the gate's thresholds were not measured on this model: the startup log warns that the sidecar
-was not fitted on this artifact. On this artifact I checked only that it loads and serves (the table above); its
-refusal and gate rates here are not measured. The sidecar removes refusals; it adds no knowledge and no capability.
-What you run with it is your responsibility.
 
 ## Looping
 

@@ -153,7 +153,7 @@ machine with less system RAM, and on a single 32 GB GPU stop any other resident 
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
 **Shared gate.** This detector was fitted on another artifact. Select it manually and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected. It comes from QAD Exact and has not been validated on this NInfer conversion.
 
@@ -168,7 +168,7 @@ hf download wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3 ablation/gate-v1/
 hf download PhalaCloud/Qwen3.8-27B-Uncensored-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/Qwen3.8-27B-Uncensored-LoRA
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
 --dynamic-lora adapters/Qwen3.8-27B-Uncensored-LoRA --ablation-gate ablation/gate-v1/gate.safetensors
@@ -212,6 +212,44 @@ tags:
 The NVIDIA Qwen3.8-27B-NVFP4-QAD model is the quantized version of Alibaba's Qwen3.8-27B model, which is an auto-regressive language model that uses an optimized transformer architecture. For more information, please check [here](https://huggingface.co/Qwen/Qwen3.8-27B). The NVIDIA Qwen3.8-27B-NVFP4-QAD model is quantized with [Model Optimizer](https://github.com/NVIDIA/Model-Optimizer) using [quantization-aware distillation (QAD)](https://developer.nvidia.com/blog/how-quantization-aware-training-enables-low-precision-accuracy-recovery/).
 
 This model is ready for commercial or non-commercial use. <br>
+
+## Looping
+
+`loop-adapter/` holds a copy of Jason Titus's
+[Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) recurrent-depth loop adapter (its
+v3.1 release, `ckpt_200`, MIT). With it, Infernix runs the model's middle layers (the core) `T` times for every token,
+each pass with its own KV or Gated DeltaNet state: the first pass is the base model's, and each later pass enters
+through a small trained entry and cross-pass mixers (62.85M FP32 parameters). The base weights are unchanged, and
+depth 1 is the base model exactly. The adapter's authors report gains on reasoning and coding benchmarks
+(LiveCodeBench v6, AIME, MMLU-Pro) with fewer thinking tokens at `T = 2` and `T = 3`; see their card for those
+results and their method.
+
+It needs Infernix windows-2026.12.07 or later (`main` at `ec6403088`, 2026-12-06, or later).
+
+```text
+hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3 --include "loop-adapter/*" --local-dir <nvme dir>
+infernix-serve <nvme dir>\qwen3_8_27b_nvfp4-nvidia-qad.ninfer --loop-adapter <nvme dir>\loop-adapter --loop-passes 3 --loop-cd-omega 0.15
+```
+
+`--loop-passes N` (1-8, default 3) allocates the passes, and a request may ask for any depth up to it with the field
+`loop_passes` (an integer) on `/v1/chat/completions`, `/v1/responses` and `/v1/messages`; `--loop-default-passes`
+sets the depth of a request that names none. `--loop-cd-omega 0.15` turns on the release's LoopCD-Hidden, its default
+profile (off by default in Infernix). `infernix` (CLI) and `infernix-perplexity` take the same options.
+
+On the RTX 5090 (plain NVFP4 Qwen3.8-27B, `--spec dflash2`), decode at `T = 3` ran at about 0.66 times the base
+(261-282 against 388-412 tok/s) and prompts score at about 0.63 times its rate; the KV pool holds about 0.63 times as
+many tokens. On reference text the loop does not lower the perplexity (+0.32 % at `T = 3` on Infernix's quick corpus);
+its claimed gain is in reasoning. Three AIME 2025 problems were answered 3 of 3 with the loop against 2 of 3 without
+it, which shows that it runs, not that it is better. The adapter was not run on this file; the measurements above come from the other Qwen3.8-27B artifacts, whose shapes this one shares.
+
+The adapter was trained on `Qwen/Qwen3.8-27B`; it loads on any Qwen3.8-27B artifact of the same shapes. The checks,
+the refusals and the mathematics are in the
+[Looped Qwen guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md#looped-qwen38-27b).
+
+Attribution: the adapter is the work of Jason Titus ([sliderforthewin](https://huggingface.co/sliderforthewin)),
+MIT license (Copyright (c) 2026 Jason Titus), copied unmodified from `sliderforthewin/Looped-Qwen3.8-27B` (`v3.1/`) at
+revision `689aa0f7`; `loop-adapter/LICENSE` is its license file. Infernix's implementation is independent of the
+adapter's authors and not endorsed by them.
 
 ## License/Terms of Use:
 **GOVERNING DOWNLOAD TERMS:** Use of this model is governed by the [NVIDIA Open Model Agreement](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-agreement/).

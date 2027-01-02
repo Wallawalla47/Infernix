@@ -77,7 +77,7 @@ infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.in
   --ngram-volume <nvme>/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram \
   --max-context 262144 --kv-dtype int8 \
   --spec dflash2 --draft-model <dir>/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix \
-  --draft-tokens auto --lm-head-draft
+  --draft-tokens auto
 ```
 
 - `--spec dflash2 --draft-model FILE` loads the drafter beside the main artifact (any Flash-Next
@@ -91,8 +91,9 @@ infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.in
   `--spec-min-p P` then verifies the drafts only up to the first whose probability is below P.
 - `--lm-head-draft` scores the drafts with the main artifact's small proposal head (the 131,072
   most frequent tokens, 4-bit) instead of its full output head; the figures below use it. Every
-  Infernix Flash-Next artifact listed above has one. It decodes faster than the full head on every
-  conversion measured (2026-10-25, one request): Dense8 1.5 %, FP4-Local 3.0 %, IQ3_S 1.5 %.
+  Infernix Flash-Next artifact listed above has one. It decoded faster than the full head on the
+  code and docs workload (2026-10-25, one request: Dense8 1.5 %, FP4-Local 3.0 %, IQ3_S 1.5 %), but on
+  chat prompts it was level or slower (2026-12-13), so the command above leaves it out.
 - `--ngram-draft-tokens 7` (copy proposals) works beside it, as with MTP.
 - The same options work with the one-shot CLI (`infernix`) and `infernix_bench`.
 
@@ -104,7 +105,7 @@ and rounds of three or more decode without drafts.
 
 ## Dynamic LoRA
 
-This is a drafter. Configure [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) on the target model using its gate and adapter. The drafter needs neither file.
+This is a drafter. Configure [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora) on the target model using its gate and adapter. The drafter needs neither file.
 
 ## Quantization
 

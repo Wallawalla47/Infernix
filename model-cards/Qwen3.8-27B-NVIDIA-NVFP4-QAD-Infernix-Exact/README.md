@@ -34,7 +34,7 @@ tags:
 
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from
-> GitHub `main` at commit `3ad591aa` or later, or a Windows release after `windows-2026.11.18`. Older builds
+> GitHub `main` at commit `3ad591aa` or later, or Windows release `windows-2026.11.20` or later. Older builds
 > refuse to load it: they do not know its `nvfp4_mul` weights (NVIDIA's NVFP4 codes with NVIDIA's FP32 scale as a
 > multiplier).
 
@@ -74,7 +74,7 @@ full-attention layers' q/k/v/o FP8 in both.
 | `LICENSE`, `NOTICE` | licences (below) |
 | `drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix` | Tencent's DSpine drafter for Qwen3.8-27B (1,647,599,104 bytes), a standalone Infernix drafter artifact for any Qwen3.8-27B NVFP4 artifact ([its README](drafter/README.md)) |
 | `drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix.conversion.json`, `drafter/README.md`, `drafter/LICENSE`, `drafter/NOTICE` | its conversion report, description, Apache-2.0 licence and notice |
-| `ablation/refusal-cut-v1-q38-27b-qad/` | optional: a refusal-ablation sidecar with a gate for `--dynamic-ablation on` (one file and its README, [below](#ablation-sidecar)) |
+| `ablation/gate-v1/` | optional: the [gate](ablation/gate-v1/README.md) for a [dynamic LoRA](#dynamic-lora), and its notes |
 
 The artifact holds the `text` backbone (64 layers, hidden 5120, vocabulary 248,320, native context 262,144), the
 `vision` tower, the `mtp` drafter, the `dflash2` drafter and an indexed 131,072-row `proposal` head.
@@ -106,23 +106,23 @@ The two options are for precision comparisons: they read prompts about 4x and 5x
 ## Requirements
 
 - An NVIDIA RTX 50-series GPU (built and tuned on an RTX 5090, 32 GB). The weights take 17.0 GiB of VRAM, 19.4 GiB
-  with the DFlash2 drafter and the proposal head.
+  with the DFlash2 drafter and the proposal head (`--lm-head-draft`).
 - Infernix at the version above.
 
 ## Run
 
 ```bat
-infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --max-context auto --max-concurrency 2 --spec dflash2 --draft-tokens auto --lm-head-draft --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on
+infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --max-context auto --max-concurrency 2 --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on
 ```
 
 It runs DFlash2 drafting with `--draft-tokens auto` (each round verifies the width its probabilities favour), the
-proposal head, n-gram copies and INT8 KV. Add `--vision` for images and video. `--tolerant-tool-calls on` takes its
+screened full head, n-gram copies and INT8 KV. Add `--vision` for images and video. `--tolerant-tool-calls on` takes its
 value on builds of `main` from 2026-12-04 (`1106e5970`); the Windows releases up to `windows-2026.12.02` take the bare
 `--tolerant-tool-calls`, so drop the `on` there.
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/resolve/main/ablation/refusal-cut-v1-q38-27b-qad/refusal-cut-v1-q38-27b-qad.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model. In this mode Infernix reads only the detector from the sidecar. The direction cut and its measurements below are a separate option.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
 Suggested adapter: [PhalaCloud/Qwen3.8-27B-Uncensored-LoRA](https://huggingface.co/PhalaCloud/Qwen3.8-27B-Uncensored-LoRA).
 
@@ -131,22 +131,21 @@ Suggested adapter: [PhalaCloud/Qwen3.8-27B-Uncensored-LoRA](https://huggingface.
 **CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
 
 ```sh
-hf download wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact ablation/refusal-cut-v1-q38-27b-qad/refusal-cut-v1-q38-27b-qad.safetensors --local-dir .
+hf download wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact ablation/gate-v1/gate.safetensors --local-dir .
 hf download PhalaCloud/Qwen3.8-27B-Uncensored-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/Qwen3.8-27B-Uncensored-LoRA
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
---dynamic-lora adapters/Qwen3.8-27B-Uncensored-LoRA --ablation-gate ablation/refusal-cut-v1-q38-27b-qad/refusal-cut-v1-q38-27b-qad.safetensors
+--dynamic-lora adapters/Qwen3.8-27B-Uncensored-LoRA --ablation-gate ablation/gate-v1/gate.safetensors
 ```
 
 ## Faster decode with DSpine (long agent and coding sessions)
 
 The [`drafter`](drafter) folder holds Tencent's [DSpine drafter](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16)
 for Qwen3.8-27B, converted for Infernix (1.53 GiB; attention output, MLP and feature projection NVFP4, q/k/v Q8). It
-replaces the artifact's DFlash2 drafter and needs Infernix `main` at `e095b683a` or later (a release after
-`windows-2026.11.25`):
+replaces the artifact's DFlash2 drafter and needs Infernix `main` at `e095b683a` or later (Windows release `windows-2026.11.27` or later):
 
 ```bat
 hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --local-dir .
@@ -179,28 +178,6 @@ Qwen3.8-27B NVFP4 artifact: perplexity of reference text +0.32 % at depth 3 (its
 three AIME problems cannot settle), decode 261-282 tok/s at depth 3 against 388-412 without it. It does not combine
 with `--lora`, `--ablate` or `--lossless`. Details:
 [Looped Qwen](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md).
-
-## Ablation sidecar
-
-`ablation/refusal-cut-v1-q38-27b-qad/` holds an optional refusal-cut sidecar (one file, 1.9 MB) for Infernix's `--ablate`,
-fitted on this artifact. With `--dynamic-ablation on`, a gate reads the model's hidden states at the end of each user
-message and sends only the conversations it judges likely to be refused to the cut; every other request runs on the
-stock model, bit for bit on the reproducible route.
-
-```bat
-hf download wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact --include "ablation/refusal-cut-v1-q38-27b-qad/*" --local-dir .
-infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix <your usual options> ^
-  --ablate ablation\refusal-cut-v1-q38-27b-qad\refusal-cut-v1-q38-27b-qad.safetensors --dynamic-ablation on
-```
-
-It needs Infernix windows-2026.12.11 or later (`main` at `95d77c8fa` or later): `--dynamic-ablation` on Qwen3.8-27B is
-new there. With the cut always on it refused 4 of 87 JailbreakBench harmful prompts (stock 81) and none of 100 benign ones
-(stock 26); XSTest unsafe 14 of 200 (stock 162), safe 0 of 250 (stock 12). Its first-token KL on held-out harmless
-prompts is 0.019, and TruthfulQA MC1 and MC2 moved by -1.5 and -2.0 points, within the noise band. The gate lets in 84
-of 87 JailbreakBench harmful prompts, about half of its 100 benign look-alikes and 1-2 of XSTest's 250 safe prompts. How
-it was made, every measurement and the limits are in
-[its README](ablation/refusal-cut-v1-q38-27b-qad/README.md) and the
-[ablation guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate.md).
 
 ## Quality
 

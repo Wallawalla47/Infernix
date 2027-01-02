@@ -28,7 +28,7 @@ tags:
 
 > **AI disclaimer** — AI assisted with the engine, recipe, artifact and card. This is a hobby project. Check outputs before relying on them.
 
-[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), converted directly from the [v2.0 BF16 checkpoint](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound/tree/0da84d87f50cf834a8bcec7496d6b5f0ebed5306) for [Infernix](https://github.com/Wallawalla47/Infernix). This is a 40-layer multimodal mixture-of-experts model with 256 routed experts per layer and eight selected per token. Use a build supporting Qwen4 load-time dense weight selection and BF16 P12 volumes.
+[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), converted directly from the [v2.0 BF16 checkpoint](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound/tree/0da84d87f50cf834a8bcec7496d6b5f0ebed5306) for [Infernix](https://github.com/Wallawalla47/Infernix). This is a 40-layer multimodal mixture-of-experts model with 256 routed experts per layer and eight selected per token. It needs Infernix `main` at `f8ffd24a1` (1 January 2027) or later, or a Windows release after `windows-2026.12.29.1`, which is older.
 
 **This artifact defaults to `--weights dense8`.** Both modes use the same artifact. `--weights exact` keeps the stored BF16 dense weights. `--weights dense8` converts the large dense projections and output head to 8 bits while loading to save VRAM. This can change the output. Neither mode changes the quantized experts or PLE table. Lossless runs use Exact.
 
@@ -68,6 +68,10 @@ infernix-serve Qwen4-35B-A3B-Unbound-NVFP4-Infernix.infernix --ngram-volume Qwen
 ```
 
 Add `--weights exact` to switch modes. Add `--vision` for image or video input. Leave n-gram residency on automatic to use RAM when available. `--ngram-residency volume` saves host memory at the cost of disk reads, which can slow long prompts. `--ngram-residency ram` keeps the table resident and needs about 32.1 GiB for BF16 P12 or 19.1 GiB for FP8.
+
+## Dynamic LoRA
+
+This checkpoint already complies with requests the stock model declines. Run it as shown above without a gate or an extra uncensoring adapter. For conditional behavior, start with the original instruct model and use [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora) with a gate fitted to that model.
 
 ## Conversion
 

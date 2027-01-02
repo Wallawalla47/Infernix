@@ -139,7 +139,7 @@ NVFP4 and IQ4_NL tables round it to 4.5 bits per value. Their effect on quality 
 measured on this model (on the GSQ-RCO IQ3_S conversion, BF16 lowered perplexity from 3.5223 to
 3.5198). On a 96 GB machine no table fits in RAM beside this model's experts, so each is read from
 the drive. Older Infernix builds run this artifact with the FP8 and BF16 volumes only; the BF16 P12
-volume needs `main` at `fed37c0e` or later (a release after `windows-2026.11.20`).
+volume needs `main` at `fed37c0e` or later (Windows release `windows-2026.11.25` or later).
 
 ## What is bit-exact and what is quantized
 
@@ -205,12 +205,11 @@ infernix-serve Qwen3.8-Flash-Next-Uncensored-NVFP4-Infernix-00001-of-00003.infer
   --ngram-volume <nvme>/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram \
   --max-context 262144 --kv-dtype int8 --max-concurrency 2 \
   --spec dflash2 --draft-model <dir>/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix \
-  --draft-tokens auto --lm-head-draft --vram-past-budget
+  --draft-tokens auto --vram-past-budget
 ```
 
 This is the recommended configuration: DFlash2 drafting with
-[Qwen3.8-Flash-Next-DFlash2-Infernix](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix)
-and the proposal head. Without the drafter, `--spec mtp --draft-tokens auto --lm-head-draft` drafts
+[Qwen3.8-Flash-Next-DFlash2-Infernix](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix). Without the drafter, `--spec mtp --draft-tokens auto --lm-head-draft` drafts
 with the model's MTP layer, about 10 % slower. `--vram-past-budget` (Windows) also gives the expert
 cache the ~0.6 GiB of VRAM the per-process budget withholds; leave it out when another program
 needs that memory. Infernix builds from 2026-10-31 speculate even without `--spec` (`--spec auto`):
@@ -233,7 +232,7 @@ to render every turn under its real role.
 
 ## Dynamic LoRA
 
-This checkpoint is already uncensored. Run it as shown above without a gate or an extra uncensoring adapter. For conditional behavior, start with the original instruct model and use [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) with a gate fitted to that model.
+This checkpoint is already uncensored. Run it as shown above without a gate or an extra uncensoring adapter. For conditional behavior, start with the original instruct model and use [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora) with a gate fitted to that model.
 
 ## Quality
 

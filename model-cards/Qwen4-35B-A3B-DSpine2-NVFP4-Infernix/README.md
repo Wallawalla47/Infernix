@@ -58,10 +58,8 @@ It reads the main artifact's token embedding and output head, so this file holds
 
 ## Get Infernix
 
-Infernix is on GitHub: [Wallawalla47/Infernix](https://github.com/Wallawalla47/Infernix). **DSpine2 needs a build from
-`main` of 20 December 2026 or later.** The release `windows-2026.12.15` is older and refuses this file; the first
-[release](https://github.com/Wallawalla47/Infernix/releases) after it will run it. Until then, build the source as its
-README describes.
+Infernix is on GitHub: [Wallawalla47/Infernix](https://github.com/Wallawalla47/Infernix). **DSpine2 needs the
+[release](https://github.com/Wallawalla47/Infernix/releases) `windows-2026.12.21` or later.** Older ones refuse this file.
 
 You also need a Qwen4-35B-A3B artifact and its n-gram volume; the model cards linked above list them.
 
@@ -101,7 +99,7 @@ loaded beside it, so on the NVFP4 artifacts the KV cache is about 3.5 % smaller 
 
 ## Dynamic LoRA
 
-This is a drafter. Configure [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) on the target model using its gate and adapter. The drafter needs neither file.
+This is a drafter. Configure [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora) on the target model using its gate and adapter. The drafter needs neither file.
 
 ## Quantization
 

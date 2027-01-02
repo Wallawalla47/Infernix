@@ -197,7 +197,7 @@ mismatch and no tensor rounded; only the MTP drafter's 1,556 tensors are re-quan
 infernix-serve Huihui-Qwen3.8-Flash-Next-abliterated-FP4-Local-Infernix-00001-of-00003.infernix \
   --ngram-volume <nvme dir>/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram --kv-dtype int8 \
   --max-context 262144 --max-concurrency 2 \
-  --spec dflash2 --draft-model <dir>/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto --lm-head-draft \
+  --spec dflash2 --draft-model <dir>/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto \
   --vram-past-budget
 ```
 
@@ -211,7 +211,7 @@ for the options, KV formats and requirements.
 
 ## Dynamic LoRA
 
-This checkpoint is already abliterated. Run it as shown above without a gate or an extra uncensoring adapter. For conditional behavior, start with the original instruct model and use [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) with a gate fitted to that model.
+This checkpoint is already abliterated. Run it as shown above without a gate or an extra uncensoring adapter. For conditional behavior, start with the original instruct model and use [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora) with a gate fitted to that model.
 
 ## Quality
 

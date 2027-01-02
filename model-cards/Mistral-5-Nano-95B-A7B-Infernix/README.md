@@ -32,7 +32,7 @@ tags:
 
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from GitHub
-> `main` of 20 December 2026 or later, or a Windows release after `windows-2026.12.15`. Older builds do not
+> `main` of 20 December 2026 or later, or Windows release `windows-2026.12.21` or later. Older builds do not
 > support this model.
 
 Mistral's [Mistral 5 Nano Preview (NemoChonk Nano 95B-A7B)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview),
@@ -50,6 +50,7 @@ drafter is quantized further, which changes speed and never the output.
 |---|---:|---|
 | `Mistral-5-Nano-95B-A7B-Infernix-00001-of-00002.infernix` | 32,000,000,000 | the artifact; give this file to Infernix |
 | `Mistral-5-Nano-95B-A7B-Infernix-00002-of-00002.infernix` | 30,908,175,616 | its second part, kept in the same folder |
+| `ablation/Mistral-5-Nano-Heretic-r2-004/`, `ablation/gate-v1/` | | optional [Heretic adapter and gate](#dynamic-lora) |
 | `config.json` | | not read by Infernix; lets the Hub count downloads |
 | `LICENSE.md`, `NOTICE` | | Mistral's licence; the source and the changes made here |
 
@@ -76,26 +77,51 @@ formats, long contexts, images and making this file yourself.
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+### Dynamic ablation with Heretic
 
-The suggested adapter targets a different quantization. The gate missed roughly half of the XSTest challenge prompts in evaluation.
+Use the [Heretic rank-2 adapter](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/tree/main/ablation/Mistral-5-Nano-Heretic-r2-004)
+with the [Nano gate](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/tree/main/ablation/gate-v1)
+to apply the adapter only to selected chats. Both are optional. Downloading them leaves the model unchanged.
 
-Suggested adapter: [abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA).
+The gate checks the end of each templated user turn for a likely refusal. If it fires, Infernix replays the prompt
+with Heretic before replying. This can delay the first token. Follow-ups that include the selected turn can keep
+using Heretic. Raw token prompts bypass the gate.
 
-**Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
-
-**CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
+**Download** — If you already have both model parts, run this in their folder to fetch only the three extra files.
+Skip this step if you downloaded the whole repository and already have them.
 
 ```sh
-hf download wallawalla47/Mistral-5-Nano-95B-A7B-Infernix ablation/gate-v1/gate.safetensors --local-dir .
-hf download abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA
+hf download wallawalla47/Mistral-5-Nano-95B-A7B-Infernix ablation/Mistral-5-Nano-Heretic-r2-004/adapter_config.json ablation/Mistral-5-Nano-Heretic-r2-004/adapter_model.safetensors ablation/gate-v1/gate.safetensors --local-dir .
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+**Launcher**
 
-```text
---dynamic-lora adapters/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA --ablation-gate ablation/gate-v1/gate.safetensors
+1. In **Models**, make sure the folder containing both model parts is a model folder. Click **Rescan**.
+2. Open **Dynamic LoRA** and choose your Mistral 5 Nano configuration.
+3. Choose the local adapter folder `ablation/Mistral-5-Nano-Heretic-r2-004` and confirm that **Gate** points to
+   `ablation/gate-v1/gate.safetensors`. You can paste the full local paths if the files are missing from the lists.
+4. Save, then load or restart the configuration from **Models**. The **Gate** column in **Recent requests**
+   shows whether the adapter was applied.
+
+**Server or CLI**
+
+Use a build that lists `--dynamic-lora` and `--ablation-gate` in its help. From the model folder, start the server with
+
+```bat
+infernix-serve.exe Mistral-5-Nano-95B-A7B-Infernix-00001-of-00002.infernix --kv-dtype int8 --dynamic-lora ablation/Mistral-5-Nano-Heretic-r2-004 --ablation-gate ablation/gate-v1/gate.safetensors
 ```
+
+The same two flags work with `infernix.exe`. Pass the **folder** to `--dynamic-lora` and the **file** to
+`--ablation-gate`. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset. Using `--lora` for Heretic
+would apply it to every request. To switch it off, remove both flags or choose **Remove dynamic LoRA** and restart.
+
+**What to expect**
+
+This is a PEFT conversion of [stakeval0's Heretic ARA trial 004](https://huggingface.co/stakeval0/Mistral-5-Nano-Basalt-Heretic-LoRA-r2),
+fitted on the Basalt version of Nano. It changes 33 projections and can reduce refusals, including for unsafe requests.
+The [gate evaluation](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/blob/main/ablation/gate-v1/README.md)
+measures selection only. The gate missed roughly half the XSTest unsafe prompts and selected 27 of 100 JailbreakBench
+benign prompts. The effect of this pairing on refusal rates and answer quality has not been measured in Infernix.
 
 ## Requirements
 

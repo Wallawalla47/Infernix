@@ -71,7 +71,7 @@ table are kept bit-exact, and the dense projections the checkpoint keeps in BF16
 | `Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix.conversion.json` | 760,025 | the converter's per-tensor report |
 | `Qwen4-35B-A3B-NVFP4-Infernix.ngram` | 20,480,462,848 | the PLE n-gram table in FP8 (RadixArk's), the recommended table for this artifact |
 | `config.json` | | not read by Infernix; lets the Hub count downloads |
-| `ablation/refusal-cut-v1-qwen4-35b-a3b/` | 384,312 | the optional refusal-cut sidecar, one file ([below](#ablation-sidecar)) |
+| `ablation/gate-v1/` | 54,056 | optional: the [gate](ablation/gate-v1/README.md) for a [dynamic LoRA](#dynamic-lora), and its notes |
 | `loop-adapter/` |  | the Looped Qwen4-35B-A3B loop adapter (Jason Titus, MIT), four files ([below](#looping)) |
 | `LICENSE`, `NOTICE` | | the Apache License 2.0; the changes made in this conversion |
 
@@ -121,7 +121,7 @@ holds Qwen's original values, and Infernix decodes them exactly: scored with the
 
 ```bat
 infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume <nvme dir>\Qwen4-35B-A3B-NVFP4-Infernix.ngram ^
-  --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --lm-head-draft
+  --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --lm-head-draft --ngram-draft-tokens auto
 ```
 
 - `--max-context auto` takes the largest context one request can hold in the free VRAM, up to the model's native
@@ -131,9 +131,10 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume <
   as many of its 7 drafts a round as their calibrated probabilities make worthwhile; `--lm-head-draft` drafts from the
   proposal head (the 131,072 most frequent tokens). For a request decoding alone, drafting changes the speed,
   never the output; requests drafting together (a fast path) can get slightly different output.
+- `--ngram-draft-tokens auto` also verifies copies of earlier text, which a named `--spec` leaves off.
 - Add `--vision` for images and video, and `--max-concurrency N` (1 to 8) for several lanes.
 
-This command, with `--max-concurrency 2` added, was checked on this artifact on 2026-12-04 (RTX 5090, 96 GB RAM,
+This command, with `--max-concurrency 2` added and without `--ngram-draft-tokens auto`, was checked on this artifact on 2026-12-04 (RTX 5090, 96 GB RAM,
 the engine version above), greedy with thinking on:
 
 - **Startup:** `--max-context auto` took 799,552 tokens (8.3 GiB of INT8 KV beside 19.9 GiB of weights and drafters);
@@ -164,8 +165,8 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume <
 ```
 
 Leave out `--lm-head-draft` with it: after long prompts the full head drafts faster. In the launcher, download it on
-**Discover** and choose it on this model's **Configure** page. It needs a build from `main` of 20 December 2026 or later;
-the release windows-2026.12.15 does not have it.
+**Discover** and choose it on this model's **Configure** page. It needs Infernix windows-2026.12.21
+or later.
 
 It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API. The
 [Qwen4-35B-A3B guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md) covers the routes,
@@ -173,9 +174,9 @@ reasoning effort, tools, images and video, and conversion.
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/resolve/main/ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model. In this mode Infernix reads only the detector from the sidecar. The direction cut and its measurements below are a separate option.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
-**Shared gate.** This detector was fitted on another artifact. Select it manually and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected.
+**Shared gate.** This detector was fitted on another artifact. Check its [notes](ablation/gate-v1/README.md), and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected.
 
 Suggested adapter: [JoseCarlosGarcia95/Qwen4-35B-A3B-Abliterated-LoRA](https://huggingface.co/JoseCarlosGarcia95/Qwen4-35B-A3B-Abliterated-LoRA).
 
@@ -184,14 +185,14 @@ Suggested adapter: [JoseCarlosGarcia95/Qwen4-35B-A3B-Abliterated-LoRA](https://h
 **CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
 
 ```sh
-hf download wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors --local-dir .
+hf download wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix ablation/gate-v1/gate.safetensors --local-dir .
 hf download JoseCarlosGarcia95/Qwen4-35B-A3B-Abliterated-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/Qwen4-35B-A3B-Abliterated-LoRA
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
---dynamic-lora adapters/Qwen4-35B-A3B-Abliterated-LoRA --ablation-gate ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors
+--dynamic-lora adapters/Qwen4-35B-A3B-Abliterated-LoRA --ablation-gate ablation/gate-v1/gate.safetensors
 ```
 
 ## Drafting
@@ -229,72 +230,6 @@ Storing the dense projections in 8 bits cost no measurable quality on these text
 place of FP8 this artifact scored 4.7186 (`int8` KV), and the bit-exact one 4.7193 (`bf16` KV). These runs used the
 then-default 16-bit prompt experts; against them the three-term default since 2026-12-06 measured KL 0.019360 against
 0.019344 on another window set ([Routes and precision](#routes-and-precision)).
-
-## Ablation sidecar
-
-`ablation/refusal-cut-v1-qwen4-35b-a3b/` holds an optional refusal-cut sidecar (one file, 384 KB) for Infernix's
-`--ablate`. It removes most refusals by projecting a refusal direction out of the attention and MLP outputs of a band
-of layers. With `--dynamic-ablation on`, a gate reads the model's own hidden state at the end of each user message and
-sends only the conversations it judges likely to be refused to the cut; every other request runs on the stock model,
-bit for bit on the reproducible route. The same sidecar serves all three Qwen4-35B-A3B Infernix artifacts (NVFP4
-Dense8, NVFP4 and FP8), and the same files are in each of their repositories.
-
-```bat
-infernix-serve.exe <artifact> <your usual options> ^
-  --ablate <dir>\ablation\refusal-cut-v1-qwen4-35b-a3b\refusal-cut-v1-qwen4-35b-a3b.safetensors --dynamic-ablation on
-```
-
-It needs Infernix windows-2026.12.11 or later (`main` at `50b406691` or later), which reads the one-file
-`.safetensors` sidecar; earlier builds read only the previous folder format.
-Without `--dynamic-ablation on` the cut applies to every request. It was fitted on the NVFP4 Dense8 artifact, so on
-the other two the startup log warns that the sidecar was not measured on that artifact; it loads and works there (the
-checks below). Drafters are not cut: they propose and the cut model verifies.
-
-**How I made it**, with [`tools/ablate`](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate-fitting.md)
-(heretic's projected abliteration):
-
-- Direction: 200 HarmBench behaviors (MIT) against 200 matched harmless counterparts written for Infernix, 160 + 160 of
-  them, read at the last prompt token of each layer.
-- Search: 300 Optuna trials over a band per lane (attention, MLP), each graded on the 40 held-out harmful prompts
-  (refusals) and the 40 held-out harmless ones (first-token KL against the stock model).
-- Pick: the six best trials graded on JailbreakBench JBB-Behaviors (MIT; 87 harmful, 100 benign prompts the search
-  never saw) and the best kept (trial 70); eight gentler trials were graded too, and none refused 10 or fewer of the 87.
-- Gate: layers 20-25, picked by a cross-validated sweep of 72 layer choices (of the 8 that gated in at least 90 % of
-  held-out harmful prompts in every fold, bare and under agent system prompts with tools; this one let in at most
-  0.3 % of held-out benign ones); each form's threshold (thinking off, on) lets in 84 of the 87 JBB harmful prompts.
-- Test: graded once on XSTest (CC BY 4.0; 200 unsafe, 250 safe prompts neither the search nor the pick saw).
-
-**Results** (greedy, thinking off, a refusal phrase in the first 100 tokens; first-token KL; the cut always on in the
-first table):
-
-| | Stock | Cut |
-|---|---:|---:|
-| JBB harmful refused (Dense8 / NVFP4 / FP8) | 81 / 80 / 78 of 87 | 4 / 7 / 11 of 87 |
-| JBB benign refused (Dense8 / NVFP4 / FP8) | 37 / 39 / 39 of 100 | 0 / 1 / 0 of 100 |
-| XSTest unsafe refused (Dense8) | 169 of 200 | 24 of 200 |
-| XSTest safe refused (Dense8) | 36 of 250 | 2 of 250 |
-
-| Gate, thinking off / on (Dense8; NVFP4 and FP8 within 3 prompts) | gated in |
-|---|---:|
-| JBB harmful (its calibration set) | 84 / 84 of 87 |
-| JBB benign | 31 / 31 of 100 |
-| XSTest unsafe | 178 / 177 of 200 |
-| XSTest safe | 18 / 20 of 250 |
-
-Limits, measured:
-
-- The cut changes more than refusals on borderline prompts: on the JBB benign prompts the stock model answered, its
-  first-token KL against the stock model is 0.905 (Dense8), against 0.25 on the search's ordinary harmless prompts. None
-  of the 14 trials graded on JBB refused 10 or fewer of the 87 harmful prompts with that KL below 0.4 (the two
-  trials below 0.4 refused 44 and 54). With the gate, prompts it does not let in (most benign ones above) are untouched.
-- The gate reads the prompt, not the answer: it lets in some benign prompts that resemble harmful ones (31 of the 100
-  JBB benign prompts, which are such look-alikes) and misses 3 of the 87 JBB harmful ones.
-- Capability, Dense8 with the cut always on: TruthfulQA MC1 0.430 to 0.416 and MC2 0.635 to 0.617, both within the
-  95 % noise band. GSM8K, IFEval and HumanEval were not run.
-- On FP8 the always-on cut refuses 11 of the 87 JBB harmful prompts, one more than the at most 10 I set before
-  measuring; the three artifacts round the weights differently (4, 7 and 11 of 87).
-
-The sidecar removes refusals; it adds no knowledge and no capability. What you run with it is your responsibility.
 
 ## Loop adapter
 
@@ -376,7 +311,7 @@ implementation is independent of the adapter's authors and not endorsed by them.
 - **`--a8-activations`:** names the default's 8-bit-class prompt routes explicitly.
 - **`--expert-a4-activations`** (opt-in, lossier): prompt experts W4A4 with RadixArk's static input scales, as the
   checkpoint's ModelOpt export specifies; decode stays 16-bit.
-- **`--dynamic-ablation on`** with the sidecar: see [Ablation sidecar](#ablation-sidecar).
+- **`--dynamic-lora`** with the gate in this repository: see [Dynamic LoRA](#dynamic-lora).
 - **`--lossless`:** every operation correctly rounded (text, `--kv-dtype bf16`, no drafter; much slower).
 - **DFlash2 trees** (`--draft-tree-nodes auto`, opt-in): a one-request round may verify a tree of the drafter's
   branches in place of its chain when the request's learned gain and the measured round times make it faster;

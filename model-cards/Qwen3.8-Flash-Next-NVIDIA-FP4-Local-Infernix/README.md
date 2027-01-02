@@ -104,7 +104,7 @@ and no tensor rounded.
 infernix-serve Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix-00001-of-00003.infernix \
   --ngram-volume Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix.ngram --kv-dtype int8 \
   --max-context 262144 --max-concurrency 2 \
-  --spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto --lm-head-draft \
+  --spec dflash2 --draft-model Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto \
   --vram-past-budget
 ```
 
@@ -114,17 +114,17 @@ budget withholds; leave it out when another program needs that memory. Infernix 
 one in the model's folder, else with MTP.
 
 The DFlash2 drafter is
-[Qwen3.8-Flash-Next-DFlash2-Infernix](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix);
-`--lm-head-draft` decodes 3.0 % faster than drafting with this model's BF16 text head. `infernix`
-takes the same arguments. See the
+[Qwen3.8-Flash-Next-DFlash2-Infernix](https://huggingface.co/Wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix).
+It drafts from this model's BF16 text head: on chat prompts `--lm-head-draft`, the proposal head, was no
+faster (2026-12-13). `infernix` takes the same arguments. See the
 [Qwen3.8-Flash-Next guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint)
 for the options, KV formats and requirements.
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
-I suggest [loraforge/qwen3.8-flash-next-orcarouter-r1](https://huggingface.co/loraforge/qwen3.8-flash-next-orcarouter-r1) (rank 1, 303 MiB). I compared it on the [QAD Dense8 artifact](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix) with four strengths of another public adapter, and it changed the model's ordinary answers least: with the gate, 3 of 131 harmful requests were still refused (127 without it) and 6 of 60 harmless ones (21 without it), all where the gate did not fire. The adapter is someone else's work: read its page and its licence. It changes the routed experts, which needs a Windows release after `windows-2026.12.21` or a current build of `main`. I have not tested it on this conversion.
+I suggest [loraforge/qwen3.8-flash-next-orcarouter-r1](https://huggingface.co/loraforge/qwen3.8-flash-next-orcarouter-r1) (rank 1, 303 MiB). I compared it on the [QAD Dense8 artifact](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix) with four strengths of another public adapter, and it changed the model's ordinary answers least: with the gate, 3 of 131 harmful requests were still refused (127 without it) and 6 of 60 harmless ones (21 without it), all where the gate did not fire. The adapter is someone else's work: read its page and its licence. It changes the routed experts, which needs Infernix `windows-2026.12.25` or later. I have not tested it on this conversion.
 
 **Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
 
@@ -135,7 +135,7 @@ hf download wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix ablation/g
 hf download loraforge/qwen3.8-flash-next-orcarouter-r1 adapter_config.json adapter_model.safetensors --local-dir adapters/qwen3.8-flash-next-orcarouter-r1
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
 --dynamic-lora adapters/qwen3.8-flash-next-orcarouter-r1 --ablation-gate ablation/gate-v1/gate.safetensors
@@ -173,7 +173,7 @@ routers and shared experts. The base weights are unchanged, and `--loop-passes 1
 adapter's authors report gains on AIME 2025 and GPQA Diamond with fewer thinking tokens at `T = 2`; see their card
 for those results and their method.
 
-It needs an Infernix build from `main` at commit `ec6403088` (2026-12-06) or later; no release has it yet.
+It needs Infernix windows-2026.12.07 or later (`main` at `ec6403088`, 2026-12-06, or later).
 
 ```text
 hf download Wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix --include "loop-adapter/*" --local-dir <nvme dir>
@@ -192,7 +192,7 @@ requests (checked on Dense8). Drafting (DFlash2) and the expert RAM and SSD tier
 `--loop-prompt-split` does not (the adapter's low-rank updates refuse it). On the NVIDIA NVFP4 QAD artifacts, which store
 the shared expert in the expert bank, the passes the adapter updates run that shared expert as separate projections of
 the same stored weights with 16-bit activations (44 MiB more VRAM; the base passes keep its 4-bit activations); that
-needs a build from `main` at `9ba9761b9` (2026-12-07) or later. `--ablate` with the loop needs that build too.
+needs Infernix windows-2026.12.07 or later (`main` at `9ba9761b9` or later). `--ablate` with the loop needs that build too.
 
 The checks, the refusals and the mathematics are in the
 [Looped Qwen guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md#looped-qwen38-flash-next).

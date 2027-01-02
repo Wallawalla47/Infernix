@@ -144,12 +144,11 @@ of 580 or later; on Linux, build from source
 ([quick start](https://github.com/Wallawalla47/Infernix#quick-start-linux)).
 
 ```bat
-infernix-serve.exe Swift-Qwen3.8-27B-NVFP4-NInfer.ninfer --host 127.0.0.1 --port 8080 --max-context 240000 --max-concurrency 2 --spec dflash2 --draft-tokens auto --lm-head-draft --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --host-context-mib 52000 --pending-timeout-ms 900000 --kv-capacity auto --vram-headroom-mib 0 --log-colours on --ngram-archive-mib 2048 --ngram-session-mib 256 --ngram-native-sessions --request-log-jsonl log.json --default-thinking-budget 16384 --thinking-budget-message "Considering the limited time available to the user, I must stop thinking now. Time to act:" --tolerant-tool-calls on
+infernix-serve.exe Swift-Qwen3.8-27B-NVFP4-NInfer.ninfer --host 127.0.0.1 --port 8080 --max-context 240000 --max-concurrency 2 --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto --kv-dtype int8 --preserve-thinking --host-context-mib 52000 --pending-timeout-ms 900000 --kv-capacity auto --vram-headroom-mib 0 --log-colours on --ngram-archive-mib 2048 --ngram-session-mib 256 --ngram-native-sessions --request-log-jsonl log.json --default-thinking-budget 16384 --thinking-budget-message "Considering the limited time available to the user, I must stop thinking now. Time to act:" --tolerant-tool-calls on
 ```
 
 It runs DFlash2 speculative decoding (`--draft-tokens auto`: a block of 15 drafts verified at the
-width their probabilities favour, 7 in rounds of several requests), the indexed proposal head
-(`--lm-head-draft`) and n-gram copy drafting (`--ngram-draft-tokens auto`: the window measured fastest
+width their probabilities favour, 7 in rounds of several requests) and n-gram copy drafting (`--ngram-draft-tokens auto`: the window measured fastest
 for this configuration), int8 KV, and the hybrid prefix cache with a
 52,000 MiB tier in system RAM (`--host-context-mib`). `--kv-capacity auto` sizes the KV pool to the
 free VRAM. Lower `--host-context-mib` on a machine with less system RAM, and on a single 32 GB GPU
@@ -163,12 +162,12 @@ restarts. `infernix-serve.exe --help` lists every option. `--tolerant-tool-calls
 - **Longer context:** beyond the native 262,144 tokens with `--rope-yarn-factor F` (F from 1 to 4,
   up to 1M tokens).
 - **Loop adapter:** Jason Titus's [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B)
-  recurrent-depth adapter runs at runtime with `--loop-adapter` (Infernix `main` at `1738eae7b` or later; no release
-  has it yet), running the core layers several times a token at about two thirds of the decode speed. It was trained
+  recurrent-depth adapter runs at runtime with `--loop-adapter` (Infernix windows-2026.12.07
+  or later), running the core layers several times a token at about two thirds of the decode speed. It was trained
   on the base Qwen3.8-27B; on Swift's fine-tuned weights it loads but is untested
   ([Looped Qwen](https://github.com/Wallawalla47/Infernix/blob/main/docs/looped-qwen.md)).
 
-**Faster decode with DSpine for long agent and coding sessions (Infernix only):** download Tencent's DSpine drafter, converted for Infernix ([`drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix`](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/tree/main/drafter) in the [QAD-Exact repository](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact), 1.53 GiB; `hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --local-dir .`), and replace the drafting options with `--spec dspine --draft-model drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --draft-tokens auto --ngram-draft-tokens auto` and drop `--lm-head-draft` (Infernix `main` at `e095b683a` or later). On short chats it is 8-10 % slower than DFlash2. Measured on NVIDIA's NVFP4 checkpoints, where at one request it decoded 12-24 % faster than the DFlash2 drafter on code and 1-10 % on sampled docs; this fine-tune's acceptance is unmeasured, so DFlash2 stays the recommendation here.
+**Faster decode with DSpine for long agent and coding sessions (Infernix only):** download Tencent's DSpine drafter, converted for Infernix ([`drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix`](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/tree/main/drafter) in the [QAD-Exact repository](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact), 1.53 GiB; `hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --local-dir .`), and replace the drafting options with `--spec dspine --draft-model drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --draft-tokens auto --ngram-draft-tokens auto` (Infernix `main` at `e095b683a` or later). On short chats it is 8-10 % slower than DFlash2. Measured on NVIDIA's NVFP4 checkpoints, where at one request it decoded 12-24 % faster than the DFlash2 drafter on code and 1-10 % on sampled docs; this fine-tune's acceptance is unmeasured, so DFlash2 stays the recommendation here.
 
 **With NInfer:** the artifact also runs on [NInfer](https://github.com/Neroued/ninfer) and on
 [ninfer-custom](https://github.com/Wallawalla47/ninfer-custom) with `ninfer-serve` and the same
@@ -178,7 +177,7 @@ does not list.
 
 ## Dynamic LoRA
 
-Infernix supports [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) for this architecture. No gate is published here for this conversion. To enable conditional ablation, [fit a gate](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/ablate-fitting.md#export-a-gate) on this exact artifact and pair it with a compatible PEFT adapter trained for this checkpoint. Until then, use the ordinary launch command.
+Infernix supports [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora) for this architecture. No gate is published here for this conversion. To enable conditional ablation, [fit a gate](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate-fitting.md#export-a-gate) on this exact artifact and pair it with a compatible PEFT adapter trained for this checkpoint. Until then, use the ordinary launch command.
 
 ## Tested
 

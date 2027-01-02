@@ -30,7 +30,7 @@ tags:
 
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from GitHub
-> `main` at commit `e73d415c9` or later, or a Windows release after `windows-2026.12.15`. Older builds do not
+> `main` at commit `e73d415c9` or later, or Windows release `windows-2026.12.25` or later. Older builds do not
 > read its 8-bit format.
 
 Meta's [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) with 8-bit weights, for
@@ -71,7 +71,7 @@ hf download wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix Muse-Glimmer-1.5-30B
 ## Run
 
 ```bat
-infernix-serve.exe Muse-Glimmer-1.5-30B-INT8-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
+infernix-serve.exe Muse-Glimmer-1.5-30B-INT8-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto
 ```
 
 It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API. Add `--vision` for images and

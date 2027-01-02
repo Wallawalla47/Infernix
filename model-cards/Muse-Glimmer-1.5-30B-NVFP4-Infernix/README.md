@@ -30,7 +30,7 @@ tags:
 
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from GitHub
-> `main` at commit `2b65fa6ea` or later, or a Windows release after `windows-2026.12.15`. Older builds do not
+> `main` at commit `2b65fa6ea` or later, or Windows release `windows-2026.12.21` or later. Older builds do not
 > support this model.
 
 Meta's [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), packed for
@@ -58,13 +58,13 @@ hf download wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix Muse-Glimmer-1.5-30
 ## Run
 
 ```bat
-infernix-serve.exe Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
+infernix-serve.exe Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --ngram-draft-tokens auto
 ```
 
 It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API. Add `--vision` for images and
 video, and `--max-concurrency N` (1 to 8) to run several requests at once. `--max-context auto` takes the largest context
 the free VRAM holds (without it the server uses 8,192 tokens). INT8 KV and the drafter are the defaults for this model;
-the command names them to be clear. The Infernix launcher does the same from a web page.
+the command names them to be clear. `--ngram-draft-tokens auto` also verifies copies of earlier text, which a named `--spec` leaves off. The Infernix launcher does the same from a web page.
 
 - **Sampling.** Requests without settings of their own use Meta's: temperature 1.0, top-p 0.95, top-k 64.
 - **Reasoning.** The model always reasons. Its efforts are `low`, `medium`, `high` and `xhigh`; `--no-thinking` means `low`
@@ -76,7 +76,7 @@ formats, images and video, LoRA adapters, reproducible output and making this fi
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
 Suggested adapter: [meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora](https://huggingface.co/meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora).
 
@@ -89,7 +89,7 @@ hf download wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix ablation/gate-v1/ga
 hf download meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora adapter_config.json adapter_model.safetensors --local-dir adapters/Muse-Glimmer-1.5-30B-heretic-v2-lora
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
 --dynamic-lora adapters/Muse-Glimmer-1.5-30B-heretic-v2-lora --ablation-gate ablation/gate-v1/gate.safetensors

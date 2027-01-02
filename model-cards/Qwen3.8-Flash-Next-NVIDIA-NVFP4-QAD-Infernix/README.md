@@ -49,8 +49,8 @@ tags:
 
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from
-> GitHub `main` at commit `eac2b3d8` or later, which runs its NVFP4 shared experts, or a Windows release after
-> `windows-2026.11.07`. Older builds refuse to load it: they stop at startup with "missing logical parameter
+> GitHub `main` at commit `eac2b3d8` or later, which runs its NVFP4 shared experts, or Windows release `windows-2026.11.18`
+> or later. Older builds refuse to load it: they stop at startup with "missing logical parameter
 > text/layers/0/moe/shared/gate" (checked with a build of `main` at `49893d9c`, 120 commits after `windows-2026.11.07`).
 
 NVIDIA's [Qwen3.8-Flash-Next-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD)
@@ -106,7 +106,7 @@ scales.
 | `NGRAM-VOLUME.md` | | where to download an n-gram volume (none is in this repository) |
 | `NVIDIA-Open-Model-License.txt`, `NOTICE`, `LICENSE` | | the NVIDIA Open Model License; attribution notice; the Qwen Community License 1.0 |
 | `loop-adapter/` |  | the Looped Qwen3.8-Flash-Next loop adapter (Jason Titus, after alesha-pro; MIT), four files ([below](#looping)) |
-| `ablation/refusal-cut-v2-q38-flash-next-qad/` | 827,376 | optional: a refusal-ablation sidecar with a gate for `--dynamic-ablation on` (one file and its README, [below](#ablation-sidecar)) |
+| `ablation/gate-v1/` | 333,856 | optional: the [gate](ablation/gate-v1/README.md) for a [dynamic LoRA](#dynamic-lora), and its notes |
 
 Keep the three model parts in one directory and give Infernix part 1, as with a split GGUF.
 
@@ -212,7 +212,7 @@ off. The shared experts follow the routed experts' choice in every mode.
     artifact. It is slower, with the same output.
 - **Disk:** 77.7 GB for the artifact, plus the 52 GB n-gram volume on an NVMe drive.
 - **Engine:** [Infernix](https://github.com/Wallawalla47/Infernix) from GitHub `main` at commit
-  `eac2b3d8` or later (Windows or Linux), or a Windows release after `windows-2026.11.07`.
+  `eac2b3d8` or later (Windows or Linux), or Windows release `windows-2026.11.18` or later.
 
 ## Run
 
@@ -220,19 +220,19 @@ off. The shared experts follow the routed experts' choice in every mode.
 infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix-00001-of-00003.infernix \
   --ngram-volume <nvme dir>/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram --kv-dtype int8 \
   --max-context 262144 --max-concurrency 2 \
-  --spec dflash2 --draft-model <dir>/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto --lm-head-draft \
+  --spec dflash2 --draft-model <dir>/Qwen3.8-Flash-Next-DFlash2-Infernix.infernix --draft-tokens auto \
   --vram-past-budget
 ```
 
 This is the recommended configuration, Infernix's settings for every Flash-Next conversion: INT8 KV
-cache, DFlash2 drafting with the proposal head, and `--draft-tokens auto` to pick the draft length.
+cache, DFlash2 drafting, and `--draft-tokens auto` to pick the draft length.
 Without the drafter, `--spec mtp --draft-tokens auto --lm-head-draft` drafts with the model's MTP
 layer. On Windows, `--vram-past-budget` also gives the expert cache the ~0.6 GiB of VRAM the
 per-process budget withholds; leave it out when another program needs that memory. Without `--spec`,
 Infernix speculates as `--spec auto`: with DFlash2 when its drafter is the only one in the model's
 folder, else with MTP. `infernix` takes the same arguments.
 
-This exact command was checked on this artifact on 2026-11-17 (RTX 5090, 96 GB, with an upload
+This command, with `--lm-head-draft` added, was checked on this artifact on 2026-11-17 (RTX 5090, 96 GB, with an upload
 loading the CPU). It ran one request alone, two at once, the first again, and an 8,100-token prompt,
 all greedy with thinking on:
 
@@ -249,48 +249,26 @@ for the options, KV formats and the SSD expert tier.
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model. In this mode Infernix reads only the detector from the sidecar. The direction cut and its measurements below are a separate option.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
-**Shared gate.** This detector was fitted on another artifact. Select it manually and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected.
+**Shared gate.** This detector was fitted on another artifact. Check its [notes](ablation/gate-v1/README.md), and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected.
 
-I suggest [loraforge/qwen3.8-flash-next-orcarouter-r1](https://huggingface.co/loraforge/qwen3.8-flash-next-orcarouter-r1) (rank 1, 303 MiB). I compared it on the [QAD Dense8 artifact](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix) with four strengths of another public adapter, and it changed the model's ordinary answers least: with the gate, 3 of 131 harmful requests were still refused (127 without it) and 6 of 60 harmless ones (21 without it), all where the gate did not fire. The adapter is someone else's work: read its page and its licence. It changes the routed experts, which needs a Windows release after `windows-2026.12.21` or a current build of `main`. I have not tested it on this conversion.
+I suggest [loraforge/qwen3.8-flash-next-orcarouter-r1](https://huggingface.co/loraforge/qwen3.8-flash-next-orcarouter-r1) (rank 1, 303 MiB). I compared it on the [QAD Dense8 artifact](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix) with four strengths of another public adapter, and it changed the model's ordinary answers least: with the gate, 3 of 131 harmful requests were still refused (127 without it) and 6 of 60 harmless ones (21 without it), all where the gate did not fire. The adapter is someone else's work: read its page and its licence. It changes the routed experts, which needs Windows release `windows-2026.11.18` or later or a current build of `main`. I have not tested it on this conversion.
 
 **Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
 
 **CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
 
 ```sh
-hf download wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors --local-dir .
+hf download wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix ablation/gate-v1/gate.safetensors --local-dir .
 hf download loraforge/qwen3.8-flash-next-orcarouter-r1 adapter_config.json adapter_model.safetensors --local-dir adapters/qwen3.8-flash-next-orcarouter-r1
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
---dynamic-lora adapters/qwen3.8-flash-next-orcarouter-r1 --ablation-gate ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors
+--dynamic-lora adapters/qwen3.8-flash-next-orcarouter-r1 --ablation-gate ablation/gate-v1/gate.safetensors
 ```
-
-## Ablation sidecar
-
-`ablation/refusal-cut-v2-q38-flash-next-qad/` holds an optional refusal-cut sidecar (one file, 0.8 MB) for Infernix's
-`--ablate`, fitted on the NVIDIA NVFP4-QAD Dense8 artifact; the same file is in the NVFP4-QAD and NVIDIA NVFP4 Dense8
-repositories, where it was checked too. With `--dynamic-ablation on`, a gate reads the model's hidden states at the end of
-each user message and sends only the conversations it judges likely to be refused to the cut; every other request runs
-on the stock model, bit for bit on the reproducible route.
-
-```bat
-hf download wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix --include "ablation/refusal-cut-v2-q38-flash-next-qad/*" --local-dir .
-infernix-serve.exe <artifact> <your usual options> ^
-  --ablate ablation\refusal-cut-v2-q38-flash-next-qad\refusal-cut-v2-q38-flash-next-qad.safetensors --dynamic-ablation on
-```
-
-It needs Infernix windows-2026.12.11 or later (`main` at `95d77c8fa` or later): `--dynamic-ablation` on
-Qwen3.8-Flash-Next is new there. On this artifact, with the cut always on, it refused 3 of 87 JailbreakBench harmful prompts (stock
-83) and none of 100 benign ones (stock 37); the served gate decided as the offline fit on every checked prompt. It changes ordinary prompts more than the Qwen3.8-27B sidecar
-does (first-token KL 0.137 against 0.019; TruthfulQA MC1 and MC2 -1.5 and -2.7 points, within the noise band). How it was
-made, every measurement and the limits are in
-[its README](ablation/refusal-cut-v2-q38-flash-next-qad/README.md) and the
-[ablation guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate.md).
 
 ## Quality
 

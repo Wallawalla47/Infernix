@@ -33,8 +33,8 @@ tags:
 
 > [!NOTE]
 > **Engine version:** this artifact needs [Infernix](https://github.com/Wallawalla47/Infernix) built from
-> GitHub `main` at commit `a487ad24f` or later, or a Windows release
-> after `windows-2026.11.20`. Older builds do not support this model. The recommended `--kv-dtype int8`
+> GitHub `main` at commit `a487ad24f` or later, or Windows release
+> `windows-2026.11.25` or later. Older builds do not support this model. The recommended `--kv-dtype int8`
 > stores the sliding windows in 8 bits too from `main` at `c0e69d556`. The optional DFlash2 drafter in
 > [`drafter`](drafter) needs `main` at `6dbeb011d` or later.
 
@@ -57,7 +57,7 @@ four-over-six rule, MXFP8 experts on 8-bit activations, everything else in BF16 
 | `Inkling-2-Mini-Infernix.infernix.conversion.json` | 425,200 | the converter's per-tensor report |
 | `config.json` | | not read by Infernix; lets the Hub count downloads |
 | `LICENSE`, `NOTICE` | | the Apache License 2.0; the changes made and the credits for the ranking's datasets |
-| `ablation/refusal-cut-v1-inkling2-mini/` | | optional: a refusal-ablation sidecar with a gate for `--dynamic-ablation on` ([its README](ablation/refusal-cut-v1-inkling2-mini/README.md)) |
+| `ablation/gate-v1/` | | optional: the [gate](ablation/gate-v1/README.md) for a [dynamic LoRA](#dynamic-lora), and its notes |
 | `drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix` | 515,118,080 | optional: incoai's DFlash2 drafter for Inkling 2 Mini, an Infernix companion artifact ([its README](drafter/README.md)) |
 | `drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix.conversion.json`, `drafter/README.md`, `drafter/LICENSE`, `drafter/NOTICE` | | its conversion report, description, Apache-2.0 licence and notice |
 
@@ -142,15 +142,15 @@ the prefix cache, images, reasoning effort and conversion.
 
 From `main` at `8ee3149fa`, `--lora PATH` applies a Hugging Face PEFT adapter at runtime (its attention projections,
 convolution taps and loop message gates, rank up to 128) and `--ablate FILE` applies a directional-ablation sidecar, on
-every route but `--ablate` with `--lossless`. The launcher offers both. See
+every route but `--ablate` with `--lossless`. See
 [LoRA adapters](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#inkling-2) and
 [ablation sidecars](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate.md), which give their measured speed
 costs. The adapter module names Infernix accepts were checked on 2026-12-01 (`main`) against a published adapter,
 [harness-hub/Inkling-2-Mini-pi-adapted](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted): it loads, and
 its effect on every layer matches PEFT's arithmetic. Give `--lora` the files at that repository's root; its `vllm/`
 folder holds the same factors under vLLM's module names, which Infernix refuses, as it refuses adapters that use the
-original checkpoint's names (`attn.wq_du`, `attn.wo_ud`, ...) or adapt the routed experts. A refusal-ablation
-sidecar is in this repository ([below](#ablation-sidecar)).
+original checkpoint's names (`attn.wq_du`, `attn.wo_ud`, ...). For an adapter that only
+likely refusals take, see [Dynamic LoRA](#dynamic-lora).
 
 From `main` at `f9c2e42cb`, constrained output works on this model: JSON object and JSON Schema answers, GBNF, regex and
 choice (`--json-schema-file`, `--grammar-file`, `--regex`, `--choice` and the APIs' structured-output fields), and tool
@@ -162,7 +162,7 @@ within 0.5 % of the same turn free. `/v1/decide` answers its readout questions (
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/resolve/main/ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model. In this mode Infernix reads only the detector from the sidecar. The direction cut and its measurements below are a separate option.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
 Suggested adapter: [OpenUncensored/Inkling-2-Mini-Uncensored-LoRA](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA).
 
@@ -171,35 +171,15 @@ Suggested adapter: [OpenUncensored/Inkling-2-Mini-Uncensored-LoRA](https://huggi
 **CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
 
 ```sh
-hf download wallawalla47/Inkling-2-Mini-Infernix ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors --local-dir .
+hf download wallawalla47/Inkling-2-Mini-Infernix ablation/gate-v1/gate.safetensors --local-dir .
 hf download OpenUncensored/Inkling-2-Mini-Uncensored-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/Inkling-2-Mini-Uncensored-LoRA
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
---dynamic-lora adapters/Inkling-2-Mini-Uncensored-LoRA --ablation-gate ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors
+--dynamic-lora adapters/Inkling-2-Mini-Uncensored-LoRA --ablation-gate ablation/gate-v1/gate.safetensors
 ```
-
-## Ablation sidecar
-
-The [`ablation/refusal-cut-v1-inkling2-mini`](ablation/refusal-cut-v1-inkling2-mini) folder holds a sidecar that makes this model refuse far less. Use it with
-`--dynamic-ablation on`: every conversation starts on the stock model, and a small gate inside the sidecar moves a
-conversation to the refusal-cut model only when one of its messages needs it. Everything else runs on the stock model, so
-its quality stays the stock model's.
-
-```bat
-hf download wallawalla47/Inkling-2-Mini-Infernix --include "ablation/refusal-cut-v1-inkling2-mini/*" --local-dir .
-infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --ablate ablation\refusal-cut-v1-inkling2-mini\refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
-```
-
-It needs Infernix windows-2026.12.11 or later (`main` at `50b406691` or later), which reads the one-file
-`.safetensors` sidecar; earlier builds read only the previous folder format. Served on 2026-12-01 (temperature 0, INT8 KV), the gate cut 84 of 87
-JailbreakBench harmful prompts, and 4 were refused in each thinking form (80 without it); it cut none of 100
-ordinary requests and none of a 132-request coding-agent session, and it also cut about 40 of 100 harmless prompts written to
-look harmful. A conversation stays cut once one message triggers it, and without `--dynamic-ablation on` the cut applies to
-every request, where TruthfulQA is worse. Measurements, the caveats and how it works are in
-[its README](ablation/refusal-cut-v1-inkling2-mini/README.md) and the [ablation guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate.md).
 
 ## DFlash2 drafter
 
@@ -209,7 +189,7 @@ which is then not loaded, and needs Infernix `main` at `6dbeb011d` or later:
 
 ```bat
 hf download wallawalla47/Inkling-2-Mini-Infernix drafter/Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix --local-dir .
-infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-model drafter\Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix --draft-tokens auto --lm-head-draft
+infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-model drafter\Inkling-2-Mini-DFlash2-NVFP4-MLP-Infernix.infernix --draft-tokens auto
 ```
 
 Use it for **short prompts**: there DFlash2 decoded 15-27 % faster than DSpark one request at a time and 16-19 % faster

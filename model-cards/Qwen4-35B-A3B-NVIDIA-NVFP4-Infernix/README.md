@@ -142,8 +142,8 @@ infernix-serve.exe Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix.infernix --ngram-volume <
 ```
 
 Leave out `--lm-head-draft` with it: after long prompts the full head drafts faster. In the launcher, download it on
-**Discover** and choose it on this model's **Configure** page. It needs a build from `main` of 20 December 2026 or later;
-the release windows-2026.12.15 does not have it.
+**Discover** and choose it on this model's **Configure** page. It needs Infernix windows-2026.12.21
+or later.
 
 It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API. The
 [Qwen4-35B-A3B guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md) covers the routes,
@@ -151,7 +151,7 @@ reasoning effort, tools, images and video, and conversion; everything there appl
 
 ## Dynamic LoRA
 
-For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+For conditional ablation I recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/main/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
 
 Suggested adapter: [caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora](https://huggingface.co/caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora).
 
@@ -164,7 +164,7 @@ hf download wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix ablation/gate-v1/ga
 hf download caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora adapter_config.json adapter_model.safetensors --local-dir adapters/Qwen4-35B-A3B-heretic-v2-trial25-lora
 ```
 
-From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation` and `--lossless` unset.
 
 ```text
 --dynamic-lora adapters/Qwen4-35B-A3B-heretic-v2-trial25-lora --ablation-gate ablation/gate-v1/gate.safetensors
