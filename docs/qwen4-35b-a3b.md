@@ -338,9 +338,11 @@ DFlash2 decodes 1.8-2.2 times as fast as MTP on every prompt, so `--spec auto` t
 10.8 % faster on the word problem, 2.8 % slower on the code and 1.6 % faster or more on the quadratic (measured with
 Flash-Next's draft costs). With this model's own costs (a verified draft about 0.09 of a plain round, against
 Flash-Next's 0.31) the automatic length decodes 3.5-9 % faster than with Flash-Next's and 0-8 % faster than 7 drafts
-every round. Drafting never changes a request's output while it decodes alone: on both artifacts the drafted runs
-give the plain runs' text, since
-every decode and verification width computes a column alike.
+every round. On both artifacts these drafted runs gave the plain runs' text. That does not hold for every request on the
+default route: a round of more than 8 columns runs other attention kernels, so a greedy reply can part from plain
+decoding's at a near-tie, and because the width follows measured times, from its own in another run (2027-01-01,
+DFlash2: 1 to 4 of 24 greedy replies between two runs of a server; MTP: none). `--reproducible` always gives the same
+output.
 
 The MTP figures above are the MTP drafter as first published. With Qwen's republished MTP heads (2026-12-07, see
 [Convert](#convert)), on release windows-2026.12.07 (2026-12-08, the same prompts and settings, each run twice; Dense8
