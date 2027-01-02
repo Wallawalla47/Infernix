@@ -287,15 +287,8 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) b16_grouped_kernel(con
 template <class G, Matrix M, class S, bool SharedJobs, bool kLora = false>
 void launch_b16(const Call& call, std::int32_t pass, cudaStream_t stream) {
     constexpr int bytes = static_cast<int>(sizeof(typename S::Storage));
-    // Static: MSVC 2022 rejects the lambda's use of an automatic constexpr local (C2326).
     static constexpr auto kernel = b16_grouped_kernel<G, M, S, SharedJobs, kLora>;
-    static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                        cudaSharedmemCarveoutMaxShared));
-        return true;
-    }();
-    (void)configured;
+    (void)detail::reserve_dynamic_shared<kernel, bytes, true>();
     // One resident wave of this shape's CTAs (persistent_ctas() counts the A4 schedule's).
     const int ctas = persistent_ctas() / Schedule::kMinBlocksPerSm * S::kPerSm;
     kernel<<<ctas, S::kThreads, bytes, stream>>>(call, pass);

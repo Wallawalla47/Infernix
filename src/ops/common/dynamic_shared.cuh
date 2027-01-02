@@ -1,9 +1,7 @@
 #pragma once
 
-// A kernel's dynamic shared memory. The attribute that lets a launch take more than the 48 KiB every kernel may is
-// raised once per kernel and size; the first call's result is kept and checked at every call, so a failure is
-// reported at each launch that needs it rather than by an unrelated later error check.
-
+// Dynamic shared memory and carveout are context-local kernel settings.
+#include "core/launch_context.h"
 #include "core/device.h" // CUDA_CHECK
 
 #include <cuda_runtime.h>
@@ -11,10 +9,18 @@
 namespace infernix::ops::detail {
 
 // Raises `Kernel`'s dynamic shared-memory limit to `Bytes` and returns `Bytes`, the launch's dynamic size.
-template <auto Kernel, int Bytes>
+template <auto Kernel, int Bytes, bool PreferShared = false>
 int reserve_dynamic_shared() {
-    static const cudaError_t status = cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-    CUDA_CHECK(status);
+    static thread_local LaunchSetting setting;
+    setting.ensure(launch_context(), [] {
+        if constexpr (Bytes > 0) {
+            CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+        }
+        if constexpr (PreferShared) {
+            CUDA_CHECK(cudaFuncSetAttribute(Kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                            cudaSharedmemCarveoutMaxShared));
+        }
+    });
     return Bytes;
 }
 

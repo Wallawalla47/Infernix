@@ -26,6 +26,7 @@ add_library(infernix_core STATIC
   host_memory_worker.cpp
   host_worker_pool.cpp
   io_priority.cpp
+  launch_context.cpp
   link_probe.cu
   power_throttling.cpp
   range_batch.cu

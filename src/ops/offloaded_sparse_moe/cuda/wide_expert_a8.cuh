@@ -341,15 +341,8 @@ struct DownEpilogueA8 {
 template <class Shape, class Epilogue, class S = ScheduleA8>
 void launch_a8(const Call& call, std::int32_t pass, const Epilogue& epilogue, cudaStream_t stream) {
     constexpr int bytes = static_cast<int>(sizeof(StorageA8T<S>));
-    // Static: MSVC 2022 rejects the lambda's use of an automatic constexpr local (C2326).
     static constexpr auto kernel = grouped_kernel_a8<Shape, Epilogue, S>;
-    static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                        cudaSharedmemCarveoutMaxShared));
-        return true;
-    }();
-    (void)configured;
+    (void)detail::reserve_dynamic_shared<kernel, bytes, true>();
     // One resident wave of this schedule's CTAs (persistent_ctas() counts the A4 schedule's).
     const int ctas = persistent_ctas() / Schedule::kMinBlocksPerSm * S::kMinBlocksPerSm;
     kernel<<<ctas, S::kThreads, bytes, stream>>>(call, pass, epilogue);
