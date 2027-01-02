@@ -253,7 +253,7 @@ def main() -> None:
     recipe = Recipe(model)
     apply_quasar_recipe(model, recipe, {"quantized": base}, args.q8_scope)
     if args.proposal:
-        add_official_proposal(
+        ranking_sha256 = add_official_proposal(
             recipe, ranking=args.ranking, rows=args.proposal_rows)
     # One open of the reference serves its head policies, its identity and its payload: the three come from the same
     # artifact, whatever happens to the file afterwards.
@@ -298,6 +298,7 @@ def main() -> None:
         provenance["proposal"] = {
             "rows": args.proposal_rows,
             "ranking": str(args.ranking),
+            "ranking_sha256": ranking_sha256,
             "method": ("indexed proposal head gathered from the QUASAR output "
                        "head, grouped_absmax; dflash2/final_hidden head uses "
                        "declared for the grafted dflash2 component"),

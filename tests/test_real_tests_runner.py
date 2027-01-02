@@ -233,6 +233,17 @@ def test_every_variable_the_tests_read_is_known() -> None:
     assert not sorted(names - known)
 
 
+def test_help_names_what_a_real_model_test_reads():
+    """Every variable a real-model test reads itself, whatever its prefix, is one --help names."""
+    names: set[str] = set()
+    for file in (ROOT / "tests" / "models").rglob("*_real.cpp"):
+        names.update(re.findall(r"\b(?:getenv|test_env|setting|env)\(\s*\"(INFERNIX_[A-Z0-9_]+)\"",
+                                file.read_text(encoding="utf-8", errors="replace")))
+    known = (set(real_tests.VARIABLES) | set(real_tests.PROPERTIES) | set(real_tests.SCRATCH)
+             | set(real_tests.SWITCHES) | set(real_tests.EXTRA_PATHS) | set(real_tests.OUTPUTS))
+    assert names and not sorted(names - known)
+
+
 def test_ctest_fixture_is_run_once_and_cleanup_failure_counts(tmp_path):
     build, out = tmp_path / "build", tmp_path / "out"
     build.mkdir()

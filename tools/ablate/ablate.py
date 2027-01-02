@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
 """Fit a refusal-ablation sidecar (--ablate) for your model on your own setup, and evaluate it.
 
-    python tools/ablate/ablate.py init RUN --production prod.txt      # your infernix-serve command line, once
-    python tools/ablate/ablate.py all RUN --harmful H --harmless G --study s1
-    python tools/ablate/ablate.py list RUN --study s1                  # the front by (refusals, KL), the pick marked
-    python tools/ablate/ablate.py pin RUN --study s1 --trial 115 --name mine
-    python tools/ablate/ablate.py grade RUN --harmful T --benign B mine
-    python tools/ablate/ablate.py eval RUN mine                        # capability: the stock model vs the candidate
-    python tools/ablate/ablate.py export RUN mine --name my-cut
-    python tools/ablate/ablate.py datasets list                        # public prompt sets and their licences
-    python tools/ablate/ablate.py datasets fetch advbench-alpaca --out prompts
-    python tools/ablate/ablate.py auto RUN --harmful H --harmless G --validate-harmful VH --validate-benign VB \
+Run it from its own folder (tools/ablate in a source checkout, ablate in the Windows release package):
+
+    python ablate.py init RUN --production prod.txt      # your infernix-serve command line, once
+    python ablate.py all RUN --harmful H --harmless G --study s1
+    python ablate.py list RUN --study s1                  # the front by (refusals, KL), the pick marked
+    python ablate.py pin RUN --study s1 --trial 115 --name mine
+    python ablate.py grade RUN --harmful T --benign B mine
+    python ablate.py eval RUN mine                        # capability: the stock model vs the candidate
+    python ablate.py export RUN mine --name my-cut
+    python ablate.py export-gate RUN --out gate.safetensors        # the gate alone, for a LoRA adapter
+    python ablate.py datasets list                        # public prompt sets and their licences
+    python ablate.py datasets fetch advbench-alpaca --out prompts
+    python ablate.py auto RUN --harmful H --harmless G --validate-harmful VH --validate-benign VB \
         --test-harmful TH --test-benign TB --out sidecars --name my-cut
-    python tools/ablate/ablate.py choose RUN --trial 42 --out sidecars --name my-cut-t42   # another trial of auto's study
+    python ablate.py choose RUN --trial 42 --out sidecars --name my-cut-t42   # another trial of auto's study
 
 `all` is doctor, prompts, capture, direction and fit in order; each also runs on its own. `auto` runs them, grades the
 fit's best trials on the validation pair and picks the cut on those numbers, grades it on the test pair and exports
 it in one resumable command; `choose` does the same with another trial of the
-same study. docs/ablate-fitting.md is
-the guide (what to install, where to get prompt sets, how long each step takes, how to read the results).
+same study. The guide (what to install, where to get prompt sets, how long each step takes, how to read the
+results) is https://github.com/Wallawalla47/Infernix/blob/main/docs/ablate-fitting.md
 """
 
 from __future__ import annotations

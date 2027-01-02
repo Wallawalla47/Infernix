@@ -247,6 +247,8 @@ int main() {
                 check(got.gate && got.matches(got.gate->cut ? adapted[i] : stock[i]),
                       "multi-chunk prompt uses one consistent adapter decision");
             }
+        } else {
+            std::printf("SKIP: set INFERNIX_DYNAMIC_LORA for the conditional-LoRA checks\n");
         }
         std::optional<Engine> only(infernix::test::start_engine(generation(target, draft, sidecar, true)));
         Engine& engine = *only;

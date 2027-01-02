@@ -76,7 +76,7 @@ def test_verify_artifact_fails_when_nothing_was_compared(monkeypatch: pytest.Mon
 
     model = type("Model", (), {"parameters": {}, "components": {}})()
     monkeypatch.setattr(verify_artifact, "replay_recipe",
-                        lambda *_: type("Prepared", (), {"uses": (), "auxiliaries": ()})())
+                        lambda *_, **__: type("Prepared", (), {"uses": (), "auxiliaries": (), "weights": ()})())
     monkeypatch.setattr(verify_artifact, "SafetensorsSource", Opened)
     monkeypatch.setattr(verify_artifact, "Artifact", Opened)
     monkeypatch.setattr(verify_artifact.qwen4, "build_model", lambda *_, **__: model)

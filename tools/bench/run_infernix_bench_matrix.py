@@ -516,14 +516,16 @@ def run_command(command: Sequence[str], stdout_path: Path, stderr_path: Path) ->
     with stdout_path.open("w", encoding="utf-8") as stdout, stderr_path.open(
         "w", encoding="utf-8"
     ) as stderr:
-        process = subprocess.run(
-            list(command),
-            cwd=REPO_ROOT,
-            text=True,
-            stdout=stdout,
-            stderr=stderr,
-            check=False,
-        )
+        with gpu_session.child_options() as lease:
+            process = subprocess.run(
+                list(command),
+                cwd=REPO_ROOT,
+                text=True,
+                stdout=stdout,
+                stderr=stderr,
+                check=False,
+                **lease,
+            )
     return process.returncode
 
 

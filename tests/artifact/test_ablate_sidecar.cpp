@@ -245,7 +245,7 @@ int main() {
         try {
             (void)AblateSidecar::load(t.dir / "sidecar.json", kLayers, kH, {});
         } catch (const std::exception& error) { err = error.what(); }
-        threw(err, "launcher's Convert", "an old sidecar.json is refused, naming the launcher's converter");
+        threw(err, "export its run again", "an old sidecar.json is refused, naming what replaces it");
     }
     {
         Scratch t("missing");

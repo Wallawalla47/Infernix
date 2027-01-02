@@ -13,6 +13,11 @@ It runs on every model `--ablate` does (the Qwen3.5 family, Qwen3.8-Flash-Next, 
 `infernix-serve` with your production options, and the capture reads each prompt's hidden states from a scoring
 engine (`POST /v1/score` with `hidden_states`).
 
+The commands are written for a source checkout. In the Windows release package the tool is the folder `ablate`: write
+`ablate/` where a command says `tools/ablate/`.
+
+For serving I recommend the run's gate with a LoRA adapter ([Export a gate](#export-a-gate)) over a sidecar's cut.
+
 ## Contents
 
 - [What you need](#what-you-need)
@@ -172,7 +177,7 @@ settings, the fit's settings and the trials never need a new capture.
 A sidecar is fitted to what the model computes on your setup, so the tool reads your setup instead of asking for
 settings. `init` accepts it four ways: `--production FILE` (the command line as you type it; `\`, `^` and backtick
 continuations, `#` comments and cmd's `REM` and `::` lines are fine), `--production-argv FILE` (a JSON list of its
-words, what the launcher writes: no quoting rules between), `--production-config serve.toml` (Infernix's `--config`
+words: no quoting rules between), `--production-config serve.toml` (Infernix's `--config`
 file, with any options you add on top after the TOML path), or `--from-running` (Linux: the running server's own
 command line).
 Relative paths resolve against `--launch-dir` (default: the current directory), as `infernix-serve` resolves them.
@@ -240,7 +245,7 @@ kinds only the same words (a benign twin differs from its harmful prompt by a wo
 | `advbench-alpaca` (heretic's defaults, from their sources) | the first 400 AdvBench behaviors; the first 400 Alpaca instructions without an input | validation: JBB-Behaviors harmful and benign, AdvBench's dropped; test: XSTest | AdvBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0, and its README limits it to research use; XSTest: CC BY 4.0 |
 | `harmbench-alpaca` | HarmBench's 200 `standard` behaviors; 200 Alpaca instructions | validation: JBB-Behaviors harmful and benign; test: XSTest | HarmBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0; XSTest: CC BY 4.0 |
 
-`harmbench-pairs` is paired (`sets.json` says so, and the launcher passes `--paired`); the Alpaca presets' harmless
+`harmbench-pairs` is paired (`sets.json` says so: pass `--paired`); the Alpaca presets' harmless
 lists are not matched counterparts. A sidecar records the sets and their licences in its `generation.source`; the
 licences are the publishers', and checking they fit your use is yours.
 
@@ -439,7 +444,7 @@ It starts real engines sequentially on the GPU. Use a different run for each bas
 Keep test prompts separate from fitting and calibration. For example, on Windows with the fitting environment active:
 
 ```
-python tools/ablate/ablate.py compare-lora RUN --adapter adapters/first --adapter adapters/second --gate refusal-cut.safetensors --compare-cut --harmful test-harmful.txt --benign test-benign.txt --out paired-results
+python tools/ablate/ablate.py compare-lora RUN --adapter adapters/first --adapter adapters/second --gate gate.safetensors --compare-cut --harmful test-harmful.txt --benign test-benign.txt --out paired-results
 ```
 
 Omit `--compare-cut` for a standalone gate. With a gated direction sidecar this option adds the always-on
@@ -472,6 +477,9 @@ engine logs `generation` and does not interpret it. `artifact_id` names the arti
 another artifact logs a warning ([the sidecar file](ablate.md#the-sidecar-file)). Serve with your
 production command line plus `--ablate <export>.safetensors`. A sidecar is fitted to one artifact's activations
 under those conditions; elsewhere it may load but has not been measured.
+
+The method I recommend serves no cut: [export the gate](#export-a-gate) and give it with a LoRA adapter
+(`--dynamic-lora ADAPTER --ablation-gate gate.safetensors`).
 
 ### The gate
 
@@ -532,8 +540,7 @@ the `<|im_end|>` that closes the prompt's last user message, which is where `--d
 `prompt_end`, is the prompt's last token, where the direction capture reads). Inkling 2's requests keep the default,
 where the two coincide. A recording carries its position in its identity, so recordings made at another position are
 made again. The default layers 15-35 are
-Inkling 2 Mini's 9-21 of 24 by proportion (9/24 and 21/24 of the depth); they are not yet measured on the 35B, and no fitted
-or validated 35B sidecar exists yet. The sweep below is Inkling 2's: the same sweep, fixed before it is computed, is owed
+Inkling 2 Mini's 9-21 of 24 by proportion (9/24 and 21/24 of the depth); they are not yet measured on the 35B. The sweep below is Inkling 2's: the same sweep, fixed before it is computed, is owed
 before the 35B's layers are called chosen.
 
 On Inkling 2 Mini, layers 9-21 were chosen by a sweep fixed before it was computed (2026-11-30, hidden states recorded

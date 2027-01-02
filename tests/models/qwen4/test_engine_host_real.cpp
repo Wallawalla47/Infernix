@@ -270,6 +270,8 @@ INFERNIX_REAL_TEST(engine_host) {
         }
         if (const char* adapter = ::infernix::test::test_env("INFERNIX_QWEN4_LORA"); adapter != nullptr && *adapter != '\0') {
             lora_alpha_case(artifact, host, prompt, adapter);
+        } else {
+            std::printf("SKIP: set INFERNIX_QWEN4_LORA for the LoRA alpha case\n");
         }
         host.release();
         check(host.kept_bytes() == 0, "release() frees them");

@@ -426,6 +426,8 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                   "conditional LoRA and stock lanes share decode rounds");
             check(mixed.off == adapted && mixed.on == plain["conv on"], "conditional LoRA matches both independent arms");
             check(run(engine, conversation(false), kPairDecode) == adapted, "known turn reuses the LoRA route");
+        } else {
+            std::printf("SKIP: set INFERNIX_DYNAMIC_LORA for the conditional-LoRA checks\n");
         }
         Outcome stock_single;
         {
@@ -621,6 +623,8 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                   "DFlash2: the cut request equals the always-on sidecar's under the same drafter");
             check(pair.on.gate && !pair.on.gate->cut && pair.on == ref["on"],
                   "DFlash2: the stock request equals the plain run's under the same drafter");
+        } else {
+            std::printf("SKIP: set INFERNIX_QWEN4_DFLASH2 for the DFlash2 checks\n");
         }
         {
             // The default route (fast paths on, the resident 4,096-token chunk): pair calls probe their head, and a call

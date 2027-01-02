@@ -222,7 +222,8 @@ def held(lock: Path | None, what: str):
 def reply(exe: Path, args: list[str], seconds: int) -> dict:
     start = time.time()
     try:
-        done = subprocess.run(engine_command(exe) + args, capture_output=True, timeout=seconds)
+        with gpu_session.child_options() as lease:
+            done = subprocess.run(engine_command(exe) + args, capture_output=True, timeout=seconds, **lease)
     except subprocess.TimeoutExpired:
         return {"exit": "timeout", "ok": False, "seconds": round(time.time() - start), "text": "", "said": ""}
     text = done.stdout.decode("utf-8", "replace")

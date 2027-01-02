@@ -13,6 +13,7 @@ from . import serve_flags as SF
 from .engine import Engine
 from .run import artifact_id
 
+TOOL = Path(__file__).resolve().parents[1]  # holds the requirements files
 REQUIRED = {"numpy": "numpy", "optuna": "optuna"}
 OPTIONAL_EVAL = {"lm_eval": "lm-eval (only for `eval`)"}
 
@@ -34,8 +35,8 @@ def check(run, log=print) -> int:
             say(True, f"{label} {getattr(m, '__version__', '')}".strip())
         except ImportError:
             say(None if module in OPTIONAL_EVAL else False,
-                f"{label} is not installed (pip install -r tools/ablate/requirements"
-                + ("-eval" if module in OPTIONAL_EVAL else "") + ".txt)")
+                f"{label} is not installed (pip install -r "
+                f"{TOOL / ('requirements-eval.txt' if module in OPTIONAL_EVAL else 'requirements.txt')})")
 
     prod = run.production
     say(run.serve_binary.is_file(), f"infernix-serve: {run.serve_binary}")

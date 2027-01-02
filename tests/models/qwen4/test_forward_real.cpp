@@ -16,7 +16,7 @@
 // KV is a KV-cache storage: bf16 (default), int8, fp8, nvfp4 or k8v4.
 //
 // With --screened-heads (an artifact converted with --proposal --screen-heads) the test compares the
-// screened LM head and the screened proposal head with the exact heads at every position of TOKENS
+// LM head's screen and the screened proposal head with the exact heads at every position of TOKENS
 // (check_screened_heads).
 //
 // With --cpu-columns the test checks that calls the Program serves with the CPU expert service
@@ -1063,8 +1063,8 @@ bool check_decode_widths(const q4::execution::Parameters& parameters, DeviceCont
 
 // --screened-heads (B-03): the screened heads on the artifact's own heads and 2-bit screens (an artifact
 // converted with --proposal --screen-heads), over real hidden states: the final mixer's output at every
-// position of TOKENS' prefill. Per position: the screened LM head's argmax (ops::screened_head_logits; the
-// screen is a DSpine2 drafter's) against the exact head's, and the screened proposal head's draft and
+// position of TOKENS' prefill. Per position: whether the exact LM head's argmax is among the rows its screen
+// lists (ops::screened_head_rows; the screen is a DSpine2 drafter's), and the screened proposal head's draft and
 // four ranks (ops::screened_head_top, the MTP drafter's screened head) against the exact proposal
 // head's; the normalizer's error is reported. The policy is the Forward's (margin 5, 64 rows). Fails
 // when either agreement is below 99.5 % (Basalt reports 99.93 % for its draft screen).
@@ -1129,39 +1129,32 @@ bool check_screened_heads(const q4::execution::Parameters& parameters, DeviceCon
         index.resize(static_cast<std::size_t>(k));
         return index;
     };
-    // The argmax over [0, limit) of column t's BF16 values, the lowest row on ties (ops::argmax's rule).
-    const auto argmax = [&](const std::vector<float>& logits, std::int32_t rows, std::int32_t t, std::int32_t limit) {
-        const float* column = logits.data() + static_cast<std::size_t>(t) * rows;
-        int best            = 0;
-        for (int r = 1; r < limit; ++r) {
-            if (bf16(column[r]) > bf16(column[best])) { best = r; }
-        }
-        return best;
-    };
     std::int64_t positions = 0, verify_same = 0, draft_same = 0, ranks_same = 0;
     double normalizer_sum = 0.0, normalizer_worst = 0.0;
     DeviceBuffer exact_buffer(static_cast<std::size_t>(V) * ops::kScreenedHeadMaxColumns * 4);
-    DeviceBuffer screened_buffer(static_cast<std::size_t>(V) * ops::kScreenedHeadMaxColumns * 4);
+    DeviceBuffer listed_buffer(static_cast<std::size_t>(policy.rescored) * ops::kScreenedHeadMaxColumns * 4);
+    DeviceBuffer counts_buffer(static_cast<std::size_t>(ops::kScreenedHeadMaxColumns) * 4);
     DeviceBuffer outputs(4096);
     for (std::int32_t first = 0; first < n; first += ops::kScreenedHeadMaxColumns) {
         const std::int32_t cols = std::min(ops::kScreenedHeadMaxColumns, n - first);
         const Tensor xs(static_cast<std::byte*>(hidden.p) + static_cast<std::size_t>(first) * H * 2, DType::BF16, {H, cols});
         auto scope = work.scope();
-        // The LM head: exact (the text head's projection) against screened.
-        Tensor exact(exact_buffer.p, DType::FP32, {V, cols}), screened(screened_buffer.p, DType::FP32, {V, cols});
+        // The LM head: the exact argmax (the text head's projection) among the rows the screen lists.
+        Tensor exact(exact_buffer.p, DType::FP32, {V, cols});
         if (parameters.output_head_weight) {
             ops::projection_fp32(xs, parameters.output_head_weight->weight, exact, device.stream);
-            ops::screened_head_logits(xs, Tensor{}, parameters.output_head_weight->weight, *parameters.output_head_screen, valid,
-                                      policy, screened, work, device.stream);
         } else {
             const Tensor* head[] = {&parameters.output_head};
             ops::projection_fp32(xs, head, exact, device.stream);
-            ops::screened_head_logits(xs, parameters.output_head, Weight{}, *parameters.output_head_screen, valid, policy,
-                                      screened, work, device.stream);
         }
+        Tensor listed(listed_buffer.p, DType::I32, {policy.rescored, cols}), counts(counts_buffer.p, DType::I32, {cols}), no_logits;
+        ops::screened_head_rows(xs, Tensor{}, Weight{}, *parameters.output_head_screen, valid, 1, policy, listed, no_logits,
+                                counts, work, device.stream);
         device.synchronize();
-        const auto exact_host    = to_float(exact_buffer, static_cast<std::size_t>(V) * cols);
-        const auto screened_host = to_float(screened_buffer, static_cast<std::size_t>(V) * cols);
+        const auto exact_host = to_float(exact_buffer, static_cast<std::size_t>(V) * cols);
+        std::vector<std::int32_t> got_listed(static_cast<std::size_t>(policy.rescored) * cols), got_counts(static_cast<std::size_t>(cols));
+        check(cudaMemcpy(got_listed.data(), listed.data, got_listed.size() * 4, cudaMemcpyDeviceToHost), "listed rows");
+        check(cudaMemcpy(got_counts.data(), counts.data, got_counts.size() * 4, cudaMemcpyDeviceToHost), "listed counts");
         // The proposal head: exact logits, and the screened draft (one rank with tokens) and four ranks.
         Tensor proposal(exact_buffer.p, DType::FP32, {R, cols});
         ops::projection_fp32(xs, draft.rows->weight, proposal, device.stream);
@@ -1181,7 +1174,8 @@ bool check_screened_heads(const q4::execution::Parameters& parameters, DeviceCon
         check(cudaMemcpy(got_lp1.data(), lp1.data, got_lp1.size() * 4, cudaMemcpyDeviceToHost), "log-probabilities");
         for (std::int32_t t = 0; t < cols; ++t) {
             ++positions;
-            verify_same += argmax(exact_host, V, t, valid) == argmax(screened_host, V, t, valid);
+            const auto* rows_t = got_listed.data() + static_cast<std::size_t>(t) * policy.rescored;
+            verify_same += std::find(rows_t, rows_t + got_counts[t], top(exact_host, V, t, valid, 1)[0]) != rows_t + got_counts[t];
             const auto best = top(proposal_host, R, t, R, 4);
             draft_same += got_drafts[t] == ids[best[0]];
             bool ranks = true;
@@ -1199,7 +1193,7 @@ bool check_screened_heads(const q4::execution::Parameters& parameters, DeviceCon
         }
     }
     const double verify_rate = 100.0 * verify_same / positions, draft_rate = 100.0 * draft_same / positions;
-    std::printf("screened heads over %lld positions: LM head argmax same as the exact head %.3f%%; draft same as the "
+    std::printf("screened heads over %lld positions: the exact LM head's argmax listed %.3f%%; draft same as the "
                 "exact proposal head's argmax %.3f%%, all four ranks %.3f%%; draft log-probability error mean %.4f, "
                 "worst %.4f nats\n",
                 static_cast<long long>(positions), verify_rate, draft_rate, 100.0 * ranks_same / positions,

@@ -731,6 +731,9 @@ def run_comparison(ctrl_flags, treat_flags, groups, dropped):
     # Production was just closed; make sure its GPU memory is fully released before loading the
     # control model (otherwise the control serve can OOM on a GPU still holding the old model).
     failure = None
+    # An earlier run's marker must not stand beside this one's failure.
+    if os.path.exists(DONE):
+        os.remove(DONE)
     try:
         wait_gpu_idle()
         # NInfer cannot start at the bat's 220000 context (1 GiB default KV headroom);

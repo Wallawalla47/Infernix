@@ -624,7 +624,11 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         // with --lora alone, and a selected one has those of an engine whose one adapter is both.
         const AlwaysOn always_on = always_on_adapter();
         std::vector<std::filesystem::path> loops{{}};
-        if (const char* path = std::getenv("INFERNIX_TEST_LOOP_ADAPTER"); path != nullptr && *path) { loops.emplace_back(path); }
+        if (const char* path = std::getenv("INFERNIX_TEST_LOOP_ADAPTER"); path != nullptr && *path) {
+            loops.emplace_back(path);
+        } else {
+            std::printf("SKIP: set INFERNIX_TEST_LOOP_ADAPTER for the arms with a loop adapter\n");
+        }
         for (const std::filesystem::path& loop : loops) {
             const std::string at = loop.empty() ? "both adapters: " : "both adapters and a loop: ";
             const auto start     = [&](std::uint32_t lanes, const std::filesystem::path& lora, bool gated) {

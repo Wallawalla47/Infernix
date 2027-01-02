@@ -103,8 +103,9 @@ def run_tests(tests, sanitizer, out, unbuilt):
         command = [sanitizer, "--tool", "memcheck", "--report-api-errors", "no", "--require-cuda-init", "no", "--log-file", str(report), *test["command"]]
         with open(report.with_suffix(".log"), "wb") as said:
             try:
-                code = subprocess.run(command, cwd=test["cwd"], env={**os.environ, **test["env"]}, stdout=said, stderr=subprocess.STDOUT,
-                                      timeout=10 * test["seconds"]).returncode
+                with gpu_session.child_options() as lease:
+                    code = subprocess.run(command, cwd=test["cwd"], env={**os.environ, **test["env"]}, stdout=said, stderr=subprocess.STDOUT,
+                                          timeout=10 * test["seconds"], **lease).returncode
             except subprocess.TimeoutExpired:
                 code = None
         text = report.read_text(encoding="utf-8", errors="replace") if report.exists() else ""

@@ -214,7 +214,8 @@ def run_arm(args, arm, flags, tasks):
     trace.unlink(missing_ok=True)  # a trace from an earlier run must not stand in for this one
     co.source_path(trace).unlink(missing_ok=True)
     with open(out / f'{arm}.log', 'wb') as log, open(out / f'{arm}.requests.jsonl', 'w', encoding='utf-8') as rows:
-        process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, creationflags=creation)
+        with gpu_session.child_options() as lease:
+            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, creationflags=creation, **lease)
         try:
             wait_ready(process, args.port)
             for index, (name, domain, body) in enumerate(tasks):

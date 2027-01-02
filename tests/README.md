@@ -85,7 +85,7 @@ Admission takes an exclusive Windows handle or Linux flock on
 driver holds a shared handle for its lifetime. An admission lock serializes changes of owner.
 The marker identifies the group but grants no reservation on its own. The wrapper passes the
 handle to its command, so killing the wrapper cannot release a still-running child's reservation.
-Separate checkoutsSeparate checkouts
+Separate checkouts
 on the same host can set `INFERNIX_GPU_LOCK` to the same absolute path. This assumes one
 test GPU. The file persists after release. Never delete it or use its existence to decide
 whether the card is busy. Ordinary product launches, older builds without the fixture,
@@ -480,9 +480,10 @@ INFERNIX_QWEN4_NGRAM=G:/out/qwen3_8_flash_next.ninfer.ngram \
 ```
 
 That runs the family's groups (`infernix_qwen4_{long,core,hooks,fp4,dflash2}_group_real_test`, listed with
-their cases in `tests/models/qwen4/tests.cmake`) and its entries of their own: `speculative_sampling`,
-`engine_host` (a cold start against warm ones), `memory_exhausted` (it exhausts the device), and the cases that
-skip by design on most artifacts (`wide_plan_a4`, `fork_route_rows`, `dynamic_ablation`). One case alone:
+their cases in `tests/models/qwen4/tests.cmake`) and its entries of their own (the `SOLO` cases there), such as
+`speculative_sampling`, `engine_host` (a cold start against warm ones), `memory_exhausted` (it exhausts the device),
+`lora`, `expert_placement` and the cases that skip by design on most artifacts (`wide_plan_a4`, `fork_route_rows`,
+`dynamic_ablation`). One case alone:
 `ctest --test-dir build -L real_case -R infernix_qwen4_decide_real_test`, or
 `infernix_qwen4_real_cases decide` with the variables set.
 
@@ -625,7 +626,7 @@ across a resource tier, prefix continuation, and workspace bounds:
 INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_6_27b.ninfer \
 INFERNIX_PREFIX_REAL_SCENARIO=attention INFERNIX_TEST_KV_DTYPE=fp8 \
 INFERNIX_TEST_SPECULATIVE=mtp INFERNIX_TEST_BATCH=2 \
-  ./build/tests/infernix_qwen3_5_prefix_real_test
+  ./build/tests/infernix_qwen3_5_real_cases prefix
 ```
 
 KV choices are `bf16`, `int8`, `fp8`, `nvfp4`, `k8v4` and `k4v2`; backend choices are
@@ -648,7 +649,7 @@ INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
   ./build/tests/infernix_qwen3_5_native_transactions_test dflash2
 
 INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_6_35b_a3b.infernix \
-  ./build/tests/infernix_qwen3_5_invariance_real_test mtp
+  ./build/tests/infernix_qwen3_5_real_cases invariance mtp
 
 INFERNIX_TEST_ARTIFACT=$PWD/out/qwen3_8_27b_nvfp4.ninfer \
   ctest --test-dir build -R infernix_qwen3_5_resume_cold_real_test --output-on-failure
@@ -967,7 +968,7 @@ route. `withdrawal` reports a row as non-finite (`runtime::testing::set_nonfinit
 decode and beside another lane, requires the prefix cache and its file to hold what they held before, and checks the
 `cache_created_prompt_tokens` the retries report; `requests` checks concurrent requests, a cancellation inside the decode
 rounds and a thinking budget's forced tokens under penalties; `branch` requires a prompt that shares a long beginning with two others to
-start where the second parted from the first, with an uncached run's tokens (Nano and Muse Glimmer); `paused` and `paused_prompt` fail a request after a pause
+start where the second parted from the first, with an uncached run's tokens (Qwen4, Nano and Muse Glimmer); `paused` and `paused_prompt` fail a request after a pause
 (in its decode, in its prompt) and a resume; `memory` sweeps device memory shortages over a request's work
 (Inkling 2, Nano and Muse Glimmer; the Qwen families' own tests run the same steps); `reply` requires a next turn that repeats
 a reply to resume at its end and to go on as the reply would have, on the default route, and where replies are kept on the
@@ -1034,7 +1035,7 @@ positional backend is `none`, `mtp`, `dflash` or `dflash2`. Each backend require
 Public-HTTP latency and output gaps are measured separately by the
 [TTFT campaign](../tools/bench/ttft/README.md).
 
-`infernix_qwen3_5_tools_real_test [none|mtp|dflash|dflash2] [graph|eager|basic|replay|cancel] [concurrency]`
+`infernix_qwen3_5_real_cases tools [none|mtp|dflash|dflash2] [graph|eager|basic|replay|cancel] [concurrency]`
 uses `INFERNIX_TEST_ARTIFACT` for strict tools, thinking, raw continuation, mixed batches, and
 call/result prefix reuse, and required-tool → JSON continuation with committed constraint observations.
 `basic` checks default constraints with open/complex schemas, continuation,
@@ -1048,7 +1049,7 @@ closed-object and positional-array intersections, draft-07 tuples, recursive con
 numeric endpoints and JSON publication rounding. HTTP parsing tests check schema-number precision
 before protocol adapters serialize the schema.
 
-`infernix_qwen3_5_grammar_real_test [none|mtp|dflash|dflash2] [graph|eager] [concurrency] [vision]` uses
+`infernix_qwen3_5_real_cases grammar [none|mtp|dflash|dflash2] [graph|eager] [concurrency] [vision]` uses
 `INFERNIX_TEST_DRAFT_TOKENS` to override the default draft count of three,
 `INFERNIX_TEST_NGRAM_DRAFT_TOKENS` to add n-gram copy rounds, `INFERNIX_TEST_DRAFT_TREE_NODES` to give
 DFlash2 a tree width for every batch size (constrained rounds still verify chains), and
@@ -1174,8 +1175,8 @@ The Qwen4 tests take one artifact at a time. The default is the list's `rc` (Fla
 it. The invariance case would run every comparison with `INFERNIX_TEST_LORA` and `INFERNIX_TEST_LOOP_ADAPTER`, so a test
 that holds it does not get them from the list.
 
-Switches change what a test does. Some other variables name a file that adds to a run, such as an ablation file or
-an expert stripe. The runner leaves both to you: `--help` names them all.
+Switches change what a test does. Some other variables name a file that adds to a run, such as an ablation file, a
+LoRA adapter or an expert stripe. The runner leaves both to you: `--help` names them all.
 
 Mistral 5 Nano's variables:
 
@@ -1216,11 +1217,11 @@ decode binding, including shortened chunks and oversized local/full KV appends. 
 Program storage and the production prefill route; select the draft component stored in the artifact:
 
 ```bash
-cmake --build build -j --target infernix_qwen3_5_dflash_prefill_real_test
+cmake --build build -j --target infernix_qwen3_5_real_cases
 INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b_nvfp4.ninfer \
-  build/tests/infernix_qwen3_5_dflash_prefill_real_test dflash2
+  build/tests/infernix_qwen3_5_real_cases dflash_prefill dflash2
 INFERNIX_TEST_ARTIFACT=out/qwen3_6_35b_a3b.ninfer \
-  build/tests/infernix_qwen3_5_dflash_prefill_real_test dflash
+  build/tests/infernix_qwen3_5_real_cases dflash_prefill dflash
 ```
 
 The Engine test uses an artifact containing DFlash2 and checks output budgets, speculative activity,
@@ -1235,13 +1236,13 @@ local ring wrap, and the logical context-capacity tail. Optional Vision runs ima
 and prefix restore. Zero extra Device StateImage slots exercise Host snapshot/restore.
 
 ```bash
-cmake --build build -j --target infernix_qwen3_5_dflash2_real_test
+cmake --build build -j --target infernix_qwen3_5_real_cases
 INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b.ninfer \
-  build/tests/infernix_qwen3_5_dflash2_real_test 15 1 1 8
+  build/tests/infernix_qwen3_5_real_cases dflash2 15 1 1 8
 INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b.ninfer \
-  build/tests/infernix_qwen3_5_dflash2_real_test 7 1 0 2 bf16 1 0
+  build/tests/infernix_qwen3_5_real_cases dflash2 7 1 0 2 bf16 1 0
 INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b_nvfp4.ninfer \
-  build/tests/infernix_qwen3_5_dflash2_real_test 2 0 0 2 int8
+  build/tests/infernix_qwen3_5_real_cases dflash2 2 0 0 2 int8
 ```
 
 Arguments are K, Graph enabled, optimized head enabled, maximum B, target KV (`bf16`, `int8`,
@@ -1263,9 +1264,9 @@ the target's choice at most later positions; the test fails above 10 % disagreem
 committed token is more than 6 nats below the oracle's.
 
 ```bash
-cmake --build build -j --target infernix_qwen3_5_dflash2_tree_greedy_real_test
+cmake --build build -j --target infernix_qwen3_5_real_cases
 INFERNIX_TEST_ARTIFACT=out/qwen3_8_27b_nvfp4.ninfer \
-  build/tests/infernix_qwen3_5_dflash2_tree_greedy_real_test int8 16
+  build/tests/infernix_qwen3_5_real_cases dflash2_tree_greedy int8 16
 ```
 
 Arguments are the target KV, the tree table (`auto` for automatic widths, `0` runs chain decoding

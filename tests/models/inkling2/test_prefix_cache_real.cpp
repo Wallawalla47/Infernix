@@ -754,6 +754,8 @@ int main() {
             require(warm_a.generated_token_ids == cold_a.generated_token_ids, "images: the same image's tokens differ from cold");
             require(warm_a.reused_prompt_tokens > warm_b.reused_prompt_tokens,
                     "images: the same image did not resume past the other's divergence");
+        } else {
+            std::cout << "SKIP: set INFERNIX_INKLING2_VISION_ARTIFACT for the resume with images\n";
         }
         // 7. --prefix-cache-file: an Engine saves its Host tier at shutdown, a new one restores it, and the continuation
         //    resumes there with the cold run's tokens.

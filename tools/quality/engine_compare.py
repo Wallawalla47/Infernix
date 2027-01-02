@@ -68,6 +68,7 @@ number; the rule only labels them.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -81,6 +82,7 @@ from pathlib import Path
 
 import numpy as np
 
+from tools import gpu_session
 from tools.quality import llama_kld
 
 # Where each fast path's kernels run in this measurement (include/infernix/types.h describes each path).
@@ -613,7 +615,8 @@ def _run_engine(config: dict, step: Step, log) -> int:
         # then bootstraps as it does every other arm's; an unpatched build leaves only its printout.
         if engine.get("positions", False):
             env["LLAMA_KLD_POSITIONS"] = str(prefix) + ".positions.csv"
-        result = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT, timeout=step.minutes * 60, env=env)
+        with gpu_session.child_options() as lease:
+            result = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT, timeout=step.minutes * 60, env=env, **lease)
         if result.returncode != 0:
             return result.returncode
         text = Path(log.name).read_text(encoding="utf-8", errors="replace")
@@ -630,7 +633,8 @@ def _run_engine(config: dict, step: Step, log) -> int:
             meta["positions"] = str(prefix)
     elif engine["kind"] == "infernix":
         # infernix-certify writes its rows and their record, as for every Infernix arm.
-        result = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT, timeout=step.minutes * 60, env=env)
+        with gpu_session.child_options() as lease:
+            result = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT, timeout=step.minutes * 60, env=env, **lease)
         if result.returncode != 0:
             return result.returncode
         meta["positions"] = str(prefix) + SCORER_SUFFIX["infernix"]
@@ -652,11 +656,13 @@ def _run_engine(config: dict, step: Step, log) -> int:
         meta["scorer_args"] = engine.get("scorer_args", [])
         # Its own process group (POSIX): the adapter starts its own engine, which a kill of the adapter alone would
         # leave running into the next arm (RX-1373).
-        producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env,
-                                    start_new_session=os.name != "nt")
+        with gpu_session.child_options() as lease:
+            producer = subprocess.Popen(step.argv, stdout=subprocess.PIPE, stderr=log, env=env,
+                                        start_new_session=os.name != "nt", **lease)
         consumer = None
         try:
-            consumer = subprocess.Popen(scorer, stdin=producer.stdout, stdout=log, stderr=log)
+            with gpu_session.child_options() as lease:
+                consumer = subprocess.Popen(scorer, stdin=producer.stdout, stdout=log, stderr=log, **lease)
             producer.stdout.close()
             code = consumer.wait(timeout=step.minutes * 60)
             if code != 0:
@@ -689,62 +695,69 @@ def run(config: dict, dry_run: bool = False, only: set[str] | None = None) -> in
     (work / "logs").mkdir(parents=True, exist_ok=True)
     (work / "identity").mkdir(exist_ok=True)
     failed: set[str] = set()
-    while True:
-        steps, notes = plan(config)
-        problems = resume_problems(config, steps, resuming=True)
-        if problems:
-            for problem in problems:
-                print(f"refused: {problem}", file=sys.stderr)
-            return 2
-        if only is not None and (unknown := sorted(only - {s.id for s in steps})):
-            # a typo is not a finished selection: succeeding here would report coverage that never ran
-            print(f"refused: --only names no step of this plan: {', '.join(unknown)}", file=sys.stderr)
-            return 2
-        if not (work / "manifest.json").exists() and not dry_run:
-            (work / "manifest.json").write_text(json.dumps(manifest(config), indent=2) + "\n", encoding="utf-8")
-        pending = [s for s in steps if not _done(config, s) and s.id not in failed and (only is None or s.id in only)]
-        if dry_run:
-            for note in notes:
-                print(f"# {note}")
-            for s in steps:
-                state = "done" if _done(config, s) else "pending"
-                print(f"{state:8s} {s.id:40s} {subprocess.list2cmdline(s.argv)}")
-            return 0
-        if not pending:
-            for note in notes:
-                print(f"# {note}")
-            return 1 if failed else 0
-        step = pending[0]
-        if step.id != "reference" and not _done(config, steps[0]):
-            print("the reference is missing: nothing else can run", file=sys.stderr)
-            return 1
-        print(f"[{dt.datetime.now():%H:%M:%S}] {step.id}", flush=True)
-        _log(config, {"step": step.id, "event": "start", "argv": step.argv})
-        started = time.monotonic()
-        with (work / "logs" / f"{step.id}.log").open("wb") as log:
-            try:
-                if step.role == "engine":
-                    code = _run_engine(config, step, log)
-                else:
-                    code = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT,
-                                          timeout=step.minutes * 60).returncode
-            except subprocess.TimeoutExpired:
-                code = 124
-        if code == 0 and not _payload(config, step):
-            # a zero exit that left no usable metadata or rows is a failed step: sealing it would leave it pending
-            # forever, and the report could not read it
-            code = 3
-            with (work / "logs" / f"{step.id}.log").open("ab") as log:
-                log.write(b"the step exited 0 but its outputs are missing or incomplete\n")
-        _log(config, {"step": step.id, "event": "end", "code": code, "seconds": round(time.monotonic() - started, 1)})
-        if code == 0:
-            _identity_path(config, step).write_text(json.dumps(step_identity(config, step), indent=2) + "\n",
-                                                    encoding="utf-8")
-        if code != 0:
-            print(f"  {step.id} failed ({code}); see {work / 'logs' / (step.id + '.log')}", file=sys.stderr)
-            failed.add(step.id)
-            if step.role == "reference":
+    # Reserved before the first step that runs and held to the end: a refused or finished plan never waits for the card.
+    with contextlib.ExitStack() as reservation:
+        held = False
+        while True:
+            steps, notes = plan(config)
+            problems = resume_problems(config, steps, resuming=True)
+            if problems:
+                for problem in problems:
+                    print(f"refused: {problem}", file=sys.stderr)
+                return 2
+            if only is not None and (unknown := sorted(only - {s.id for s in steps})):
+                # a typo is not a finished selection: succeeding here would report coverage that never ran
+                print(f"refused: --only names no step of this plan: {', '.join(unknown)}", file=sys.stderr)
+                return 2
+            if not (work / "manifest.json").exists() and not dry_run:
+                (work / "manifest.json").write_text(json.dumps(manifest(config), indent=2) + "\n", encoding="utf-8")
+            pending = [s for s in steps if not _done(config, s) and s.id not in failed and (only is None or s.id in only)]
+            if dry_run:
+                for note in notes:
+                    print(f"# {note}")
+                for s in steps:
+                    state = "done" if _done(config, s) else "pending"
+                    print(f"{state:8s} {s.id:40s} {subprocess.list2cmdline(s.argv)}")
+                return 0
+            if not pending:
+                for note in notes:
+                    print(f"# {note}")
+                return 1 if failed else 0
+            step = pending[0]
+            if step.id != "reference" and not _done(config, steps[0]):
+                print("the reference is missing: nothing else can run", file=sys.stderr)
                 return 1
+            if not held:
+                reservation.enter_context(gpu_session.session())
+                held = True
+            print(f"[{dt.datetime.now():%H:%M:%S}] {step.id}", flush=True)
+            _log(config, {"step": step.id, "event": "start", "argv": step.argv})
+            started = time.monotonic()
+            with (work / "logs" / f"{step.id}.log").open("wb") as log:
+                try:
+                    if step.role == "engine":
+                        code = _run_engine(config, step, log)
+                    else:
+                        with gpu_session.child_options() as lease:
+                            code = subprocess.run(step.argv, stdout=log, stderr=subprocess.STDOUT,
+                                                  timeout=step.minutes * 60, **lease).returncode
+                except subprocess.TimeoutExpired:
+                    code = 124
+            if code == 0 and not _payload(config, step):
+                # a zero exit that left no usable metadata or rows is a failed step: sealing it would leave it pending
+                # forever, and the report could not read it
+                code = 3
+                with (work / "logs" / f"{step.id}.log").open("ab") as log:
+                    log.write(b"the step exited 0 but its outputs are missing or incomplete\n")
+            _log(config, {"step": step.id, "event": "end", "code": code, "seconds": round(time.monotonic() - started, 1)})
+            if code == 0:
+                _identity_path(config, step).write_text(json.dumps(step_identity(config, step), indent=2) + "\n",
+                                                        encoding="utf-8")
+            if code != 0:
+                print(f"  {step.id} failed ({code}); see {work / 'logs' / (step.id + '.log')}", file=sys.stderr)
+                failed.add(step.id)
+                if step.role == "reference":
+                    return 1
 
 
 # ------------------------------------------------------------------------------------------------ report

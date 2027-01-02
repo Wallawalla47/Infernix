@@ -580,8 +580,9 @@ class ExternalServe:
         args, cwd = self.command()
         log("launch: %s" % subprocess.list2cmdline(args))
         with open(self.serve_log, "w", encoding="utf-8") as sf:
-            self.proc = subprocess.Popen(args, cwd=cwd, stdout=sf, stderr=subprocess.STDOUT,
-                                         creationflags=CREATE_NEW_PROCESS_GROUP)
+            with gpu_session.child_options() as lease:
+                self.proc = subprocess.Popen(args, cwd=cwd, stdout=sf, stderr=subprocess.STDOUT,
+                                             creationflags=CREATE_NEW_PROCESS_GROUP, **lease)
         # These servers answer HTTP while their engine starts (503 until it is ready): wait for a
         # 200 to a one-token request for the served model (Basalt refuses another model name).
         deadline = time.time() + load_timeout

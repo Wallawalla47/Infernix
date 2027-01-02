@@ -229,8 +229,7 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
         // A sidecar.json is the old format (ablate-direction-v2): say how to get the one file this reads.
         const bool old = path.extension() == ".json";
         fail(std::string(error.what()) +
-             (old ? " (an old-format sidecar.json: convert it to a .safetensors sidecar with the launcher's Convert, "
-                    "on its Models page)"
+             (old ? " (an old-format sidecar.json: export its run again with tools/ablate)"
                   : ""));
     }
     const auto& metadata = file->metadata();

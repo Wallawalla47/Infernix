@@ -110,13 +110,19 @@ SWITCHES = (
                                   "NO_PREFIX_CACHE NO_SCALE_CASE ONLY_CANCEL_CASE ONLY_CONTROL_CASE PACK PREFILL_DECODE "
                                   "PREFILL_PROFILE PREFIX_LINEAGE_ONLY PREFIX_NEXT_TURN_ONLY PREFIX_RAM_ONLY "
                                   "PREFIX_SSD_ONLY PREFIX_TIMING PROFILE PROMPT_LANES_PROFILE "
-                                  "PROMPT_PATHS PROMPT_WIDTH Q8 RANKED READOUT_ONLY SKELETON STALL_ONLY TIME WINDOW"))
-# Input paths the list does not give. INFERNIX_DYNAMIC_LORA is outside the three prefixes the tests are scanned for.
+                                  "PROMPT_PATHS PROMPT_WIDTH Q8 RANKED READOUT_ONLY SKELETON STALL_ONLY TIME WINDOW")
+    + _each("INFERNIX_", "DYNAMIC_ABLATION_KV_DTYPE EXPERT_RAM_MIB HYBRID_KV_DTYPE HYBRID_REAL_SCENARIO "
+                         "NGRAM_COPIES_PROBE_TOKENS NGRAM_COPIES_SECTIONS NGRAM_TEST_MAX_CONTEXT NGRAM_TEST_NO_GRAPH "
+                         "PREEMPTION_REAL_SCENARIO PREFILL_GROUPS_CANDIDATE PREFILL_GROUPS_OFF PREFILL_GROUP_SPEC "
+                         "PREFIX_REAL_SCENARIO"))
+# Input paths the list does not give.
 EXTRA_PATHS = (_each("INFERNIX_TEST_", "ABLATE NGRAM_VOLUME MISTRAL5_STRIPE")
-               + _each("INFERNIX_INKLING2_", "LOGITS_GUARD PROMPT_LOGITS_GUARD") + ("INFERNIX_DYNAMIC_LORA",))
+               + _each("INFERNIX_INKLING2_", "LOGITS_GUARD PROMPT_LOGITS_GUARD")
+               + ("INFERNIX_DYNAMIC_LORA", "INFERNIX_NGRAM_COPIES_PROBE_PROMPTS"))
 OUTPUTS = (_each("INFERNIX_TEST_", "CODEC_DUMP MISTRAL5_TRACE MISTRAL5_VISION_TRACE MUSE_VISION_DUMP SCHEMA_REPORT "
                                    "TOOL_REPORT")
-           + _each("INFERNIX_INKLING2_", "DUMP HYBRID_OUT LOGITS_OUT PROMPT_LOGITS_OUT VISION_DUMP"))
+           + _each("INFERNIX_INKLING2_", "DUMP HYBRID_OUT LOGITS_OUT PROMPT_LOGITS_OUT VISION_DUMP")
+           + ("INFERNIX_DECIDE_DUMP",))
 # Read by tests that are no real-model tests of CTest.
 NOT_REAL = _each("INFERNIX_TEST_", "LAN MISTRAL5_CHECKPOINT MUSE_ASSISTANT_METADATA MUSE_NVFP4_METADATA")
 
@@ -332,9 +338,10 @@ def run_group(build: Path, members: list[Plan], out: Path) -> dict[str, dict]:
     junit.parent.mkdir(parents=True, exist_ok=True)
     junit.unlink(missing_ok=True)
     started = time.monotonic()
-    done = subprocess.run(ctest_command() + ["--test-dir", str(build), "-C", "Release", "-R", f"^{pattern}$",
-                                             "-V", "--output-junit", str(junit)],
-                          env=environment, capture_output=True)
+    with gpu_session.child_options() as lease:
+        done = subprocess.run(ctest_command() + ["--test-dir", str(build), "-C", "Release", "-R", f"^{pattern}$",
+                                                 "-V", "--output-junit", str(junit)],
+                              env=environment, capture_output=True, **lease)
     wall = time.monotonic() - started
     text = done.stdout.decode("utf-8", "replace") + done.stderr.decode("utf-8", "replace")
     (out / "logs").mkdir(parents=True, exist_ok=True)

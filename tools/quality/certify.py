@@ -901,8 +901,9 @@ def run_step(step: Step, run: Path) -> tuple[int, float]:
         out.write(f"\n=== {dt.datetime.now().isoformat(timespec='seconds')} {subprocess.list2cmdline(step.argv)}\n"
                   .encode())
         out.flush()
-        proc = subprocess.Popen(step.argv, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
-                                start_new_session=os.name != "nt")
+        with gpu_session.child_options() as lease:
+            proc = subprocess.Popen(step.argv, cwd=ROOT, env=env, stdout=out, stderr=subprocess.STDOUT,
+                                    start_new_session=os.name != "nt", **lease)
         try:
             code = proc.wait(timeout=step.minutes * 60)
         except subprocess.TimeoutExpired:

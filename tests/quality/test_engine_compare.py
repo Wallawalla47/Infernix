@@ -13,6 +13,13 @@ import pytest
 from tools.quality import engine_compare, llama_kld
 
 
+@pytest.fixture(autouse=True)
+def private_gpu_lock(tmp_path, monkeypatch):
+    """`run` reserves the GPU; the steps here are stubs, so on a lock of their own."""
+    monkeypatch.setenv("INFERNIX_GPU_LOCK", str(tmp_path / "mock-gpu.lock"))
+    monkeypatch.delenv("INFERNIX_GPU_SESSION", raising=False)
+
+
 def _config(tmp_path, **extra):
     config = {"name": "test", "certify": "certify.exe", "artifact": "model.infernix", "text": "wiki.test.raw",
               "work": str(tmp_path), "kv": "int8", "route_args": ["--ngram-volume", "v.ngram"],

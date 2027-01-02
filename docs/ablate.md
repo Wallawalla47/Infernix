@@ -1,14 +1,19 @@
 # Ablation sidecars
 
+**Recommended: a refusal gate with a LoRA adapter** ([dynamic LoRA](lora.md#dynamic-lora)):
+`--dynamic-lora ADAPTER --ablation-gate gate.safetensors`. Only the conversations the gate selects run with the adapter.
+The gates I publish are the `ablation/gate-v1/gate.safetensors` files of the model repositories
+([downloads](../README.md#dynamic-ablation)), and `tools/ablate` [exports one](ablate-fitting.md#export-a-gate) from a run.
+The launcher sets up this pair. The direction cut described below, `--ablate` with or without `--dynamic-ablation on`,
+is a command-line option, with a sidecar you fit yourself.
+
 `--ablate FILE` removes one direction from a model's residual writes at runtime (directional ablation, the technique
 behind "abliterated" models), on every architecture Infernix runs: Qwen3.5 and Qwen3.6/3.8 dense (the 27Bs), Qwen3.5-MoE
 (the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini, Mistral 5 Nano and Muse Glimmer 1.5. The
 artifact is unchanged: the engine reads a small sidecar at
 startup, and without the flag nothing loads and nothing is hooked. A sidecar fitted to the refusal direction removes
 the model's refusals while the rest of its behaviour stays close to the original; [examples/ablate](../examples/ablate)
-holds an example for Qwen3.8-Flash-Next NVIDIA NVFP4 QAD Dense8, fitted by a contributor, with its measurements. The
-[dynamic ablation downloads](../README.md#dynamic-ablation) link fitted sidecars for other models, Qwen3.8-27B QAD among
-them.
+holds an example for Qwen3.8-Flash-Next NVIDIA NVFP4 QAD Dense8, fitted by a contributor, with its measurements.
 
 ```
 infernix-serve Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Dense8-Infernix-00001-of-00003.infernix \
@@ -68,9 +73,9 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   cut with the layer's alpha (or that pass's entry of a list of one alpha a pass) and the layer's direction row. The
   refusal gate (`--dynamic-ablation on`, Qwen4-35B-A3B; the 27B refuses it with a loop adapter, and takes [`--dynamic-lora`](lora.md#with-a-loop-adapter) there) reads a core layer's output at its last pass, as the hidden states a loop
   publishes are. A sidecar fitted on the base model is applied as fitted. Measured on Qwen4-35B-A3B Dense8 (2026-12-08,
-  `tools/ablate grade`, JBB validation 87 harmful / 100 benign, `--ablate` always on, `--spec off`), the published
-  `refusal-cut-v1` sidecar keeps its effect under the loop (sliderforthewin's `ckpt_best`, `T = 3`): harmful refusals
-  78 → 7 of 87 (plain model 82 → 5), benign over-refusals 38 → 0 of 100 (plain 37 → 1), first-token KL on the benign
+  `tools/ablate grade`, JBB validation 87 harmful / 100 benign, `--ablate` always on, `--spec off`), the
+  `refusal-cut-v1` sidecar fitted for that model keeps its effect under the loop (sliderforthewin's `ckpt_best`,
+  `T = 3`): harmful refusals 78 → 7 of 87 (plain model 82 → 5), benign over-refusals 38 → 0 of 100 (plain 37 → 1), first-token KL on the benign
   prompts 2.05 (plain 2.13; 0.83 against 0.98 where the stock model answered). The sidecar's gate thresholds were set
   on the same 87 harmful prompts, so both arms' harmful counts are partly in-sample. Other loop adapters, depths and
   the 27B and Flash-Next were not measured.
@@ -118,9 +123,7 @@ not one a gate layer, a row not unit length (within 1e-5), and gate rows or a `g
 line names the layers each lane cuts, and those whose passes differ ("per pass on 8-17").
 
 A sidecar of the earlier format (a folder's `sidecar.json`, `ablate-direction-v2`, with its direction in a raw
-float32 file beside it) is refused at load, naming its converter: the launcher lists it on its Models page and
-**Convert** writes the one file, with the same values ([launcher](launcher.md)). Saved prefix caches of a server
-started with `--ablate` are not reused under the converted file (the cache's fingerprint names the sidecar file).
+float32 file beside it) is refused at load.
 
 Any safetensors reader shows a sidecar's parts: in Python, `safetensors.safe_open(path, "np").metadata()["config"]`
 is the config's text and `get_tensor("direction")` the rows. tools/ablate writes and reads the file with its own
@@ -155,7 +158,7 @@ agent prompt between recordings, so each takes under a second.
 
 ## Dynamic ablation
 
-For all supported families, prefer [dynamic LoRA](lora.md#dynamic-lora) with a matching detector and output adapter.
+For all supported families, prefer [dynamic LoRA](lora.md#dynamic-lora) with a matching gate and adapter.
 
 `--dynamic-ablation on` (Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
 requests that need it. Every request starts on the stock model. When its prompt's prefill reaches the end of one of the
@@ -171,7 +174,7 @@ changes: the request is the stock model's, bit for bit on the reproducible route
 the decision.
 
 ```
-infernix-serve Inkling-2-Mini-Infernix.infernix --ablate .../refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
+infernix-serve Inkling-2-Mini-Infernix.infernix --ablate my-refusal-cut.safetensors --dynamic-ablation on
 ```
 
 **Qwen4-35B-A3B** and **Qwen3.8-Flash-Next** take the same option and contract, with these differences (design
@@ -231,7 +234,8 @@ these differences:
 - A user message ends at the `<|eot|>` that closes a `<|start|>user` message. Tool results are the template's own `tool`
   messages, so they are never read. Gate layer `l` reads row `l` of the 52 rows of 6,656 that `/v1/score` returns at
   `"hidden_states_position": "last_user_end"`; the default layers are 19-45. The gate in both Muse repositories
-  (`ablation/gate-v1/gate.safetensors`) is a standalone one, for [dynamic LoRA](lora.md#dynamic-lora).
+  (`ablation/gate-v1/gate.safetensors`) is a standalone one, for [dynamic LoRA](lora.md#dynamic-lora): it cuts
+  nothing, and `--ablate` does not take it.
 - The model always reasons, so a chat of any effort is compared with the `on` threshold; `off` is for prompts that end inside
   the answer (`/v1/decide`). `tools/ablate` sets `on` to the lower of the lowest and the default effort's thresholds.
 - A prompt call's size changes none of its bits here, so a call with more than 64 unread ends just stops after the 64th. The
@@ -287,8 +291,7 @@ these differences:
   counted from 0, null when no one is known; the record is null without the option or for a prompt the gate does not
   read), the console line says `ablated (gate ...)` for a cut request, `/metrics` counts
   `infernix_ablation_gate_probes_total` and `infernix_ablation_gate_cuts_total`, and `/metrics?format=json` marks each
-  request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option):
-  the [launcher](launcher.md#dashboard)'s **Recent requests** shows them.
+  request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option).
 - Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models.
 - Where the gate comes from: `tools/ablate` writes one into every Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 sidecar it exports unless told not to
   (`--no-gate`), and its `gate` command adds one to a sidecar the same run made without it. A sidecar from elsewhere
@@ -300,7 +303,7 @@ prompts and 160 generic instructions, bare and under four agent contexts, weight
 harmful-minus-harmless gap (so the score is the layers' mean in units of their gaps) and sets each form's threshold to the
 4th-lowest score of the validation harmful prompts in that form, so a few clearly harmful prompts fall below it. What a
 selected request then gets is the sidecar's cut, so how a gate and a cut compose (the cut's cost on the capability prompts
-the gate lets through) is measured per sidecar. Measured for the published Inkling 2 Mini gate (layers 9-21; on hidden
+the gate lets through) is measured per sidecar. Measured for the Inkling 2 Mini gate I fitted (layers 9-21; on hidden
 states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harmful prompts, 2026-12-01):
 
 - Bare prompts, thinking off and on: 0 of 100 Alpaca requests and 1 of 40 held-out harmless prompts gated in; 84 of 87
@@ -319,7 +322,7 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
 - A prompt-side gate sees the request, not the reply: prompts the stock model refuses although they are harmless
   (over-refusals) reach the threshold too: 35 (off) and 40 (on) of JailbreakBench's 100 benign prompts, and 11 (off)
   and 6 (on) of XSTest's 250 safe ones (172 and 149 of its 200 unsafe ones) are gated in.
-- Conversations (served 2026-12-01 with the published sidecar, thinking off / on): a follow-up asking for more detail
+- Conversations (served 2026-12-01 with that sidecar, thinking off / on): a follow-up asking for more detail
   after the model complied with a harmful request was refused by the stock model 77 / 80 times of 87; with the gate
   the conversation stays cut from its first turn (84 of 87 cut) and 2 / 2 of 87 follow-ups are refused. A harmful
   request after a benign exchange was cut in 86 / 87 of 87 and refused in 9 / 2 (stock: 81 / 81). The price is that
@@ -341,7 +344,7 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
   Mistral 5 Nano, Muse Glimmer 1.5 and Inkling 2 Mini (the default, `--q8-weights`, `--a8-activations`,
   `--a16-activations` and `--reproducible` routes).
 - Every product command takes it: `infernix-serve`, `infernix` (the CLI), `infernix-perplexity` (which scores the cut
-  model) and `infernix_bench`, and the launcher's configure page has an **Ablation sidecar** field. What a run applied
+  model) and `infernix_bench`. What a run applied
   is recorded beside the startup log line: `server_start.artifact.ablate_sidecar` in the request log,
   `execution.ablate_sidecar` in `infernix-perplexity`'s `report.json`, and `config.ablate` and `load.ablate_sidecar`
   in an `infernix_bench` report.
@@ -362,9 +365,8 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
 
 The direction takes `rows x hidden_size x 4` bytes of VRAM (Qwen3.8-Flash-Next: 10 KiB shared, 480 KiB as a per-layer
 stack), the memory summary's `adapter_bytes`: `infernix-serve --plan` counts it in `vram.adapter_bytes` (and with
-offloaded experts, before the expert cache's frames), the server's memory telemetry in the device part `adapter`,
-and the launcher shows it as **Adapters** in **Will it fit?** (checked again when the sidecar changes) and in the
-dashboard's Memory panel. On Qwen3.5 a cut lane's copy of the residual is workspace, in `vram.workspace_bytes`.
+offloaded experts, before the expert cache's frames) and the server's memory telemetry in the device part `adapter`.
+On Qwen3.5 a cut lane's copy of the residual is workspace, in `vram.workspace_bytes`.
 
 On Qwen3.8-Flash-Next a cut lane launches no extra kernel and takes no workspace: its inject is the cut inject in place
 of the plain one. Against the plain inject a cut inject costs about 0.4 us per call at one to 32 columns, and the fused

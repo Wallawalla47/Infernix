@@ -46,6 +46,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools import gpu_session
+
 # The decode fixtures of basalt-bench (src/program/bench_main.cpp kDecode): name, file, tokens, temperature.
 DECODE_FIXTURES = (("conv", "conv.ids", 1200, 0.6), ("struct", "struct.ids", 8192, 0.0),
                    ("prose", "prose.ids", 1200, 0.6))
@@ -228,8 +232,9 @@ def run_bench(args: argparse.Namespace, suite: str, arm: str, name: str, seed: i
         log.write(" ".join(command) + "\n")
         log.flush()
         try:
-            code = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=args.timeout,
-                                  check=False).returncode
+            with gpu_session.child_options() as lease:
+                code = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT, timeout=args.timeout,
+                                      check=False, **lease).returncode
         except subprocess.TimeoutExpired:
             code = -9
     report = None
@@ -355,10 +360,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("the dflash2 arm needs --draft-model")
     args.out.mkdir(parents=True, exist_ok=True)
     jobs = plan(args)
-    if not args.no_discard and jobs:
-        suite, arm, name, seed, prompt, tokens, temperature, context, _ = jobs[0]
-        run_bench(args, "discard", arm, name, seed, prompt, tokens, temperature, context, False)
-    runs = [run_bench(args, *job) for job in jobs]
+    with gpu_session.session():
+        if not args.no_discard and jobs:
+            suite, arm, name, seed, prompt, tokens, temperature, context, _ = jobs[0]
+            run_bench(args, "discard", arm, name, seed, prompt, tokens, temperature, context, False)
+        runs = [run_bench(args, *job) for job in jobs]
     summary = summarize(runs)
     (args.out / "summary.json").write_text(json.dumps({"basalt_reference": BASALT_REFERENCE, "results": summary},
                                                       indent=2), encoding="utf-8")

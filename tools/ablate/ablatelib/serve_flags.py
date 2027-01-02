@@ -250,5 +250,5 @@ def rule(flag: str) -> Rule:
     found = RULES.get(flag)
     if found is None:
         raise ValueError(f"production uses {flag}, which this tool does not know. It could change the model or write "
-                         f"a file, so it is not passed on silently: classify it in tools/ablate/ablatelib/serve_flags.py")
+                         f"a file, so it is not passed on silently: classify it in {__file__}")
     return found
