@@ -12,7 +12,6 @@ import http.client
 import json
 import math
 import os
-import shutil
 import statistics
 import subprocess
 import sys
@@ -797,9 +796,10 @@ def artifact_identity(artifact: Path) -> list[dict[str, Any]]:
 def cuda_identity(device: int) -> dict[str, Any]:
     """Query the same visible CUDA ordinal as Serve, including on a complete resume."""
     import ctypes as ct
+    from ctypes.util import find_library
     try:
         driver = ct.WinDLL("nvcuda.dll") if os.name == "nt" else ct.CDLL("libcuda.so.1")
-        runtime = ct.WinDLL(shutil.which("cudart64_13.dll") or "cudart64_13.dll") if os.name == "nt" else ct.CDLL("libcudart.so.13")
+        runtime = ct.WinDLL(find_library("cudart64_13.dll") or "cudart64_13.dll") if os.name == "nt" else ct.CDLL("libcudart.so.13")
         ordinal, version = ct.c_int(), ct.c_int()
         name, uid = ct.create_string_buffer(256), ct.create_string_buffer(16)
 
