@@ -87,10 +87,11 @@ bool refused_as_form(const httplib::Request& request, std::size_t max_request_by
 // cpp-httplib answers a body it could not read (a pause past the read limit, a connection closed part-way) with a bare
 // 400. It is recognised by a declared length the body never reached; a chunked body, which declares none, by the 400
 // after its headers. The other 400s cpp-httplib gives before reading a body (an Accept header it cannot parse, two
-// framings) are left as they are.
+// framings, HTTP/1.1 without one Host line) are left as they are.
 bool request_body_incomplete(const httplib::Request& request, const httplib::Response& response) {
     if (response.status != 400 || !response.body.empty()) { return false; }
     if (request.has_header("Accept") && request.accept_content_types.empty()) { return false; }
+    if (request.version == "HTTP/1.1" && request.get_header_value_count("Host") != 1) { return false; }
     const bool chunked = request.has_header("Transfer-Encoding");
     const auto declared = request.get_header_value_u64("Content-Length");
     return chunked ? declared == 0 : declared > request.body.size();

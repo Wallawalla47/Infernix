@@ -222,6 +222,18 @@ int main() {
                           other_response.body.empty(),
                       "non-413 response was changed by the payload-limit handler");
 
+    // IC-D543: cpp-httplib refuses HTTP/1.1 without a Host line before it reads the body: not a body cut short.
+    httplib::Request hostless;
+    hostless.path    = "/v1/chat/completions";
+    hostless.version = "HTTP/1.1";
+    hostless.set_header("Content-Length", "100");
+    httplib::Response hostless_response;
+    hostless_response.status = 400;
+    const auto hostless_result =
+        infernix::serve::handle_unrendered_http_error(options, hostless, hostless_response);
+    failures += check(hostless_result == httplib::Server::HandlerResponse::Unhandled && hostless_response.body.empty(),
+                      "a request without a Host line was called an incomplete body");
+
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

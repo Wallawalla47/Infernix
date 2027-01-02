@@ -91,7 +91,7 @@ constexpr std::size_t kMaxRequestBytes = 512ull << 20;
 // an empty 415: a compressed body.
 httplib::Server::HandlerResponse explain_refused_body(const Request& request, Response& response) {
     // An answer relayed from infernix-serve has its body in a content provider.
-    if ((response.status != 413 && response.status != 415) || !response.body.empty() || response.content_provider_) {
+    if ((response.status != 413 && response.status != 415) || !response.body.empty() || response.owned_provider_.provider) {
         return httplib::Server::HandlerResponse::Unhandled;
     }
     const auto refuse = [&](int status, const std::string& code, const std::string& message) {

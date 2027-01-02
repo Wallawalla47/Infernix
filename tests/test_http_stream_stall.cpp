@@ -245,10 +245,41 @@ int paused_and_cut_request_bodies() {
     return failures;
 }
 
+// IC-D543: the bytes around a chunked body's data are bounded (16 and twice the data a chunk, 8 KiB beyond that), so
+// a body drowned in chunk extensions is refused. 20 chunks with a 1,000-byte extension each are far past it.
+int chunk_extensions_are_bounded() {
+    StallBackend backend;
+    const test::LoopbackServer server(backend);
+    const std::string body = Json{{"model", kModel},
+                                  {"messages", Json::array({Json{{"role", "user"}, {"content", "hi"}}})}}
+                                 .dump();
+    std::string request = "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                          "Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n";
+    const std::string extension = ";x=" + std::string(1000, 'x');
+    const std::size_t piece     = body.size() / 20 + 1;
+    for (std::size_t at = 0; at < body.size(); at += piece) {
+        const std::string data = body.substr(at, piece);
+        char size[16];
+        std::snprintf(size, sizeof(size), "%zx", data.size());
+        request += size + extension + "\r\n" + data + "\r\n";
+    }
+    request += "0\r\n\r\n";
+    const Socket socket = connect_small_window(server.port());
+    std::string raw;
+    try {
+        send_all(socket, request);
+    } catch (const std::exception&) {} // the server may close before all of it is sent
+    (void)receive(socket, raw, std::string::npos);
+    close_socket(socket);
+    return check(raw.starts_with("HTTP/1.1 400"),
+                 "a body drowned in chunk extensions was not refused: " + raw.substr(0, 200));
+}
+
 } // namespace
 
 int main() try {
     if (paused_and_cut_request_bodies() != 0) { return 1; }
+    if (chunk_extensions_are_bounded() != 0) { return 1; }
     StallBackend backend;
     const test::LoopbackServer server(backend);
 
