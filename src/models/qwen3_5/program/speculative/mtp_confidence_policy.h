@@ -1,6 +1,7 @@
 #pragma once
 
 #include "infernix/types/basic.h"
+#include "runtime/speculative/round_cost_fit.h"
 
 #include <array>
 #include <cstddef>
@@ -40,10 +41,6 @@ public:
     static constexpr std::size_t kBuckets  = 10;
     static constexpr double kDecay         = 0.995; // per observed draft
     static constexpr double kPriorWeight   = 4.0;   // drafts' worth of the calibrated prior
-    static constexpr double kCostDecay     = 0.98;
-    static constexpr double kCostMinRounds = 24.0;
-    static constexpr double kCostMinSpread = 0.1; // variance of the verified draft columns
-    static constexpr double kCostGapRatio  = 3.0; // a cycle this many predicted rounds held a gap
     static constexpr double kCostMax       = 4.0;
 
     explicit MtpConfidencePolicy(double prior_column_cost);
@@ -67,17 +64,14 @@ public:
     [[nodiscard]] double column_cost(std::uint32_t batch_size) const noexcept;
 
 private:
-    struct CostFit {
-        double n = 0.0, x = 0.0, xx = 0.0, t = 0.0, xt = 0.0;
-    };
-    [[nodiscard]] static bool solve(const CostFit& fit, double& a, double& b) noexcept;
     [[nodiscard]] static std::size_t bucket(float q) noexcept;
     [[nodiscard]] double bucket_acceptance(std::size_t b) const noexcept;
 
     double prior_column_cost_ = 0.0;
     std::array<double, kBuckets> tested_{};
     std::array<double, kBuckets> accepted_{};
-    std::array<CostFit, kMaximumConcurrency> cost_{};
+    // Against the verified draft columns of a round.
+    std::array<runtime::speculative::RoundCostFit<24, 0.1>, kMaximumConcurrency> cost_{};
 };
 
 // The 122B drafter's round-cost switches (a device step gate at the policy's threshold, draft-free

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "infernix/types/basic.h"
+#include "runtime/speculative/round_cost_fit.h"
 
 #include <array>
 #include <cstddef>
@@ -106,12 +107,7 @@ public:
     // The cost is the model's (2026-10-18, INT8 KV, from fixed-length runs: about 0.06 on the
     // NVFP4 27B, 0.19 on the 35B-A3B), so the learned fit replaces it once determined.
     static constexpr double kModelDraftCost = 0.2;
-    // The learned fit: per observed cycle decay, the rounds and length spread it needs, the gap
-    // filter, and the largest cost it reports.
-    static constexpr double kCostDecay      = 0.98;
-    static constexpr double kCostMinRounds  = 24.0;
-    static constexpr double kCostMinSpread  = 0.1; // variance of k
-    static constexpr double kCostGapRatio   = 3.0;
+    // The largest cost the learned fit reports.
     static constexpr double kCostMax        = 1.0;
 
     // Lengths 1..ceiling for one row, the batch lengths for 2..max_batch rows.
@@ -133,12 +129,10 @@ public:
 
     // Round-cost learning (as Qwen3.8-Flash-Next's, its design 11.3): the start-to-start time of two
     // consecutive all-neural rounds of batch_size rows, the first of draft length k. Fit per batch
-    // size as t = a + b k by exponentially weighted least squares; a draft then costs b / a rounds.
-    // A cycle past kCostGapRatio predicted rounds held an idle gap and is skipped.
+    // size (RoundCostFit, which skips a cycle that held an idle gap); a draft then costs b / a rounds.
     void observe_cycle(std::uint32_t k, std::uint32_t batch_size, double seconds) noexcept;
 
-    // The learned cost of one draft in rounds of batch_size rows, once its fit has kCostMinRounds
-    // rounds of spread lengths and is positive.
+    // The learned cost of one draft in rounds of batch_size rows, once its fit is determined.
     [[nodiscard]] std::optional<double> learned_draft_cost(std::uint32_t batch_size) const noexcept;
 
     // Whether every length of batch_size has a measured time.
@@ -163,14 +157,9 @@ private:
     [[nodiscard]] std::uint32_t step(MtpDraftMemory& memory,
                                      std::span<const MtpAcceptanceEstimate* const> rows) const;
 
-    struct CostFit {
-        double n = 0.0, k = 0.0, kk = 0.0, t = 0.0, kt = 0.0;
-    };
-    [[nodiscard]] static bool solve(const CostFit& fit, double& a, double& b) noexcept;
-
     std::uint32_t ceiling_   = 0;
     std::uint32_t max_batch_ = 0;
-    std::array<CostFit, kMaximumConcurrency> cost_{};
+    std::array<runtime::speculative::RoundCostFit<24, 0.1>, kMaximumConcurrency> cost_{};
     // [(batch_size - 1) * ceiling + k - 1]; 0 where unmeasured.
     std::vector<double> seconds_;
     std::array<MtpDraftMemory, kMaximumConcurrency> batches_{};

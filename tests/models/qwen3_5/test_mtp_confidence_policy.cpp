@@ -115,6 +115,28 @@ void learned_cost() {
     check(std::abs(policy.column_cost(1) - 0.1) < 1e-6, "batch sizes fit apart");
 }
 
+// Slow rounds beside fast plain ones tilt the fit until a plain round costs nearly nothing. No draft is verified then, and
+// every plain round that follows is longer than the fit allows: the cost has to recover from those rounds alone.
+void recovers_from_a_tilted_fit() {
+    MtpConfidencePolicy policy(0.2);
+    const std::array<float, 2> q{0.999F, 0.995F};
+    for (int i = 2; i < 62; ++i) { policy.observe_round(1, i % 3, 0.0005 + 0.028 * (i % 3)); }
+    check(policy.column_cost(1) == MtpConfidencePolicy::kCostMax && policy.extent(q, 2, 1) == 0, "the tilted fit stops drafting");
+    for (int i = 0; i < 400; ++i) {
+        const std::uint32_t columns = policy.extent(q, 2, 1);
+        policy.observe_round(1, columns, 0.030 + 0.003 * columns);
+    }
+    check(policy.extent(q, 2, 1) == 2, "rounds past the fit's bound start it over, and drafting resumes");
+}
+
+// An idle gap before the first round measured is no round's time.
+void first_cycle_bound() {
+    MtpConfidencePolicy policy(0.7);
+    policy.observe_round(1, 0, 5.0);
+    for (int i = 0; i < 60; ++i) { policy.observe_round(1, i % 4, 0.010 + 0.001 * (i % 4)); }
+    check(std::abs(policy.column_cost(1) - 0.1) < 1e-6, "a gap in the first cycle stays out of the fit");
+}
+
 void invalid_inputs() {
     bool threw = false;
     try {
@@ -131,6 +153,8 @@ int main() {
         cheap_and_costly_columns();
         learns_acceptance();
         learned_cost();
+        recovers_from_a_tilted_fit();
+        first_cycle_bound();
         invalid_inputs();
     } catch (const std::exception& error) {
         std::cerr << "MTP confidence policy test threw: " << error.what() << '\n';

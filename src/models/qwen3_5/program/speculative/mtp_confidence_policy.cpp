@@ -47,33 +47,15 @@ void MtpConfidencePolicy::observe(std::span<const float> q, std::uint32_t extent
     }
 }
 
-bool MtpConfidencePolicy::solve(const CostFit& fit, double& a, double& b) noexcept {
-    const double spread = fit.n * fit.xx - fit.x * fit.x;
-    if (fit.n < kCostMinRounds || spread < kCostMinSpread * fit.n * fit.n) { return false; }
-    b = (fit.n * fit.xt - fit.x * fit.t) / spread;
-    a = (fit.t - b * fit.x) / fit.n;
-    return a > 0.0 && b > 0.0;
-}
-
 void MtpConfidencePolicy::observe_round(std::uint32_t batch_size, std::uint32_t columns, double seconds) noexcept {
     if (batch_size == 0 || batch_size > kMaximumConcurrency || !(seconds > 0.0)) { return; }
-    CostFit& fit    = cost_[batch_size - 1U];
-    const double x  = static_cast<double>(columns);
-    double a = 0.0, b = 0.0;
-    // Before the fit, a cycle past kCostGapRatio mean cycles is a gap.
-    const double predict = solve(fit, a, b) ? a + b * x : (fit.n > 0.0 ? fit.t / fit.n : seconds);
-    if (seconds >= kCostGapRatio * predict) { return; }
-    fit.n  = kCostDecay * fit.n + 1.0;
-    fit.x  = kCostDecay * fit.x + x;
-    fit.xx = kCostDecay * fit.xx + x * x;
-    fit.t  = kCostDecay * fit.t + seconds;
-    fit.xt = kCostDecay * fit.xt + x * seconds;
+    (void)cost_[batch_size - 1U].observe(static_cast<double>(columns), seconds);
 }
 
 double MtpConfidencePolicy::column_cost(std::uint32_t batch_size) const noexcept {
     if (batch_size == 0 || batch_size > kMaximumConcurrency) { return prior_column_cost_; }
     double a = 0.0, b = 0.0;
-    if (!solve(cost_[batch_size - 1U], a, b)) { return prior_column_cost_; }
+    if (!cost_[batch_size - 1U].fit(a, b)) { return prior_column_cost_; }
     // One row's columns against the round of every row: rows alike, the batch's rate is a row's
     // tokens over 1 + (batch_size * b / a) * extent.
     return std::min(static_cast<double>(batch_size) * b / a, kCostMax);
