@@ -28,6 +28,7 @@
 #include "runtime/prefix_cache/cache_ledger.h"
 #include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/paged_cache.h"
+#include "runtime/prefix_cache/transfer_ticket.h"
 
 #include <algorithm>
 #include <chrono>
@@ -149,6 +150,84 @@ struct Fixture {
         return {.path = std::move(path), .publication = ledger.resume(std::move(paused)), .pages = {}};
     }
 };
+
+void refused_transfers() {
+    Fixture f;
+    Fixture::Request request;
+    f.publish_block(request);
+    f.publish_block(request);
+    auto& cache = *f.cache;
+    auto& index = cache.index();
+    auto permit = f.pool->reserve(2);
+    auto tail = f.pool->materialize_one(*permit);
+    auto target = f.pool->materialize_one(*permit);
+    CUDA_CHECK(cudaMemsetAsync(f.arena->base(), 0x5a, f.arena->capacity(), f.device.stream));
+    const auto previous = index.node(request.path.front()).pins;
+    pc::testing::refuse_ticket = pc::TransferKind::Write;
+    try {
+        (void)cache.capture(0, {.id = 1, .anchor = request.path.back(), .frontier = 2 * pc::kBlockTokens + 1,
+                               .tail = {42}, .tail_page = tail.handle(), .kind = pc::SnapshotKind::Endpoint,
+                               .claim = 1.0}, request.path, f.device.stream);
+        check(false, "multi-block write ticket refused");
+    } catch (const std::bad_alloc&) {}
+    cache.drain();
+    const auto captured = cache.capture_result(1);
+    check(captured && captured->created && !cache.transfers_pending(), "independent endpoint publication survives");
+    if (!captured || !captured->created) { return; }
+    for (auto node : request.path) {
+        check(index.node(node).host == pc::CopyState::Absent, "write refusal rolled back all host fills");
+    }
+    check(index.node(request.path.front()).pins == previous, "write refusal balanced all pins");
+    cache.write_blocks(request.path, f.device.stream);
+    cache.drain();
+    for (auto node : request.path) {
+        check(index.node(node).host == pc::CopyState::Resident, "write retry landed");
+    }
+    const auto snap = captured->snapshot;
+    const auto pins = index.snapshot(snap).pins;
+    index.release_path(request.path);
+    check(index.evict_device_blocks(2) == 2, "drop both device copies");
+    // Admission pins the selected host path before it starts the restore.
+    index.acquire_path(request.path);
+    const auto free = f.pool->available_pages();
+    const auto start = [&] {
+        cache.open_restore(f.device.stream);
+        auto pages = f.pool->reserve(2);
+        for (auto node : request.path) { cache.restore_block(node, f.pool->materialize_one(*pages)); }
+        cache.restore_tail_page(snap, target.handle());
+        cache.restore_image(snap, 0);
+    };
+    start();
+    pc::testing::refuse_ticket = pc::TransferKind::Restore;
+    try {
+        (void)cache.submit_restore();
+        check(false, "landing ticket refused");
+    } catch (const std::bad_alloc&) {
+        check(cache.restore_open(), "the rejected restore is still owned");
+        cache.fail_restore();
+    }
+    check(!cache.restore_open() && !cache.transfers_pending() && index.snapshot(snap).pins == pins &&
+          f.pool->available_pages() == free, "tail, snapshot pins and device pages returned");
+    for (auto node : request.path) {
+        check(index.node(node).device == pc::CopyState::Absent, "no stranded device fill");
+    }
+    const DeviceKVPageHandle destination[] = {target.handle()};
+    f.pool->zero_pages(destination, f.device.stream);
+    start();
+    const auto ticket = cache.submit_restore();
+    cache.order_after_restore(ticket, f.device.stream);
+    cache.drain();
+    std::vector<std::byte> expected, got;
+    f.pool->read_page(tail.handle(), expected, f.device.stream);
+    f.pool->read_page(target.handle(), got, f.device.stream);
+    check(got == expected && !got.empty() && got.front() == std::byte{0x5a}, "retry restores exact tail bytes");
+    check(!cache.transfers_pending() && index.snapshot(snap).pins == pins, "retry retires the batch once");
+    for (auto node : request.path) {
+        check(index.node(node).device == pc::CopyState::Resident, "retry publishes every device fill");
+    }
+    check(index.node(request.path.front()).pins == previous, "no transfer pins remain");
+    index.release_path(request.path);
+}
 
 void superseded(bool failed) {
     std::printf("== %s\n", failed ? "superseded" : "completed");
@@ -631,6 +710,7 @@ void rebuilt() {
 
 int main() {
     try {
+        refused_transfers();
         superseded(true);
         superseded(false);
         start(false, false);

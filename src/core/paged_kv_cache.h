@@ -283,6 +283,9 @@ public:
     void zero_pages(std::span<const DeviceKVPageHandle> pages, cudaStream_t stream) const;
     TransferWork copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                            cudaStream_t stream) const;
+    // A failed DMA whose completion cannot be established: invalidate the
+    // borrow and its lease without putting the page back on the free list.
+    void quarantine(DeviceKVPageHandle page) noexcept;
     // Every plane's bytes of one page, plane by plane, into `into` (resized), in stream order: a page's content for a
     // check that compares pages (the Qwen4 tree test's copy-back check). `into` is pageable, so the call returns once
     // the bytes are in it.
