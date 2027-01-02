@@ -650,7 +650,11 @@ bool ProgramImpl::recover_after_failure(runtime::RecoveryCause cause) noexcept {
             // A mask's upload may be what failed: its slot is recorded as holding the new mask before the copy.
             std::fill(p.grammar_held.begin(), p.grammar_held.end(), nullptr);
         }
-        bool reset_services() { return !p.offload || p.offload->engine().reset_cpu_service(); }
+        bool reset_services() {
+            if (!p.offload) { return true; }
+            auto& engine = p.offload->engine();
+            return (!engine.stream() || !engine.stream()->quarantined()) && engine.reset_cpu_service();
+        }
         bool rebuild_stores(runtime::RecoveryCause, bool refill) {
             if (failed_round) { p.hybrid_reset_cache(); }
             p.hybrid_release_error_ = nullptr;

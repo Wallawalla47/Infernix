@@ -998,7 +998,9 @@ bool Program::recover_after_failure(runtime::RecoveryCause cause) noexcept {
         void release_requests(runtime::RecoveryCause) { p.fail_all_cleanup(); }
         void forget_rounds() {} // fail_all_cleanup's
         // A failed service or a missed heartbeat poisons its shared channel: no round is admitted on that instance.
-        bool reset_services() { return !p.expert_error_ || *static_cast<const std::uint32_t*>(p.expert_error_->data()) == 0; }
+        bool reset_services() {
+            return !p.quarantined_ring_.valid() && (!p.expert_error_ || *static_cast<const std::uint32_t*>(p.expert_error_->data()) == 0);
+        }
         bool rebuild_stores(runtime::RecoveryCause why, bool refill) {
             if (why == runtime::RecoveryCause::MemoryShortage && p.prefix_) { p.ledger_.rebuild(*p.prefix_); }
             if (refill) {

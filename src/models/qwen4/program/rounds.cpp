@@ -973,7 +973,9 @@ bool ProgramImpl::recover_after_failure(runtime::RecoveryCause cause) noexcept {
             p.clear_front_exchange();
             if (p.residency_) { p.residency_->abandon_round(); }
         }
-        bool reset_services() { return !p.cpu_service_ || p.cpu_service_->reset(); }
+        bool reset_services() {
+            return (!p.expert_stream_ || !p.expert_stream_->quarantined()) && (!p.cpu_service_ || p.cpu_service_->reset());
+        }
         bool rebuild_stores(runtime::RecoveryCause why, bool refill) {
             if (p.prefix_ && p.clear_prefix_on_release_) {
                 p.prefix_->clear();

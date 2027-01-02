@@ -139,6 +139,7 @@ void ProgramImpl::enter_wide(std::int32_t columns, testing::WideSite site, std::
 
 void ProgramImpl::return_stream_lease() {
     if (!stream_lease_.valid() || walk_.active) { return; }
+    expert_stream_->require_retired();
     const auto stream_ring_frames = stream_lease_.count;
     const auto stream_wide_frames = stream_wide_lease_.count;
     const auto stream_walk_frames = stream_walk_lease_.count;

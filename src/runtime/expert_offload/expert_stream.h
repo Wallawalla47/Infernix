@@ -173,7 +173,10 @@ public:
     // ring's return to the residency, a refill or a new lease of its frames) follows the last write. After
     // a complete chunk compute already waited for each copy and the wait is met. Then gives every stream
     // slot back once its read and copy are done.
-    void end(cudaStream_t compute) noexcept;
+    // False retains the chunk, its source slots and the caller's ring lease.
+    bool end(cudaStream_t compute) noexcept;
+    [[nodiscard]] bool quarantined() const noexcept { return quarantined_; }
+    void require_retired() const;
 
     struct Stats {
         std::uint64_t streamed = 0; // expert records copied
@@ -233,7 +236,8 @@ private:
     std::vector<std::uint32_t> ahead_;
     std::int32_t ahead_rows_ = 0;
     std::vector<std::pair<std::int32_t, std::uint32_t>> pick_;
-    bool active_    = false;
+    bool active_      = false;
+    bool quarantined_ = false;
     bool uploading_ = false;
     bool gated_     = false;
     const std::int32_t* residency_ = nullptr; // host [layers][experts] of the active chunk

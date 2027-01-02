@@ -35,6 +35,9 @@ set_tests_properties(infernix_causal_score_queue_test PROPERTIES SKIP_RETURN_COD
 
 # The prefix cache's SSD tier driver over a real index and scratch file (CPU and disk only).
 # The shared paged prefix cache and its ledger on a few pages: a failed request's withdrawal (GPU).
+infernix_add_test(infernix_launch_retirement_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_launch_retirement.cpp"
+  LIBRARIES infernix_core)
 infernix_add_test(infernix_paged_prefix_cache_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_paged_prefix_cache.cpp"
   LIBRARIES infernix_runtime_support)

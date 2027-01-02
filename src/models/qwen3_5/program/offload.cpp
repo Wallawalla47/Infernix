@@ -339,7 +339,7 @@ void ProgramOffload::end_pass(cudaStream_t compute, const execution::OffloadedCa
                               std::uint32_t lane, std::int32_t columns, std::uint32_t position, bool prompt_end,
                               const std::string& model, bool continuing) {
     using Offload = runtime::expert_offload::ExpertOffload;
-    if (call.streamed) { engine_.stream()->end(compute); }
+    if (call.streamed && !engine_.stream()->end(compute)) { engine_.stream()->require_retired(); }
     engine_.check_error(model);
     const bool prompt            = kind == PassKind::Prompt;
     const bool silent            = prompt && continuing;

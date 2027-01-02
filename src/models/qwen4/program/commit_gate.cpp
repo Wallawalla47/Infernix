@@ -103,6 +103,7 @@ void ProgramImpl::run(std::int32_t batch, std::int32_t width, std::int32_t logit
     }
     if (dflash2_) { dflash2_call_context(batch, width); }
     span.end();
+    if (streamed) { expert_stream_->require_retired(); }
     residency_->enqueue_route_download(s, batch * width);
 }
 

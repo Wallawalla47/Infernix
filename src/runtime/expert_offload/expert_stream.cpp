@@ -1,3 +1,4 @@
+#include "runtime/expert_offload/retire_writers.h"
 #include "runtime/expert_offload/expert_stream.h"
 
 #include "core/copy_batch.h"
@@ -524,22 +525,30 @@ void ExpertStream::enqueue_copies(std::uint32_t layer, const std::int32_t* row, 
     if (!ssd_planned_[layer].empty()) { ssd_held_.push_back(layer); } // its slots return once landed
 }
 
-void ExpertStream::end(cudaStream_t compute) noexcept {
+void ExpertStream::require_retired() const {
+    if (active_ || quarantined_) { throw std::runtime_error("expert stream: ring still owned by GPU writers"); }
+}
+
+bool ExpertStream::end(cudaStream_t compute) noexcept {
+    if (quarantined_) { return false; }
+    if (!active_) { return true; }
+    // A cancellation can leave writes for unreached layers. Return the
+    // ring ordered after compute only once both edges are installed, or
+    // after the writers have demonstrably finished on the error path.
+    const auto retirement = retire_writers(expand_stream_ != nullptr, [&](bool expansion) {
+        const auto event = expansion ? expanded_ : drained_;
+        CUDA_CHECK(cudaEventRecord(event, expansion ? expand_stream_ : stream_));
+        CUDA_CHECK(cudaStreamWaitEvent(compute, event, 0));
+    }, [&](bool expansion) noexcept {
+        const auto status = cudaStreamSynchronize(expansion ? expand_stream_ : stream_);
+        if (status != cudaSuccess) { (void)cudaGetLastError(); }
+        return status == cudaSuccess;
+    });
+    if (retirement == Retirement::Quarantined) {
+        quarantined_ = true;
+        return false;
+    }
     active_ = false;
-    // An abandoned walk (a prompt cancelled part-way) leaves copies in flight that no layer waited for: the next
-    // layers' (after_experts enqueues layer + 2), the copy-ahead's, from RAM as well as from the SSD. The ring then
-    // goes back to the residency ordered after `compute` only, and a frame lent at once to the next prompt (its wide
-    // arena, its own ring) or refilled took a late record over its contents (PR #62, 2026-11-13: a sticky illegal
-    // address right after a cancelled 212K-token prefill and its retry). `compute` waits for both streams' tails;
-    // waits on compute are bound when they are enqueued, so they cannot wait on this.
-    try {
-        CUDA_CHECK(cudaEventRecord(drained_, stream_));
-        CUDA_CHECK(cudaStreamWaitEvent(compute, drained_, 0));
-        if (expand_stream_ != nullptr) {
-            CUDA_CHECK(cudaEventRecord(expanded_, expand_stream_));
-            CUDA_CHECK(cudaStreamWaitEvent(compute, expanded_, 0));
-        }
-    } catch (...) {}
     // Every read requested is waited for (a read in flight still writes its slot), every copy has
     // landed (the chunk's work waited for each), then the slots go back. Each slot on its own, so
     // one failed wait or release (after a failed call) does not keep the others lent.
@@ -557,6 +566,7 @@ void ExpertStream::end(cudaStream_t compute) noexcept {
     try {
         while (release_landed(true)) {}
     } catch (...) {}
+    return true;
 }
 
 void ExpertStream::before_experts(std::uint32_t layer, cudaStream_t compute) {
