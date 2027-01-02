@@ -128,6 +128,8 @@ bool ProgramImpl::ablation_read(RequestControl& request, std::size_t n) {
     CUDA_CHECK(cudaMemcpyAsync(gate_probe_host_->data(), gate_probe_->data, 2 * H * G * n, cudaMemcpyDeviceToHost,
                                device.stream));
     device.synchronize();
+    // A stalled or faulted expert call left wrong output: no decision is read from it.
+    if (offload) { offload->engine().check_error(parameters.model.info().name); }
     ablate::RequestGate& g = request.ablation;
     const auto* all        = static_cast<const std::uint16_t*>(gate_probe_host_->data());
     for (std::size_t c = 0; c < n && g.undecided(); ++c) {

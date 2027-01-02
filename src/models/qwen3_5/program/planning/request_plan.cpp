@@ -300,6 +300,10 @@ bool ProgramImpl::other_lane_prefilling(std::uint32_t lane) const noexcept {
     return false;
 }
 
+void ProgramImpl::return_prompt_stream(std::uint32_t lane) {
+    if (offload && !other_lane_prefilling(lane)) { offload->return_stream(device.stream); }
+}
+
 std::uint32_t ProgramImpl::prefill_step_tokens(const SequenceState& sequence,
                                                const RequestControl& request) const {
     // idle-wide-prefill: a step beside a lane that waits to decode stays one chunk, which bounds

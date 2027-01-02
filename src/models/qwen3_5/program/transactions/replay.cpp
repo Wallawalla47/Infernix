@@ -145,6 +145,8 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
         }
     };
     const auto complete_replay = [&] {
+        // A prompt that goes on prefilling returns the leases at its own end.
+        if (request.resume_lifecycle == Lifecycle::Active) { return_prompt_stream(lane); }
         sequence.mtp_draft_count = 0;
         request.lifecycle        = request.resume_lifecycle;
         request.replay.reset();
@@ -351,7 +353,7 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle handle,
             offload->end_pass(device.stream, offload_call, ProgramOffload::PassKind::Prompt, lane,
                               static_cast<std::int32_t>(result.processed_tokens), cursor, replay_end,
                               parameters.model.info().name);
-            if (replay_end && !other_lane_prefilling(lane)) { offload->return_stream(device.stream); }
+            if (replay_end) { return_prompt_stream(lane); }
         }
         timing.include(result.timing);
         timing.resume_post();

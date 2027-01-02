@@ -847,6 +847,9 @@ public:
     [[nodiscard]] bool other_lane_generating(std::uint32_t lane) const noexcept;
     // Whether a lane other than `lane` is prefilling (its next pass may stream over the lent ring).
     [[nodiscard]] bool other_lane_prefilling(std::uint32_t lane) const noexcept;
+    // Offloaded experts: `lane`'s prompt or replay ended, with or without a pass of its own. The stream's leases, which
+    // another lane's prompt may have left lent for it, go back unless one still prefills over them.
+    void return_prompt_stream(std::uint32_t lane);
     // Offloaded experts, after a verification round's synchronization (ProgramOffload::end_round):
     // row r committed counts[r] tokens (the longest row advances the round), and its first
     // live_counts[r] columns count as expert uses (empty: counts; a tree round's: every verified

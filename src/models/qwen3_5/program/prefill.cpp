@@ -1173,9 +1173,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                                       result.finalized, parameters.model.info().name,
                                       ProgramOffload::continuing_prompt(staged.base, staged.prompt_tokens));
                     // The prompt's last pass returns the stream's leases unless another lane prefills.
-                    if (result.finalized && !other_lane_prefilling(sequence.lane)) {
-                        offload->return_stream(device.stream);
-                    }
+                    if (result.finalized) { return_prompt_stream(sequence.lane); }
                 }
                 timing.include(result.timing);
                 timing.resume_post();
@@ -1261,6 +1259,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 commit_sequence_kv(sequence, sequence.text_kv_valid, sequence.mtp_kv_valid);
                 staged.mtp_bridge = MtpBridgeMode::None;
             }
+            return_prompt_stream(sequence.lane); // no pass of this prompt does
         }
 
         copy_round_token();

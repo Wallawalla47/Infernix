@@ -316,7 +316,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     offload->end_pass(device.stream, offload_call, ProgramOffload::PassKind::Forced, lane,
                                       static_cast<std::int32_t>(result.processed_tokens), cursor, false,
                                       parameters.model.info().name);
-                    if (!other_lane_prefilling(lane)) { offload->return_stream(device.stream); }
+                    return_prompt_stream(lane);
                 }
                 timing.include(result.timing);
                 timing.resume_submit();
