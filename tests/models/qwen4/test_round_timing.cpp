@@ -91,6 +91,29 @@ void round_cost_fit() {
         require(copy.observe(1.0, 17.9e-3), "a cycle under three predicted ones is taken");
         require(!fit.observe(1.0, 18.1e-3), "a cycle past three predicted ones is a gap");
     }
+    // Text that drafts well runs nearly every round at one length, and slow rounds of another length tilt the line. Here
+    // the state is set up directly:
+    // K = 6 at 5.9 ms and K = 7 at 6.85 (6.25 by the rounds' own 3.8 + 0.35 K) put a plain round at 0.2 ms and a draft at
+    // the cost's limit. Drafting stops, and the plain rounds (3.3 ms) and their K = 1 probes (4.15 ms) then lie past three
+    // predicted cycles. They are what rounds cost, so the fit is given up for them and a draft costs 0.26 rounds again.
+    {
+        RoundCostFit fit;
+        for (int i = 0; i < 100; ++i) { fit.observe(i == 70 || i == 95 ? 7.0 : 6.0, i == 70 || i == 95 ? 6.85e-3 : 5.9e-3); }
+        require(cost(fit) > 2.0, "the slow rounds tilt the fit: " + std::to_string(cost(fit)));
+        for (int i = 1; i <= 64; ++i) { fit.observe(i % 8 == 0 ? 1.0 : 0.0, i % 8 == 0 ? 4.15e-3 : 3.3e-3); }
+        require(std::fabs(cost(fit) - 0.85 / 3.3) < 1e-6,
+                "the rounds that follow correct the fit: " + std::to_string(cost(fit)));
+    }
+    // Gaps between taken cycles never add up: one in every second cycle leaves the fit as it is.
+    {
+        RoundCostFit fit;
+        for (int i = 0; i < 160; ++i) {
+            const double k = 1.0 + static_cast<double>(i % 2);
+            fit.observe(k, (5.0 + k) * 1e-3);
+            if (i >= 40) { require(!fit.observe(k, 0.05), "a 50 ms cycle is a gap"); }
+        }
+        require(std::fabs(cost(fit) - 0.2) < 1e-9, "single gaps leave the fit: " + std::to_string(cost(fit)));
+    }
 }
 
 struct ProbeRun {
