@@ -315,67 +315,31 @@ export interface LoraAdapter {
   modified: UnixMs;
 }
 
-/** An ablation sidecar (--ablate): one .safetensors file whose metadata names the format ablate-direction-v3.
- * Sidecars that cut no layer, and the trial sidecars of a tools/ablate run's fit/ folder, are not listed. */
-export interface AblationSidecar {
+/** A standalone refusal gate (--ablation-gate): one .safetensors file whose metadata names the format
+ * ablate-gate-v1. */
+export interface RefusalGate {
   /** 32 hex digits of its file's path's SHA-256. */
   key: string;
-  /** Its file's stem (a tools/ablate run's sidecar.safetensors: its folder's name). */
+  /** Its file's stem. */
   name: string;
-  /** The .safetensors file: what --ablate takes. */
+  /** The .safetensors file: what --ablation-gate takes. */
   path: string;
   dir: string;
   /** The file's size. */
   bytes: number;
   /** The hidden size it was fitted for. */
-  direction_dim: number;
-  /** 1 (one shared direction) or one per layer. */
-  rows: number;
-  /** Layers whose attention and MLP lanes it cuts. */
-  attn_layers: number;
-  mlp_layers: number;
-  /** A gate alone, usable only for --ablation-gate. */
-  gate_only: boolean;
-  /** It has a gate, which --dynamic-ablation on needs. */
-  gated: boolean;
-  /** The artifact it was fitted on (32 hex digits), when it says. */
-  artifact_id: string | null;
+  hidden_size: number;
+  /** The artifact it was fitted on (32 hex digits). */
+  artifact_id: string;
   /** That artifact's file name (generation.fitted_under.artifact), when it says. */
   fitted_artifact: string | null;
-  /** generation.source: what produced its direction. */
+  /** generation.source: what produced it. */
   source: string | null;
   /** Keys of library models whose geometry it fits. */
   compatible_models: string[];
   /** Of those, the model it was fitted on. */
   fitted_models: string[];
   modified: UnixMs;
-}
-
-/** An old-format ablation sidecar (a folder's sidecar.json, ablate-direction-v2), which infernix-serve no longer
- * reads: listed so it can be converted (POST old-sidecars/{key}/convert) to its .safetensors file. */
-export interface OldAblationSidecar {
-  /** 32 hex digits of its sidecar.json's path's SHA-256. */
-  key: string;
-  /** Its folder's name. */
-  name: string;
-  /** The sidecar.json. */
-  path: string;
-  dir: string;
-  /** The .safetensors file Convert writes. */
-  target: string;
-  /** Its files together. */
-  bytes: number;
-  /** Why it cannot be converted as it stands, when it cannot. */
-  problem: string | null;
-}
-
-/** POST old-sidecars/{key}/convert: the new file, the renamed sidecar.json (sidecar.v2.json, kept with the old rows
- * files) and the number of configurations now naming the new file. */
-export interface SidecarConversion {
-  target: string;
-  kept_as: string;
-  configs: number;
-  library: Library;
 }
 
 export interface ModelDir {
@@ -385,8 +349,8 @@ export interface ModelDir {
   drafters: number;
   ngram_volumes: number;
   adapters: number;
-  sidecars: number;
-  /** Bytes of the models, drafters, volumes, adapters and sidecars found in it. */
+  gates: number;
+  /** Bytes of the models, drafters, volumes, adapters and gates found in it. */
   library_bytes: number;
   /** The drive holding it. */
   free_bytes: number | null;
@@ -407,8 +371,7 @@ export interface Library {
   drafters: DrafterArtifact[];
   ngram_volumes: NgramVolume[];
   adapters: LoraAdapter[];
-  sidecars: AblationSidecar[];
-  old_sidecars: OldAblationSidecar[];
+  gates: RefusalGate[];
   issues: LibraryIssue[];
   /** Artifact ids that models had before an update or a new conversion, each with the one it has now. */
   former_ids?: Record<string, string>;
@@ -715,8 +678,8 @@ export interface MetricsRequestRow {
   prompt_tokens: number;
   /** Prompt tokens the prefix cache supplied. */
   reused: number;
-  /** Prompt tokens the model computed (not from the prefix cache); for a request the ablation gate cut, its stock
-   * pass's and its cut pass's together. Absent from servers built before 2026-12-02. */
+  /** Prompt tokens the model computed (not from the prefix cache); for a request the gate selected, both its
+   * passes together. Absent from servers built before 2026-12-02. */
   prefilled_tokens?: number;
   output_tokens: number;
   /** Output tokens decode produced: those past each generation's first, which its prefill produced (a response
@@ -736,15 +699,14 @@ export interface MetricsRequestRow {
   ngram_accepted: number;
   expert_lookups: number;
   expert_hits: number;
-  /** It ran with the ablation sidecar's cut (engine.ablation "always": every request; "dynamic": those the gate
-   * cut). A request cancelled while it ran reports what it ran, as its counts do; false for a failed request and
+  /** It ran changed (engine.ablation "always": every request; "dynamic": those the gate selected). A request cancelled while it ran reports what it ran, as its counts do; false for a failed request and
    * for a cancelled one whose row has no counts. Absent from servers built before 2026-12-02. */
   ablated?: boolean;
-  /** --dynamic-ablation on: the gate's decision; null without one (no gate, a prompt it does not read, a failure). */
+  /** The gate's decision; null without one (no gate, a prompt it does not read, a failure). */
   ablation_gate?: AblationGateDecision | null;
 }
 
-/** --dynamic-ablation on: a request's refusal-gate decision (docs/ablate.md). */
+/** A request's refusal-gate decision (docs/ablate.md). */
 export interface AblationGateDecision {
   /** The highest score of the prompt's user turns; null when none was finite. */
   score: number | null;
@@ -771,8 +733,8 @@ export interface MetricsSnapshot {
     speculative_backend: string;
     max_context: number;
     max_concurrency: number;
-    /** The ablation sidecar (--ablate): null without one, "always" on every request, "dynamic" on those its gate
-     * cuts (--dynamic-ablation on). Absent from servers built before 2026-12-02. */
+    /** Which requests run changed: "dynamic" those a gate selects (dynamic LoRA), "always" every one, null none.
+     * Absent from servers built before 2026-12-02. */
     ablation?: "always" | "dynamic" | null;
   };
   live: {

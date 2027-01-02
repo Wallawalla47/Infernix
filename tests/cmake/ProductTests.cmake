@@ -193,7 +193,7 @@ infernix_add_test(infernix_launcher_a_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher_a.cpp"
   LIBRARIES infernix_launcher infernix_option_table)
 
-# The launcher's script import, downloads, updates, scan caches, aliases, advice and Ablation setup defects of the
+# The launcher's script import, downloads, updates, scan caches, aliases, advice and Dynamic LoRA setup defects of the
 # 2026-12-16 fix pass (launcher-b).
 infernix_add_test(infernix_launcher_b_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher_b.cpp"

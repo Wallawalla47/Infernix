@@ -1005,8 +1005,8 @@ Json Launcher::library_json() const {
         for (const ScannedAdapter& adapter : library_.adapters) {
             if (same_or_inside(adapter.path, path, 64)) { bytes += adapter.bytes; }
         }
-        for (const ScannedSidecar& sidecar : library_.sidecars) {
-            if (inside(sidecar.path)) { bytes += sidecar.bytes; }
+        for (const ScannedGate& gate : library_.gates) {
+            if (inside(gate.path)) { bytes += gate.bytes; }
         }
         dir["library_bytes"] = bytes;
     }
@@ -1080,17 +1080,6 @@ std::optional<std::string> Launcher::resolve_model(const std::string& name) cons
     }
     return std::nullopt;
 }
-
-std::optional<std::string> Launcher::alias_owner(const std::string& alias) const {
-    std::lock_guard lock(library_mutex_);
-    for (const ScannedModel& model : library_.models) {
-        for (const std::string& id : config_ids(model)) {
-            if (iequals(effective_alias(id, model, library_), alias)) { return id; }
-        }
-    }
-    return std::nullopt;
-}
-
 
 // ---------------------------------------------------------------------------------------------
 // Model lifecycle

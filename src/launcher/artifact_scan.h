@@ -1,11 +1,10 @@
 #pragma once
 
-// Finds Infernix/NInfer v3 artifacts, Qwen3.8-Flash-Next n-gram volumes, LoRA adapters and ablation
-// sidecars in the model folders by reading their headers only: models (a `text` component), companion
-// drafters (no `text`), n-gram volumes, adapter folders (adapter_config.json) and sidecars
-// (.safetensors files of the sidecar format), with the facts the launcher shows, matches and configures by.
+// Finds Infernix/NInfer v3 artifacts, Qwen3.8-Flash-Next n-gram volumes, LoRA adapters and refusal gates
+// in the model folders by reading their headers only: models (a `text` component), companion drafters
+// (no `text`), n-gram volumes, adapter folders (adapter_config.json) and gates (.safetensors files of the
+// gate format), with the facts the launcher shows, matches and configures by.
 
-#include "launcher/sidecar_convert.h"
 #include "launcher/util.h"
 
 #include <array>
@@ -122,22 +121,16 @@ struct ScannedAdapter {
     std::int64_t modified = 0;
 };
 
-// An ablation sidecar (`--ablate`, docs/ablate.md): one .safetensors file whose metadata names the format
-// ablate-direction-v3. A sidecar that cuts no layer (tools/ablate's base direction) and the trial sidecars of a
-// tools/ablate run's fit/ folder are not listed. infernix-serve checks the rest at load (and --plan).
-struct ScannedSidecar {
+// A standalone refusal gate (`--ablation-gate`, docs/ablate-fitting.md): one .safetensors file whose metadata names the
+// format ablate-gate-v1. infernix-serve checks the rest at load (and --plan).
+struct ScannedGate {
     std::string key;            // 32 hex digits of its file's path's SHA-256
-    std::string name;           // its file's stem (a run's sidecar.safetensors: its folder's name)
-    std::filesystem::path path; // the .safetensors file: what --ablate takes
-    std::uint64_t bytes          = 0; // the file
-    std::uint64_t direction_dim  = 0; // the hidden size it was fitted for
-    std::uint64_t rows           = 1; // 1 (one shared direction) or one per layer
-    std::uint64_t attn_layers    = 0; // layers whose attention lane it cuts (alpha above 0)
-    std::uint64_t mlp_layers     = 0; // layers whose MLP lane it cuts
-    std::uint64_t layer_bound    = 0; // 1 + the highest layer index its tables name
-    bool gate_only               = false; // standalone detector, layer_bound is the exact model depth
-    bool gated                   = false; // it has a gate (--dynamic-ablation on needs one)
-    std::optional<std::string> artifact_id;     // the artifact it was fitted on (32 hex digits)
+    std::string name;           // its file's stem
+    std::filesystem::path path; // the .safetensors file: what --ablation-gate takes
+    std::uint64_t bytes       = 0; // the file
+    std::uint64_t hidden_size = 0; // the hidden size it was fitted for
+    std::uint64_t layers      = 0; // the depth of the model it was fitted for
+    std::string artifact_id;       // the artifact it was fitted on (32 hex digits)
     std::optional<std::string> fitted_artifact; // generation.fitted_under.artifact: that artifact's file name
     std::optional<std::string> source;          // generation.source
     std::vector<std::string> compatible_models; // the models whose geometry it fits
@@ -152,7 +145,7 @@ struct ScannedDir {
     std::size_t drafters      = 0;
     std::size_t ngram_volumes = 0;
     std::size_t adapters      = 0;
-    std::size_t sidecars      = 0;
+    std::size_t gates         = 0;
     // The room on its drive when it was scanned (nullopt when the drive did not say).
     std::optional<std::uint64_t> free_bytes;
     std::optional<std::uint64_t> total_bytes;
@@ -172,8 +165,7 @@ struct LibraryScan {
     std::vector<ScannedDrafter> drafters;
     std::vector<ScannedNgramVolume> ngram_volumes;
     std::vector<ScannedAdapter> adapters;
-    std::vector<ScannedSidecar> sidecars;
-    std::vector<OldSidecar> old_sidecars; // ablate-direction-v2 sidecar.json files, for Convert (sidecar_convert.h)
+    std::vector<ScannedGate> gates;
     std::vector<ScanIssue> issues;
 
     [[nodiscard]] const ScannedModel* model(std::string_view key) const;
@@ -226,15 +218,13 @@ struct ParsedEntry {
 // Qwen3.6-27B) the adapter's base_model_name_or_path names, or Inkling 2 Mini, which it names as such (the --lora models).
 [[nodiscard]] bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter);
 
-// A safetensors file's sidecar facts from its parsed header and the size of its data section (exposed for tests):
-// accepts ablate-gate-v1 and ablate-direction-v3 with at least one cut; `issue` when it claims to be one and is
-// malformed (its config not a JSON object, no F32 direction tensor inside the data, bad tables).
-[[nodiscard]] std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, const Json& header,
-                                                          std::uint64_t data_bytes, std::optional<std::string>& issue);
+// A safetensors file's gate facts from its parsed header and the size of its data section (exposed for tests): accepts
+// ablate-gate-v1; `issue` when it claims to be one and is malformed.
+[[nodiscard]] std::optional<ScannedGate> parse_gate(const std::filesystem::path& path, const Json& header,
+                                                    std::uint64_t data_bytes, std::optional<std::string>& issue);
 
-// Whether a sidecar fits a model's geometry: its direction has the model's hidden size, one row or one per layer, and
-// its tables name no layer past the model's.
-[[nodiscard]] bool sidecar_fits(const ScannedModel& model, const ScannedSidecar& sidecar);
+// Whether a gate fits a model's geometry: the model's hidden size and exactly its depth.
+[[nodiscard]] bool gate_fits(const ScannedModel& model, const ScannedGate& gate);
 
 // Where the Engine will put a Qwen4-35B-A3B artifact's routed experts on this GPU (DR-935): an artifact the scan reads
 // as resident (NVFP4 banks) is marked offloaded only when the Engine would not even try to keep them in VRAM

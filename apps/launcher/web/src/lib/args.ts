@@ -139,11 +139,11 @@ export function dynamicLoraPair(args: readonly string[], takesValue: TakesValue)
 /** Auto-fill only an unambiguous detector fitted to this artifact. Preserve explicit paths. */
 export function setConditionalAdapter(
   args: readonly string[], adapter: string | null, takesValue: TakesValue, model: string,
-  detectors: readonly { path: string; gated: boolean; fitted_models: readonly string[] }[],
+  detectors: readonly { path: string; fitted_models: readonly string[] }[],
 ): string[] {
   const next = setFlag(args, "--dynamic-lora", adapter, takesValue);
   if (!adapter || hasFlag(next, "--ablation-gate", takesValue) || hasFlag(next, "--chat-template", takesValue)) return next;
-  const matches = detectors.filter((entry) => entry.gated && entry.fitted_models.includes(model));
+  const matches = detectors.filter((entry) => entry.fitted_models.includes(model));
   return matches.length === 1 ? setFlag(next, "--ablation-gate", matches[0].path, takesValue) : next;
 }
 

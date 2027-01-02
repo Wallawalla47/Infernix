@@ -4,13 +4,23 @@
 import { useQuery } from "@tanstack/react-query";
 
 import { ApiFailure, api } from "./api";
-import type { InfernixRelease, ModelRoute, ModelUpdates, Session, Usage } from "./api-types";
+import type { DownloadJob, InfernixRelease, ModelRoute, ModelUpdate, ModelUpdates, Session, Usage } from "./api-types";
 
 export const SESSION_KEY = ["session"] as const;
 export const INFERNIX_RELEASE_KEY = ["infernix-release"] as const;
 export const MODEL_UPDATES_KEY = ["model-updates"] as const;
 
 /** A management call refused because this browser must sign in with an admin key. */
+/** Whether an unfinished download (a failed one can be resumed) holds the folder of `update`: the launcher refuses a
+ * second one until it ends or is cancelled. */
+export function updateHeld(
+  jobs: readonly Pick<DownloadJob, "repo" | "target_dir" | "state">[] | undefined,
+  update: Pick<ModelUpdate, "repo" | "target_dir">,
+): boolean {
+  return (jobs ?? []).some((job) =>
+    job.repo === update.repo && job.target_dir === update.target_dir && job.state !== "done" && job.state !== "cancelled");
+}
+
 export function isSignInFailure(error: unknown): boolean {
   return error instanceof ApiFailure && error.code === "sign_in";
 }

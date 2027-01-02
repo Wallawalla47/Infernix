@@ -937,42 +937,34 @@ void test_a_rename_keeps_model_ids_apart() {
     fs::remove_all(data, ignored);
 }
 
-// The answer to a deletion or a conversion is the library without the file, not the one of before the next scan.
+// The answer to a deletion is the library without the file, not the one of before the next scan. A configuration that
+// still sets --ablate keeps it: the form has no control for it, and nothing rewrites it.
 void test_answers_show_the_library_as_it_is_now() {
     const fs::path data = fresh_dir("infernix-launcher-service-delete");
-    const fs::path cut  = data / "models" / "cut";
-    fs::create_directories(cut);
-    const Json config = {{"format", "ablate-direction-v2"}, {"direction_dtype", "float32"},      {"direction_dim", 4},
-                         {"direction_layout", "shared"},    {"direction_file", "direction.f32"}, {"default_alpha", 0.0},
-                         {"alpha_attn_per_layer", {{"1", 1.5}}}, {"generation", {{"source", "test prompts"}, {"notes", "n"}}}};
-    std::ofstream(cut / "sidecar.json", std::ios::binary) << config.dump();
-    const float direction[4] = {1.0f, 0.0f, 0.0f, 0.0f};
-    std::ofstream(cut / "direction.f32", std::ios::binary).write(reinterpret_cast<const char*>(direction), sizeof(direction));
+    const fs::path file = data / "models" / "detector" / "only.safetensors";
+    fs::create_directories(file.parent_path());
+    const Json probe = {{"layers", {1}}, {"weights", {1.0}}, {"thresholds", {{"off", 0.4}, {"on", 0.5}}}, {"calibration", "text"}};
+    const Json config = {{"artifact_id", "00112233445566778899aabbccddeeff"}, {"position", "last_user_end"},
+                         {"n_layers", 4}, {"gate", probe}};
+    const Json header = {{"__metadata__", {{"format", "ablate-gate-v1"}, {"config", config.dump()}}},
+                         {"gate", {{"dtype", "F32"}, {"shape", {1, 4}}, {"data_offsets", {0, 16}}}}};
+    std::string text = header.dump();
+    while (text.size() % 8 != 0) { text.push_back(' '); }
+    std::string bytes(8, '\0');
+    for (int i = 0; i < 8; ++i) { bytes[i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
+    std::ofstream(file, std::ios::binary) << bytes + text + std::string(16, '\0');
     {
         Service service(data, Json::object());
         const std::string model = service.model();
-        // The configuration names the old file with forward slashes and another case, as a script may.
-        std::string spelled = path_utf8(cut / "sidecar.json");
-        std::replace(spelled.begin(), spelled.end(), '\\', '/');
-#ifdef _WIN32
-        spelled = lower(spelled);
-#endif
-        check(service.put(model + "/config", {{"args", Json::array({"--ablate", spelled})}}).status == 200, "the configuration is saved");
-        const Answer gated = service.post(model + "/configs", {{"name", "Gated"}});
-        const std::string gated_config = "/launcher/api/models/" + gated.body.value("id", "") + "/config";
-        check(service.put(gated_config, {{"args", Json::array({"--dynamic-lora", "adapter", "--ablation-gate", spelled})}}).status == 200,
-              "a configuration with a gate is saved");
-        const Json old = service.get("/launcher/api/library").body["old_sidecars"];
-        check(old.size() == 1, "the old sidecar is listed, got " + old.dump());
-        if (old.size() == 1) {
-            const Answer done = service.post("/launcher/api/old-sidecars/" + old[0]["key"].get<std::string>() + "/convert", Json::object());
-            check(done.status == 200 && done.body["library"]["old_sidecars"].empty(), "it is converted and no longer listed, got " + done.body.dump().substr(0, 400));
-            check(done.status == 200 && done.body["configs"] == 2 &&
-                      service.get(model + "/config").body["args"] == Json::array({"--ablate", done.body["target"]}),
-                  "the configuration that spelled its path differently names the new file");
-            check(done.status == 200 && service.get(gated_config).body["args"] ==
-                                            Json::array({"--dynamic-lora", "adapter", "--ablation-gate", done.body["target"]}),
-                  "...and so does one whose gate it is, got " + service.get(gated_config).body.dump().substr(0, 400));
+        const Json args         = Json::array({"--ablate", "cut.safetensors", "--dynamic-ablation", "on"});
+        check(service.put(model + "/config", {{"args", args}}).status == 200 && service.get(model + "/config").body["args"] == args,
+              "a configuration keeps --ablate and --dynamic-ablation");
+        const Json gates = service.get("/launcher/api/library").body["gates"];
+        check(gates.size() == 1, "the gate is listed, got " + gates.dump());
+        if (gates.size() == 1) {
+            const Answer done = service.erase("/launcher/api/gates/" + gates[0]["key"].get<std::string>(), {{"confirm", "only"}});
+            check(done.status == 200 && done.body["gates"].empty() && !fs::exists(file),
+                  "the answer to a gate's deletion does not list it, got " + done.body.dump().substr(0, 400));
         }
         const Answer gone = service.erase(model + "/files", {{"confirm", "Service-Test.infernix"}});
         check(gone.status == 200 && gone.body["models"].empty() && gone.body["freed_bytes"].get<std::uint64_t>() > 0,

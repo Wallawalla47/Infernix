@@ -355,37 +355,41 @@ class CoreTemp {
 public:
     ~CoreTemp() { close(); }
 
+    // Each reading opens the mapping and lets it go: a handle or a view held here would keep it alive after Core Temp
+    // has gone, and the last temperature would be read for ever.
     std::optional<double> cpu_temperature() {
-        if (view_ == nullptr && !open()) { return std::nullopt; }
-        const auto* data = static_cast<const CoreTempData*>(view_);
-        const std::uint32_t cores = std::min<std::uint32_t>(data->core_count * std::max<std::uint32_t>(data->cpu_count, 1), 256);
-        if (data->core_count == 0 || data->core_count > 256) {
-            close();
-            return std::nullopt;
-        }
+        if (!open()) { return std::nullopt; }
+        const std::optional<double> hottest = read(*static_cast<const CoreTempData*>(view_));
+        close();
+        return hottest;
+    }
+
+private:
+    static std::optional<double> read(const CoreTempData& data) {
+        if (data.core_count == 0 || data.core_count > 256) { return std::nullopt; }
+        const std::uint32_t cores = std::min<std::uint32_t>(data.core_count * std::max<std::uint32_t>(data.cpu_count, 1), 256);
         std::optional<double> hottest;
         for (std::uint32_t i = 0; i < cores; ++i) {
-            double value = data->temperature[i];
-            if (data->delta_to_tj_max != 0) { value = data->tj_max[std::min<std::uint32_t>(i / data->core_count, 127)] - value; }
-            if (data->fahrenheit != 0) { value = (value - 32.0) * 5.0 / 9.0; }
+            double value = data.temperature[i];
+            if (data.delta_to_tj_max != 0) { value = data.tj_max[std::min<std::uint32_t>(i / data.core_count, 127)] - value; }
+            if (data.fahrenheit != 0) { value = (value - 32.0) * 5.0 / 9.0; }
             if (value > 0.0 && value < 150.0 && (!hottest || value > *hottest)) { hottest = value; }
         }
         return hottest;
     }
 
-private:
     bool open() {
         const auto now = std::chrono::steady_clock::now();
         if (now < next_try_) { return false; }
-        next_try_ = now + std::chrono::seconds(10);
         for (const wchar_t* name : {L"CoreTempMappingObjectEx", L"CoreTempMappingObject"}) {
             mapping_ = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
             if (mapping_ != nullptr) { break; }
         }
-        if (mapping_ == nullptr) { return false; }
-        view_ = MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, sizeof(CoreTempData));
+        if (mapping_ != nullptr) { view_ = MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, sizeof(CoreTempData)); }
         if (view_ == nullptr) {
+            // No Core Temp: look again later.
             close();
+            next_try_ = now + std::chrono::seconds(10);
             return false;
         }
         return true;

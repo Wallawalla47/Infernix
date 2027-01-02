@@ -126,8 +126,6 @@ public:
     [[nodiscard]] std::optional<StoredModelConfig> model_config(const std::string& key) const;
     void put_model_config(const std::string& key, const StoredModelConfig& config);
     void erase_model_config(const std::string& key);
-    // Applies `change` to every configuration's own args (true: it changed them), saving once; returns how many changed.
-    std::size_t rewrite_model_args(const std::function<bool(Args&)>& change);
     // Every configuration's explicit model id, lowered, with the artifact key its configuration belongs to (the key
     // before a named configuration's '@'): default_alias's reserved ids.
     [[nodiscard]] std::map<std::string, std::string> explicit_aliases() const;

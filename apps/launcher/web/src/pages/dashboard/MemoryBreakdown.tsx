@@ -53,15 +53,14 @@ const KEYS: Record<MemoryPartKey, KeySpec> = {
   },
   drafter: { label: "Drafter", slot: 3, what: { device: "The weights and buffers of the drafter, which proposes tokens for the model to check." } },
   // The adapters take the experts' place and hue, striped: a LoRA adapter's factors (87 MiB at rank 16 on every module of
-  // Qwen4-35B-A3B) and an ablation sidecar's direction (a few KiB, --ablate) can share a bar with a MoE model's experts,
-  // the stripes telling them apart.
+  // Qwen4-35B-A3B) can share a bar with a MoE model's experts, the stripes telling them apart.
   adapter: {
     label: "Adapters",
     slot: 5,
     striped: true,
     what: {
       device:
-        "A LoRA adapter's factors (--lora) and an ablation sidecar's direction (--ablate), applied to the model at runtime.",
+        "LoRA adapters' factors (--lora, --dynamic-lora), applied to the model at runtime.",
     },
   },
   experts: {
@@ -156,7 +155,7 @@ export interface Segment {
 /** Memory sizes: GiB from 1 GiB, MiB below. */
 function formatMemory(bytes: number): string {
   if (bytes >= GiB) return `${(bytes / GiB).toFixed(bytes >= 100 * GiB ? 0 : 1)} GiB`;
-  // An ablation sidecar's direction is a few KiB: it reads as such, not as 0 MiB.
+  // A part of a few KiB reads as such, not as 0 MiB.
   if (bytes < MiB) return `${Math.max(1, Math.round(bytes / KiB))} KiB`;
   return `${Math.round(bytes / MiB)} MiB`;
 }

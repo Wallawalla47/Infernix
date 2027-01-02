@@ -31,7 +31,6 @@ import type {
   Session,
   Settings,
   SettingsPatch,
-  SidecarConversion,
   TelemetryHistory,
   Usage,
 } from "./api-types";
@@ -130,9 +129,7 @@ export const api = {
   deleteDrafter: (key: string, confirm: string) => request<Library>("DELETE", `drafters/${enc(key)}`, { confirm }),
   deleteNgramVolume: (key: string, confirm: string) => request<Library>("DELETE", `ngram/${enc(key)}`, { confirm }),
   deleteAdapter: (key: string, confirm: string) => request<Library>("DELETE", `adapters/${enc(key)}`, { confirm }),
-  deleteSidecar: (key: string, confirm: string) => request<Library>("DELETE", `sidecars/${enc(key)}`, { confirm }),
-  /** Converts an old-format sidecar.json to its .safetensors file and repoints the configurations naming it. */
-  convertOldSidecar: (key: string) => request<SidecarConversion>("POST", `old-sidecars/${enc(key)}/convert`, {}),
+  deleteGate: (key: string, confirm: string) => request<Library>("DELETE", `gates/${enc(key)}`, { confirm }),
 
   load: (id: string, force = false) => request<unknown>("POST", `models/${enc(id)}/load`, { force }),
   unload: (force = false) => request<unknown>("POST", "unload", { force }),

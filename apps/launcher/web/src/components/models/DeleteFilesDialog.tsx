@@ -1,5 +1,5 @@
-// Deleting an artifact's, a drafter's, an n-gram volume's, a LoRA adapter's or an ablation sidecar's files from disk.
-// The user types the file (an adapter's or sidecar's: folder) name to confirm (sent as `confirm`); files a running
+// Deleting an artifact's, a drafter's, an n-gram volume's, a LoRA adapter's or a gate's files from disk.
+// The user types the file (an adapter's: folder) name to confirm (sent as `confirm`); files a running
 // server holds are refused here as the launcher refuses them.
 
 import { useEffect, useState, type ReactNode } from "react";
@@ -18,12 +18,12 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import type {
-  AblationSidecar,
   DrafterArtifact,
   InstanceInfo,
   LoraAdapter,
   ModelArtifact,
   NgramVolume,
+  RefusalGate,
 } from "@/lib/api-types";
 import { loadedArtifactKey, pathInUse, useDeleteFiles, volumeInUse, type FileKind } from "@/lib/configs";
 import { formatBytes } from "@/lib/format";
@@ -120,17 +120,16 @@ export function adapterDeleteTarget(adapter: LoraAdapter, instance: InstanceInfo
   };
 }
 
-export function sidecarDeleteTarget(sidecar: AblationSidecar, instance: InstanceInfo | null): DeleteTarget {
+export function gateDeleteTarget(gate: RefusalGate, instance: InstanceInfo | null): DeleteTarget {
   return {
-    kind: "sidecar",
-    key: sidecar.key,
-    fileName: sidecar.name,
-    title: sidecar.name,
-    path: sidecar.path,
-    bytes: sidecar.bytes,
-    details:
-      `The ${sidecar.gate_only ? "gate" : "ablation sidecar"}'s .safetensors file. Configurations that name it (--ablate, --ablation-gate) fail to start until you pick another.`,
-    blocked: pathInUse(instance, sidecar.path) ? "The loaded model runs with this sidecar. Unload it first." : null,
+    kind: "gate",
+    key: gate.key,
+    fileName: gate.name,
+    title: gate.name,
+    path: gate.path,
+    bytes: gate.bytes,
+    details: "The gate's .safetensors file. Configurations that name it (--ablation-gate) fail to start until you pick another.",
+    blocked: pathInUse(instance, gate.path) ? "The loaded model runs with this gate. Unload it first." : null,
   };
 }
 
@@ -178,7 +177,7 @@ export function DeleteFilesDialog({
                 <div className="flex flex-col gap-2">
                   <span>
                     {target.details} {formatBytes(target.bytes)} are freed. This cannot be undone: a file that is not
-                    published for download (your own conversion, adapter or sidecar) is gone unless you have another copy.
+                    published for download (your own conversion, adapter or gate) is gone unless you have another copy.
                   </span>
                   <span className="font-mono text-xs break-all text-foreground">{target.path}</span>
                 </div>

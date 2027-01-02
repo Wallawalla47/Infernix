@@ -22,8 +22,8 @@ import { DownloadsPanel } from "./discover/DownloadsPanel";
 const selectStyle = "w-full rounded-md border bg-background px-3 py-2 text-sm";
 // What the server refuses beside --dynamic-lora.
 const CONFLICTS = [
-  { flag: "--ablate", name: "the ablation sidecar" },
-  { flag: "--dynamic-ablation", name: "dynamic ablation" },
+  { flag: "--ablate", name: "--ablate" },
+  { flag: "--dynamic-ablation", name: "--dynamic-ablation" },
   { flag: "--lossless", name: "the lossless route" },
 ];
 const linkStyle = "font-medium text-primary underline-offset-4 hover:underline";
@@ -35,7 +35,7 @@ function Setup({ model, config, library }: { model: ModelArtifact; config: Model
   const choices = choicesFor(model.family, model.key);
   const download = detectorFor(model.key);
   const adapters = library.adapters.filter(a => a.compatible_models.includes(model.key));
-  const gates = library.sidecars.filter(g => g.gated && g.compatible_models.includes(model.key));
+  const gates = library.gates.filter(g => g.compatible_models.includes(model.key));
   const fitted = gates.filter(g => g.fitted_models.includes(model.key));
   const customTemplate = hasFlag(config.args, "--chat-template", takes);
   const conflicts = CONFLICTS.filter(({ flag }) => hasFlag(config.args, flag, takes));
@@ -121,7 +121,7 @@ function Setup({ model, config, library }: { model: ModelArtifact; config: Model
       <h2 className="font-semibold">4 · Choose the gate that decides when</h2>
       <p className="text-sm text-muted-foreground">
         {download && <><a className={linkStyle} href={download.url} target="_blank" rel="noreferrer">{download.shared ? "Download a shared gate" : "Download the matching gate"}</a>. {download.shared && "Fitted on another conversion. Check its decisions before use. "}</>}
-        Save the .safetensors file in a model folder and rescan, or paste its path below. An ablation sidecar that holds a gate works too: only its gate is used.
+        Save the .safetensors file in a model folder and rescan, or paste its path below.
       </p>
       <div className="flex gap-2">
         <select aria-label="Installed gate" className={selectStyle + " min-w-0"} value={gate} onChange={e => setDetector(e.target.value)}>
@@ -149,7 +149,7 @@ function Setup({ model, config, library }: { model: ModelArtifact; config: Model
   </>;
 }
 
-export function AblationPage() {
+export function DynamicLoraPage() {
   const [params] = useSearchParams();
   const library = useLibrary();
   const options = useServeOptions();

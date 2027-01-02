@@ -386,11 +386,6 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
             }
         }
     }
-    if (const std::optional<std::string> sidecar = flag_value(args, "--ablate");
-        sidecar && iequals(path_utf8(utf8_path(*sidecar).extension()), ".json")) {
-        warnings.push_back("--ablate names an old-format sidecar (" + *sidecar +
-                           "): infernix-serve reads .safetensors sidecars; convert it under Models, Ablation sidecars");
-    }
     // Options infernix-serve refuses without another (the NOTES of its --help): named here, before
     // a load fails on them.
     const auto set = [&args](std::string_view flag) {
@@ -432,22 +427,6 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     needs("--ngram-native-sessions", "--ngram-archive-mib", set("--ngram-archive-mib"));
     needs("--request-log-max-mib", "--request-log-jsonl", set("--request-log-jsonl"));
     needs("--request-log-keep", "--request-log-max-mib", set("--request-log-max-mib"));
-    if (flag_value(args, "--dynamic-ablation").value_or("") == "on") {
-        if (const std::optional<std::string> sidecar = flag_value(args, "--ablate")) {
-            // A sidecar of the library says whether it carries a gate; one outside it is checked at load.
-            const std::filesystem::path wanted = options_.data_dir / utf8_path(*sidecar);
-            std::lock_guard lock(library_mutex_);
-            for (const ScannedSidecar& known : library_.sidecars) {
-                std::error_code error;
-                if (!known.gated && std::filesystem::equivalent(known.path, wanted, error)) {
-                    warnings.push_back("--dynamic-ablation on needs a sidecar with a gate: " + known.name +
-                                       " has none");
-                }
-            }
-        } else {
-            warnings.push_back("--dynamic-ablation on needs --ablate");
-        }
-    }
     if (flag_value(args, "--vision-offload").value_or("") == "on" && !has_flag(args, "--vision")) {
         warnings.push_back("--vision-offload on needs --vision");
     }

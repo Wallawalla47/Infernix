@@ -126,7 +126,6 @@
     "--vision-offload": ["auto", "on", "off"],
     "--weights": ["dense8", "mixed8", "exact"],
     "--logits-dtype": ["fp32", "bf16"],
-    "--dynamic-ablation": ["on", "off"],
     "--log-level": ["trace", "debug", "info", "warning", "error", "critical", "off"]
   },
   "with": {

@@ -799,7 +799,7 @@ void Launcher::register_update_routes(const std::string& api) {
 }
 
 void Launcher::register_disk_routes(const std::string& api) {
-    // Disk: deleting an artifact's files, a drafter, an n-gram volume, a LoRA adapter or an ablation sidecar.
+    // Disk: deleting an artifact's files, a drafter, an n-gram volume, a LoRA adapter or a gate.
     const auto check_confirm = [](const Request& q, const std::string& file_name) {
         if (json_or<std::string>(body_json(q), "confirm", "") != file_name) {
             throw std::invalid_argument("type the file name (" + file_name + ") to confirm");
@@ -917,9 +917,9 @@ void Launcher::register_disk_routes(const std::string& api) {
                        answer["kept_files"]  = removed.kept;
                        send_json(s, answer);
                    }));
-    server_.Delete(api + R"(/(drafters|ngram|adapters|sidecars)/([0-9a-f]{32}))", admin([this, check_confirm, remove_files](const Request& q, Response& s) {
+    server_.Delete(api + R"(/(drafters|ngram|adapters|gates)/([0-9a-f]{32}))", admin([this, check_confirm, remove_files](const Request& q, Response& s) {
                        // The files to delete; what a running server would name (an adapter: its folder or its
-                       // weights file; a sidecar: its file); the name the user types to confirm.
+                       // weights file; a gate: its file); the name the user types to confirm.
                        std::vector<std::filesystem::path> files;
                        std::vector<std::filesystem::path> named_as;
                        std::filesystem::path folder;
@@ -935,17 +935,9 @@ void Launcher::register_disk_routes(const std::string& api) {
                                for (const ScannedNgramVolume& volume : library_.ngram_volumes) {
                                    if (volume.key == key) { files = named_as = {volume.path}, file_name = volume.file_name; }
                                }
-                           } else if (kind == "sidecars") {
-                               for (const ScannedSidecar& sidecar : library_.sidecars) {
-                                   if (sidecar.key != key) { continue; }
-                                   // One file; a run's sidecar.safetensors takes its folder's name, and the
-                                   // folder goes with it when nothing else is left in it.
-                                   if (iequals(path_utf8(sidecar.path.filename()), "sidecar.safetensors")) {
-                                       folder = sidecar.path.parent_path();
-                                   }
-                                   files     = {sidecar.path};
-                                   named_as  = {sidecar.path};
-                                   file_name = sidecar.name;
+                           } else if (kind == "gates") {
+                               for (const ScannedGate& gate : library_.gates) {
+                                   if (gate.key == key) { files = named_as = {gate.path}, file_name = gate.name; }
                                }
                            } else {
                                for (const ScannedAdapter& adapter : library_.adapters) {
@@ -994,7 +986,7 @@ void Launcher::register_disk_routes(const std::string& api) {
                            throw;
                        }
                        if (!folder.empty()) {
-                           // The adapter's or sidecar's folder goes too when nothing else is left in it.
+                           // The adapter's folder goes too when nothing else is left in it.
                            std::error_code ignored;
                            if (std::filesystem::is_empty(folder, ignored)) { std::filesystem::remove(folder, ignored); }
                        }
@@ -1005,7 +997,7 @@ void Launcher::register_disk_routes(const std::string& api) {
                            if (kind == "drafters") { std::erase_if(library_.drafters, deleted); }
                            if (kind == "ngram") { std::erase_if(library_.ngram_volumes, deleted); }
                            if (kind == "adapters") { std::erase_if(library_.adapters, deleted); }
-                           if (kind == "sidecars") { std::erase_if(library_.sidecars, deleted); }
+                           if (kind == "gates") { std::erase_if(library_.gates, deleted); }
                        }
                        request_scan();
                        Json answer           = library_json();
@@ -1013,49 +1005,6 @@ void Launcher::register_disk_routes(const std::string& api) {
                        answer["kept_files"]  = removed.kept;
                        send_json(s, answer);
                    }));
-    // Converts an old-format sidecar (sidecar.json, ablate-direction-v2) to its .safetensors file, and points every
-    // configuration that names it at the new file.
-    server_.Post(api + R"(/old-sidecars/([0-9a-f]{32})/convert)", admin([this](const Request& q, Response& s) {
-                     std::filesystem::path json;
-                     std::string name;
-                     {
-                         std::lock_guard lock(library_mutex_);
-                         for (const OldSidecar& old : library_.old_sidecars) {
-                             if (old.key == q.matches[1].str()) { json = old.path, name = old.name; }
-                         }
-                     }
-                     if (json.empty()) { throw std::invalid_argument("no such old sidecar in the library"); }
-                     // One conversion at a time: two of the same sidecar would each publish and then clean up the
-                     // other's output.
-                     static std::mutex conversion_mutex;
-                     std::lock_guard conversion(conversion_mutex);
-                     const SidecarConversion done = convert_old_sidecar(json);
-                     // The old name, however a configuration spells it (separators, case, relative to the data folder,
-                     // where the server runs): the file has its new name by now, so the paths are compared.
-                     const std::string old_name  = path_identity(json);
-                     const std::size_t repointed = store_.rewrite_model_args([&](Args& args) {
-                         bool changed = false;
-                         for (const char* flag : {"--ablate", "--ablation-gate"}) {
-                             const std::optional<std::string> value = flag_value(args, flag);
-                             if (!value || path_identity(options_.data_dir / utf8_path(*value)) != old_name) { continue; }
-                             set_flag(args, flag, path_utf8(done.target));
-                             changed = true;
-                         }
-                         return changed;
-                     });
-                     event("info", "settings",
-                           "Ablation sidecar " + name + " converted to " + path_utf8(done.target) +
-                               (repointed ? "; " + std::to_string(repointed) + " configuration(s) now name it" : ""));
-                     {
-                         std::lock_guard lock(library_mutex_); // the answer no longer lists it as old
-                         std::erase_if(library_.old_sidecars, [&json](const OldSidecar& old) { return old.path == json; });
-                     }
-                     request_scan();
-                     send_json(s, {{"target", path_utf8(done.target)},
-                                   {"kept_as", path_utf8(done.kept_as)},
-                                   {"configs", repointed},
-                                   {"library", library_json()}});
-                 }));
 }
 
 void Launcher::register_key_routes(const std::string& api) {

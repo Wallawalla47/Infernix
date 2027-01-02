@@ -180,7 +180,7 @@ One page, top to bottom:
   newest first, in a box that scrolls) with their prompt, the share
   the prefix cache supplied (**From cache**) and the tokens the model computed (**Computed**); for a request
   selected by a gate, **Computed** counts the first pass on the unchanged model and the second one together.
-  With a gate, the **Gate** column says whether the dynamic LoRA or the ablation cut was **applied** to the request or
+  With a gate, the **Gate** column says whether the dynamic LoRA was **applied** to the request or
   **not applied**. Hover to see the score, threshold and triggering turn. The figures come from `requests` and `engine.ablation` in the server's
   `/metrics?format=json` ([serving](serving.md#json-representation)); an `infernix-serve` built
   before 2026-12-02 reports neither, and the cells read —.
@@ -252,13 +252,13 @@ folder (0 to 6, default 2). Choose **Rescan** to check again. The launcher reads
   it (`<artifact>.ngram`) holds its own table, its format and volume ID, as `infernix-serve` requires of
   that file; another table there is named with `--ngram-volume` like any other volume.
 - **Dynamic LoRA**: an adapter that only some conversations use, and the gate that decides which.
-  Choose an adapter, and a [gate file](ablate-fitting.md#export-a-gate) or an ablation sidecar that holds a gate.
+  Choose an adapter and a [gate file](ablate-fitting.md#export-a-gate).
   The launcher lists standalone gates from model folders when the hidden width and depth match.
-  When you select an adapter, the launcher fills an empty gate field if exactly one gated file names
+  When you select an adapter, the launcher fills an empty gate field if exactly one gate names
   this artifact ID and there is no custom chat template. Check that the template and settings match
   the fit. If more than one matches, choose one manually. Gates fitted on this artifact appear first. Gate files appear only in the **Gate** picker.
   The automatic fit check waits for both selections. An ordinary LoRA may stay beside the pair: every request runs with it, and
-  selected conversations with both. A loop adapter may stay too. Leave the ablation fields empty.
+  selected conversations with both. A loop adapter may stay too.
   See [supported projections](lora.md#dynamic-lora).
 - **LoRA adapters** ([`--lora`](lora.md)): a folder holding a Hugging Face PEFT adapter's
   `adapter_config.json` and `adapter_model.safetensors`, named by the folder, with the base model,
@@ -268,24 +268,11 @@ folder (0 to 6, default 2). Choose **Rescan** to check again. The launcher reads
   for Qwen3.8-Flash-Next, Qwen3.6-27B, Qwen3.6-35B-A3B, Qwen3.5-122B-A10B, Inkling 2 Mini and Muse Glimmer 1.5 30B).
   For Mistral 5 Nano, the picker recognizes `mistralai/NemoChonk-Nano-95B-A7B-Preview`
   and repackagings with a hyphenated suffix, plus the two suggested NemoChonk GSQ-RCO EXL3 bases. The server validates the actual modules at load.
-- **Ablation sidecars** ([`--ablate`](ablate.md)): a `.safetensors` file in the `ablate-direction-v3`
-  format, named by its file (a `tools/ablate` run's `sidecar.safetensors` by its folder), with the layers
-  it cuts. It is matched to the models whose hidden size and layer count it fits, the artifact it was
-  fitted on (its `artifact_id`) first. A base direction that cuts no layer, another program's
-  `.safetensors` file (an adapter's weights, a checkpoint) and the trial sidecars inside a `tools/ablate`
-  run folder are not listed; the run's exports are. A sidecar in the old format (a folder's `sidecar.json`,
-  `ablate-direction-v2`, which `infernix-serve` no longer reads) is listed in the card's **Old format** box
-  with **Convert** (and **Convert all**): it writes the folder's `<folder name>.safetensors` (a `tools/ablate`
-  run's `sidecar.safetensors`) with the old direction's and gate's values unchanged and the other fields in
-  its config, reads it back and checks it, renames the `sidecar.json` to `sidecar.v2.json` (the old files
-  stay), and points every configuration whose `--ablate` named the old file at the new one. It refuses, saying
-  why, a sidecar it cannot convert as it stands and never overwrites a file of the new name; a configuration
-  still naming a `sidecar.json` is warned about at load. A sidecar with a gate is marked "gated" in the
-  **Ablation sidecar** field, where
-  **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 when the
-  server's `--help` lists it; other models leave it out) lets the gate decide per request whether the cut
-  applies; it needs a gated sidecar, and the plan warns when it is on without `--ablate` or with a
-  library sidecar that has no gate.
+- **Refusal gates** ([dynamic LoRA](lora.md#dynamic-lora)): a `.safetensors` file in the `ablate-gate-v1` format,
+  named by its file. It is matched to the models whose hidden size and layer count it fits, the artifact it was
+  fitted on (its `artifact_id`) first. Other `.safetensors` files are not listed, and neither are the trial files
+  inside a `tools/ablate` run folder; the run's exports are. A gate file that cannot be read is reported with
+  the reason.
 
 Folders are rescanned when they change in the launcher, after a download and every minute. A folder
 whose listing fails part way (a network share that goes away, say) is marked as scanned only in
@@ -293,13 +280,12 @@ part, with the reason; the files found before it stay listed.
 
 **Models** shows each folder's size, the free space on its drive (read by the last scan, so a
 sleeping network drive never holds up the web UI or the API), and each model's, drafter's,
-volume's, adapter's and sidecar's size on disk. **Delete files** removes a model's artifact (every
-part), a drafter, an n-gram volume, a LoRA adapter or an ablation sidecar from the disk after you type
+volume's, adapter's and gate's size on disk. **Delete files** removes a model's artifact (every
+part), a drafter, an n-gram volume, a LoRA adapter or a gate from the disk after you type
 its file (an adapter's: folder) name. A model's deletion takes the files at the location shown (every
 part, its `.conversion.json` and `.expert-state`) and its configurations; an adapter's takes its two
-files, then the folder when nothing else is left in it, and a sidecar's its one file (a run's
-`sidecar.safetensors` its folder too, when nothing else is left in it); files a running server uses
-cannot be deleted.
+files, then the folder when nothing else is left in it, and a gate's its one file; files a running server
+uses cannot be deleted.
 
 ## Configure a model
 
@@ -341,7 +327,7 @@ drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spe
 the launcher never chooses either (it is for long agent contexts at one request; the bundled DFlash2 is faster on
 short prompts): naming one writes
 `--spec dspine` and drops `--lm-head-draft` (the full head drafted faster), and clearing it returns to `--spec auto`. The **LoRA adapter** picker lists the adapters found, those of the model's base first (another base's is marked, and
-picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
+picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Gate**
 field and every option that names a file or folder (the chat template, log and cache files, the SSD cache folder)
 have **Browse**, a browser of the folders and files of the computer running the launcher (a file the server writes
 may be given a new name there); a path pasted into a box loses the double quotes around it that Explorer's **Copy as
@@ -352,11 +338,13 @@ a volume). Every option of the installed `infernix-serve --help` is listed in th
 next needed).
 
 The form has a control for every option `infernix-serve` accepts, apart from the ones the launcher
-sets itself (below), in sections that open and close: **Serving**, **Context and memory**,
+sets itself (below) and the direction cut ([`--ablate`, `--dynamic-ablation`](ablate.md); the launcher offers
+[dynamic LoRA](#dynamic-lora) with a gate instead, and a configuration that holds them keeps them in **Launch
+parameters**, where they still apply), in sections that open and close: **Serving**, **Context and memory**,
 **Speculative decoding**, **N-gram table** (Qwen3.8-Flash-Next), **Prefix cache** (the Host tier,
 the SSD tier, next-turn prefill), **Offloaded experts** (models that have them), **Thinking and
 tools**, **Requests and clients**, **Sampling overrides**, **Vision**, **Numerical routes and
-speed**, **Ablation sidecar**, **Logging and diagnostics** and **Environment variables**. A section's badge counts the
+speed**, **Logging and diagnostics** and **Environment variables**. A section's badge counts the
 options the configuration sets in it, so a closed section still shows that it holds settings; its
 less common options are under **More options**, which stays open while one of them is set. The
 browser remembers which sections are open. A control appears only for a model it applies to and
@@ -377,7 +365,7 @@ configuration sets the option, **This model's default configuration:** gives tha
 `on` for a switch). Then, under **When to use:**, it says how and when to use it: when to turn it on or
 change it, the trade-off, the recommended setting, or that it is for debugging or qualification runs and
 should stay unset. The fields the page draws itself (**Context length**, **Concurrent requests**,
-**Speculative decoding**, the drafter, n-gram volume, adapter and sidecar pickers) show the same parts
+**Speculative decoding**, the drafter, n-gram volume, adapter and gate pickers) show the same parts
 under their label. `tests/test_launcher_option_coverage.py` fails a control whose tooltip states no
 default. The texts are
 `help` and `usage` in `apps/launcher/web/src/pages/configure/options.ts`, taken from
@@ -429,8 +417,7 @@ model's prefix cache** is on, the file the launcher keeps for it.
 
 **Will it fit?** asks the installed `infernix-serve` to size the configuration without loading it
 (`infernix-serve --plan`): the VRAM it would take (weights, DFlash2's draft screen, the adapters (a LoRA adapter's
-factors, an ablation sidecar's direction), KV cache and the context it holds, workspace (on Qwen3.5 with a cut lane's copy of
-the residual), the CUDA graph reserve, expert cache, headroom), the RAM (experts, pinned prefix cache, n-gram
+factors), KV cache and the context it holds, workspace, the CUDA graph reserve, expert cache, headroom), the RAM (experts, pinned prefix cache, n-gram
 table, what stays free), and the largest `--max-context` that fits. Qwen4-35B-A3B with resident experts under
 `--kv-capacity auto` shows the KV capacity as a range: the start backs what its CUDA graphs leave of their reserve
 once they are captured, so the pool it reports lies between the two. A configuration that does not
@@ -444,9 +431,7 @@ Turning on **Vision** checks at once: the vision tower takes VRAM a 27B's defaul
 without, so the default context no longer fits beside it (on a 32 GB GPU the official NVFP4 27B
 fits 177,856 tokens with `--vision` against 222,272 without). Setting or changing the **LoRA adapter** checks at
 once too: its factors take VRAM beside the weights (304 MiB for a rank-32 adapter on every projection of a 27B). So
-does setting or changing the **Ablation sidecar**: the plan reads it against the model, so a malformed sidecar or one
-fitted to another geometry is refused here rather than at launch, and its direction (a few KiB) and, on Qwen3.5, the
-cut lanes' copies of the residual are counted.
+does setting or changing the dynamic LoRA and its gate.
 
 **Speculative decoding.** **Off** writes `--spec off` when the server lists `off` among its `--spec`
 values (such a server speculates when `--spec` is absent, and the field then shows **Auto**);
@@ -475,7 +460,8 @@ Defaults per family ([recommended settings per model](cli.md#recommended-setting
 | all | `--max-concurrency 2 --kv-dtype int8 --preserve-thinking --tolerant-tool-calls on --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` when a drafter is available (the server then drafts from the head measured fastest for the artifact: `--lm-head-draft` or `--no-lm-head-draft` names one) |
 | Qwen3.8-Flash-Next | `--max-context 262144`, the best DFlash2 drafter found (`--draft-model`) and n-gram volume (`--ngram-volume`, unless `<artifact>.ngram` exists) |
 | Qwen3.8-27B | `--ngram-draft-tokens auto --max-context auto` (the context the GPU's memory holds beside the artifact, below) |
-| Qwen3.6-27B, Qwen3.6-35B-A3B | the 27B's context as for Qwen3.8-27B |
+| Qwen3.6-27B | `--max-context auto`, as for Qwen3.8-27B |
+| Qwen3.6-35B-A3B | `--max-context 262144` |
 | Qwen4-35B-A3B | the n-gram volume found (`--ngram-volume`, unless `<artifact>.ngram` exists); on the NVFP4 artifacts, whose routed experts stay in VRAM, `--max-context auto` as for Qwen3.8-27B; on the FP8 artifact, whose experts are offloaded, `--max-context 262144` (a default: **Context length** takes any number up to the model's 1,048,576) |
 | Qwen3.5-122B-A10B | `--max-context 262144` |
 | Mistral 5 Nano | instead of the first row: `--max-context 262144 --max-concurrency 1 --kv-capacity auto --kv-dtype int8 --pending-timeout-ms 900000`, and `--spec auto --draft-tokens auto` (without the bundled MTP drafter `--spec off`) |
@@ -557,13 +543,12 @@ The page of this name sets up an adapter that only some conversations use.
    Check the base model and [supported targets](lora.md#dynamic-lora) before loading.
 3. Optionally choose an installed adapter that every request keeps, such as a coding-agent adapter ([both together](lora.md#an-always-on-adapter-beside-it)).
 4. Save the [matching gate](../README.md#dynamic-ablation) to a model folder and **Rescan**, or paste
-   the local path. When exactly one gate was fitted on the artifact it is filled in for the default template. An
-   ablation sidecar that holds a gate works too: only its gate is used.
-5. Save. The page names the settings that cannot run beside it (an ablation sidecar, dynamic ablation, the lossless
+   the local path. When exactly one gate was fitted on the artifact it is filled in for the default template.
+5. Save. The page names the settings that cannot run beside it (`--ablate`, `--dynamic-ablation`, the lossless
    route) and turns them off. Load the configuration from **Models**, or restart it when it is the one running.
    **Remove dynamic LoRA** clears the adapter and its gate, and keeps the always-on adapter and the downloaded files.
 
-This page does not start an engine or fit sidecars. [Gate fitting and export](ablate-fitting.md#export-a-gate)
+This page does not start an engine or fit gates. [Gate fitting and export](ablate-fitting.md#export-a-gate)
 are standalone command-line tasks.
 
 ## Connect coding tools
@@ -990,10 +975,9 @@ that fits up to 225,280 tokens of context. It crashes, locks up or stalls on req
 /fake/crash`, `/fake/hang`, `/fake/stall`, `/fake/silent` on its own port) and fails or overfills its load with
 `--fake-fail-load TEXT` and `--fake-hog-mib N` in the model's parameters; `--fake-experts` there
 makes it an offloaded-expert model (an expert cache, experts in RAM and an SSD tier on the
-dashboard's **Memory**) and `--fake-no-memory` a server too old to report its memory. With `--ablate FILE`
-it reports the sidecar on every request, and with `--dynamic-ablation on` as well its gate cuts a request whose
-body says `fake-cut` (a stock pass past the cache, then a cut pass from the root), so **Recent requests** shows both
-kinds. Its own
+dashboard's **Memory**) and `--fake-no-memory` a server too old to report its memory. With `--ablation-gate FILE`
+(and `--dynamic-lora DIR`) its gate selects a request whose body says `fake-cut` (a first pass past the cache, then a
+second one from the root), so **Recent requests** shows both kinds. Its own
 `--help` lists a
 dozen options, and the Configure form shows a control only for an option the server lists: set
 `INFERNIX_FAKE_SERVE_HELP` to a text file holding a real `infernix-serve --help` and it prints that

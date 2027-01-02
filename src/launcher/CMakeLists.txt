@@ -33,7 +33,6 @@ add_library(infernix_launcher STATIC
   routing.cpp
   serve_help.cpp
   sha256.cpp
-  sidecar_convert.cpp
   store.cpp
   supervisor.cpp
   telemetry.cpp

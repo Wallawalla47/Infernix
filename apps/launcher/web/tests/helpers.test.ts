@@ -3,8 +3,8 @@
 // counts as a model repository (U-7) and a path box's text (U-8). Run by `npm test` (scripts/test.mjs).
 import { readFileSync } from "node:fs";
 import { choicesFor, detectorFor, presets } from "@/lib/dynamic-lora";
-import { canonRoutes, findRoute, matchesPattern, sameRoutes } from "@/lib/admin";
-import type { CatalogEntry, Library } from "@/lib/api-types";
+import { canonRoutes, findRoute, matchesPattern, sameRoutes, updateHeld } from "@/lib/admin";
+import type { CatalogEntry, DownloadState, Library } from "@/lib/api-types";
 import { envNamesCaseless, envRowProblem, idleMinutes, rebaseDraft, sameEnv } from "@/lib/configs";
 import { FAMILY_ORDER, formatSeconds } from "@/lib/format";
 import { routeOfHref } from "@/lib/leave-guard";
@@ -115,9 +115,9 @@ export async function run(): Promise<string[]> {
   }
 
   // U-8: a path box's text: Windows Explorer's "Copy as path" wraps the path in double quotes, which the server
-  // would take as part of the name ("sidecar not found: \"E:\...\""); only one surrounding pair goes.
+  // would take as part of the name ("gate not found: \"E:\...\""); only one surrounding pair goes.
   const paths: [string, string][] = [
-    ['"E:\\Infernix-deploy\\ablation\\refusal-cut.safetensors"', "E:\\Infernix-deploy\\ablation\\refusal-cut.safetensors"],
+    ['"E:\\Infernix-deploy\\ablation\\gate.safetensors"', "E:\\Infernix-deploy\\ablation\\gate.safetensors"],
     ['  "D:\\My Models\\adapter_model.safetensors"  ', "D:\\My Models\\adapter_model.safetensors"],
     ['" E:\\models "', "E:\\models"],
     ["E:\\models", "E:\\models"],
@@ -190,6 +190,23 @@ export async function run(): Promise<string[]> {
   check(presets["qwen3.8-27b"]?.choices[0].repo.startsWith("PhalaCloud/") === true, "Qwen 27B recommendation");
   check(detectorFor("b2fd56c1660d4e8d80f8a7f241e2023f")?.url.endsWith("/Mistral-5-Nano-95B-A7B-Infernix/resolve/main/ablation/gate-v1/gate.safetensors"), "Nano has a calibrated gate");
   check(detectorFor("b26eb376b19248f681f7e7c8fef7d26a")?.shared, "QAD transfer is marked as shared");
+  // Every suggested gate is the repository's standalone gate file.
+  for (const key of ["ead6145e508d4a69aff3aa968e4f964c", "c70f7dee5052435eb0425e06e1bdcc6c", "ccb368e6ffa24cf39c83f55af0aec88a",
+    "044ad3ee0d384c0bb24db0b490d852cb", "f3f94d1e57234ef2a27edc47dca7c59c", "9031a532d9ff45bcab717dce99abcea8",
+    "72a2ef967fdd4b38949b9355a78418b9", "a02b496189da4e44b921954583789f6b", "5acdac87027a475f833e65df64723959"]) {
+    check(detectorFor(key)?.url.endsWith("/resolve/main/ablation/gate-v1/gate.safetensors") === true, `${key}: ${detectorFor(key)?.url}`);
+  }
+
+  // IC-D526: Update waits only while an unfinished download holds the update's folder; a cancelled one does not.
+  {
+    const update = { repo: "owner/name", target_dir: "D:/models/name" };
+    const job = (state: DownloadState, target_dir = update.target_dir) => ({ repo: update.repo, target_dir, state });
+    for (const state of ["queued", "running", "verifying", "paused", "failed"] as const) {
+      check(updateHeld([job(state)], update), `a ${state} download holds the update`);
+    }
+    check(!updateHeld([job("cancelled"), job("done")], update), "a cancelled or finished download does not hold it");
+    check(!updateHeld([job("running", "D:/models/other")], update) && !updateHeld(undefined, update), "nor another folder's");
+  }
   check(choicesFor("qwen4-35b-a3b", "72a2ef967fdd4b38949b9355a78418b9")[0].rank === 2 &&
     choicesFor("qwen4-35b-a3b", "another-conversion")[0].rank === 50, "Dense8 preference does not change other conversions");
   check(!detectorFor("1f92771e2edb417e875750ecf0dfad1f"), "no detector suggested for the uncensored model");

@@ -50,13 +50,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
-def sidecar_config(path: Path) -> dict:
-    """An ablation sidecar's config: the JSON object its safetensors header's metadata holds (docs/ablate.md)."""
-    data = path.read_bytes()
-    header = json.loads(data[8:8 + int.from_bytes(data[:8], "little")])
-    return json.loads(header["__metadata__"]["config"])
-
-
 WINDOWS = os.name == "nt"
 results: list[tuple[str, bool, str]] = []
 skipped: list[tuple[str, str]] = []
@@ -563,8 +556,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         status_lora, adapted = call(port, "POST", f"{cfg}/plan",
                                     {"args": fast + ["--max-context", "65536", "--lora", str(adapter_dir)]})
         labels = [part.get("label") for part in (adapted.get("vram") or {}).get("parts", [])]
-        # The launcher leaves --lora out for a model that does not take it: there the LoRA checks are skipped by name, and
-        # so is the sidecar's, whose 20 KiB is checked on the same models.
+        # The launcher leaves --lora out for a model that does not take it: there the LoRA check is skipped by name.
         lora = takes_lora(model)
         no_lora = f"{model['family']} does not take --lora"
         if lora:
@@ -574,27 +566,6 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
                   == 318767104, str(labels))
         else:
             skip("a LoRA adapter's VRAM is a part of the plan and of what it plans", no_lora)
-        # So is an ablation sidecar's direction (a dense 27B's 20 KiB), alone and beside a LoRA adapter's factors.
-        sidecar = scratch("ablate-") / "cut.safetensors"
-        sidecar.write_text("{}", encoding="utf-8")
-        status_cut, cut = call(port, "POST", f"{cfg}/plan",
-                               {"args": fast + ["--max-context", "65536", "--ablate", str(sidecar)]})
-        status_both, both = call(port, "POST", f"{cfg}/plan", {"args": fast + [
-            "--max-context", "65536", "--lora", str(adapter_dir), "--ablate", str(sidecar)]})
-
-        def adapters(plan: dict) -> int | None:
-            found = [part for part in (plan.get("vram") or {}).get("parts", []) if part.get("label") == "Adapters"]
-            return found[0].get("bytes") if found else None
-
-        planned = lambda plan: (plan.get("vram") or {}).get("planned", 0)  # noqa: E731
-        if lora:
-            check("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
-                  status_cut == 200 and status_both == 200 and adapters(cut) == 20480 and adapters(both) == 318767104 + 20480
-                  and planned(cut) - planned(plain) == 20480 and planned(both) - planned(adapted) == 20480,
-                  f"{adapters(cut)} {adapters(both)} {planned(cut) - planned(plain)} {planned(both) - planned(adapted)}")
-        else:
-            skip("an ablation sidecar's direction is the plan's Adapters part and counts in what it plans",
-                 f"checked on the models that take --lora; {model['family']} does not")
         status, plan = call(port, "POST", f"{cfg}/plan", {"args": fast + ["--max-context", "250000"]})
         suggestions = plan.get("suggestions", [])
         first = suggestions[0] if suggestions and isinstance(suggestions[0], dict) else {}
@@ -631,15 +602,6 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
             alone = [(extra, want) for extra, want in alone if extra[0] != "--causal-scoring"]
             skip("the preview names --causal-scoring with --max-context auto",
                  f"{model['family']} does not take --max-context auto here")
-        if "--dynamic-ablation" in model["option_support"]["unsupported"]:
-            # A model without the refusal gate (all but Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next) leaves the
-            # option out.
-            left_out = warned(["--dynamic-ablation", "on"])
-            check("the preview leaves --dynamic-ablation out where the gate does not run",
-                  any("does not take these options" in w and "--dynamic-ablation" in w for w in left_out),
-                  "; ".join(left_out))
-        else:
-            alone.append((["--dynamic-ablation", "on"], "--dynamic-ablation on needs --ablate"))
         unnamed = [want for extra, want in alone if not any(w.startswith(want) for w in warned(extra))]
         check("the preview names each", not unnamed, "; ".join(unnamed))
         together = warned(["--ssd-context-gib", "64", "--ssd-context-dir", str(data), "--ssd-context-gib-per-hour", "4",
@@ -1015,23 +977,24 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         call(port, "PUT", "/launcher/api/settings", {"model_dirs": dirs})
 
     with section("Recent requests: filled tokens and the ablation gate"):
-        # The server's request rows reach the dashboard unchanged: each one's prefilled tokens and, with an ablation
-        # sidecar, the mode and which requests ran cut. The stand-in's gate cuts a prompt that says "fake-cut" (a
-        # stock pass past the cache, then a cut pass from the root); Usage counts the server's prefilled tokens.
-        name = "an ablation sidecar's gate on the dashboard"
-        # The gate runs on Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next only (the launcher leaves --dynamic-ablation
-        # out elsewhere): the configured model when it takes it, else the first library model that does.
+        # The server's request rows reach the dashboard unchanged: each one's prefilled tokens and, with dynamic LoRA,
+        # the gate's mode and which requests it selected. The stand-in's gate selects a prompt that says "fake-cut" (a
+        # stock pass past the cache, then a pass with the adapter from the root); Usage counts the server's prefilled
+        # tokens.
+        name = "the dynamic LoRA gate on the dashboard"
+        # The configured model when it takes dynamic LoRA, else the first library model that does.
         library_models = call(port, "GET", "/launcher/api/library")[1].get("models", [])
         gate_model = next((m for m in [model] + library_models if m["family"] != "unknown"
-                           and "--dynamic-ablation" not in m["option_support"]["unsupported"]), None)
+                           and "--dynamic-lora" not in m["option_support"]["unsupported"]), None)
         if gate_model is None:
-            skip(name, "no model in --models takes --dynamic-ablation (Inkling 2, Qwen4-35B-A3B, Qwen3.8-Flash-Next)")
+            skip(name, "no model in --models takes --dynamic-lora")
         else:
-            sidecar = scratch("gate-") / "gated.safetensors"
-            sidecar.write_text("{}", encoding="utf-8")
+            gate_file = scratch("gate-") / "gate.safetensors"
+            gate_file.write_text("{}", encoding="utf-8")
+            gate_adapter = scratch("dynamic-lora-")
             gate_fast = list(gate_model["config"]["default_args"]) + ["--fake-load-ms", "500"]
             status, gated = call(port, "POST", f"/launcher/api/models/{gate_model['key']}/configs",
-                                 {"name": "Gated", "args": gate_fast + ["--ablate", str(sidecar), "--dynamic-ablation", "on"]})
+                                 {"name": "Gated", "args": gate_fast + ["--dynamic-lora", str(gate_adapter), "--ablation-gate", str(gate_file)]})
             gated_id, gated_alias = gated.get("id", ""), gated.get("alias", "")
             plain = call(port, "POST", "/v1/chat/completions", chat(gated_alias, 8))[0]
             cut_request = chat(gated_alias, 8)

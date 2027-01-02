@@ -260,10 +260,10 @@ export function useDeleteConfig() {
   });
 }
 
-export type FileKind = "model" | "drafter" | "ngram" | "adapter" | "sidecar";
+export type FileKind = "model" | "drafter" | "ngram" | "adapter" | "gate";
 
-/** Deletes an artifact's, a drafter's, an n-gram volume's, a LoRA adapter's or an ablation sidecar's files; the
- * launcher answers the new library. `confirm` is the file (an adapter's or sidecar's: folder) name the user typed. */
+/** Deletes an artifact's, a drafter's, an n-gram volume's, a LoRA adapter's or a gate's files; the
+ * launcher answers the new library. `confirm` is the file (an adapter's: folder) name the user typed. */
 export function useDeleteFiles() {
   const qc = useQueryClient();
   return useMutation({
@@ -274,8 +274,8 @@ export function useDeleteFiles() {
           ? api.deleteDrafter(key, confirm)
           : kind === "adapter"
             ? api.deleteAdapter(key, confirm)
-            : kind === "sidecar"
-              ? api.deleteSidecar(key, confirm)
+            : kind === "gate"
+              ? api.deleteGate(key, confirm)
               : api.deleteNgramVolume(key, confirm),
     onSuccess: (library, { kind, key }) => {
       // The reply is the library plus `freed_bytes`; the cache holds the library only.

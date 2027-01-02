@@ -80,7 +80,7 @@ function BudgetBar({ label, icon: Icon, budget }: { label: string; icon: typeof 
               <span className="min-w-0 truncate text-muted-foreground" title={part.label}>
                 {part.label}
               </span>
-              {/* A part under 10 MiB (an ablation sidecar's direction is a few KiB) reads in its own unit, not 0.00 GiB. */}
+              {/* A part under 10 MiB reads in its own unit, not 0.00 GiB. */}
               <span className="shrink-0 tabular-nums">
                 {part.bytes < 10 * 1024 ** 2 ? formatBytes(part.bytes, { binary: true }) : formatGiB(part.bytes, 2)}
               </span>
@@ -293,12 +293,10 @@ export function FitCard({
   // longer fits beside it), so turning it on checks at once and offers the context that fits.
   const hadVision = useRef(args.includes("--vision"));
   // A LoRA adapter's factors take VRAM beside the weights (304 MiB for a rank-32 adapter on a 27B's every
-  // projection), and the plan reads an ablation sidecar against the model (refusing a malformed one) and counts its
-  // direction and a cut lane's copy of the residual, so setting or changing either checks at once too.
+  // projection), so setting or changing one, or the dynamic pair, checks at once too.
   const pair = dynamicLoraPair(args, takesValue);
   const lora = getFlagString(args, "--lora", takesValue);
-  const ablate = getFlagString(args, "--ablate", takesValue);
-  const previous = useRef({ lora, ablate, pair });
+  const previous = useRef({ lora, pair });
   const rerun = useRef(false);
   useEffect(() => {
     if (!plan.isPending && rerun.current) {
@@ -311,7 +309,7 @@ export function FitCard({
     const hasVision = args.includes("--vision");
     const last = previous.current;
     const changed = (now: string, before: string) => now !== "" && now !== before;
-    const needsCheck = (hasVision && !hadVision.current) || changed(lora, last.lora) || changed(ablate, last.ablate) ||
+    const needsCheck = (hasVision && !hadVision.current) || changed(lora, last.lora) ||
       changed(pair.adapter, last.pair.adapter) || changed(pair.gate, last.pair.gate);
     if (pair.missing || blocked !== null) {
       rerun.current = false;
@@ -321,7 +319,7 @@ export function FitCard({
       else run();
     }
     hadVision.current = hasVision;
-    previous.current = { lora, ablate, pair };
+    previous.current = { lora, pair };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs on edits to the parameters only
   }, [args]);
 

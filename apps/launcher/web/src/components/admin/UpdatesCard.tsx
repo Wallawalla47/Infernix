@@ -3,7 +3,7 @@
 // changed). Both states also arrive on the event stream (infernix_release, model_updates).
 
 import { useState, type ReactNode } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronDown,
   CircleCheck,
@@ -24,7 +24,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Progress } from "@/components/ui/progress";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Hint } from "@/components/ui/tooltip";
-import { INFERNIX_RELEASE_KEY, MODEL_UPDATES_KEY, useInfernixRelease, useModelUpdates } from "@/lib/admin";
+import { INFERNIX_RELEASE_KEY, MODEL_UPDATES_KEY, updateHeld, useInfernixRelease, useModelUpdates } from "@/lib/admin";
 import { api, errorMessage } from "@/lib/api";
 import type { InfernixRelease, ModelUpdate, ModelUpdates } from "@/lib/api-types";
 import { formatBytes, formatRelative } from "@/lib/format";
@@ -241,6 +241,8 @@ function InfernixSection({ release }: { release: InfernixRelease }) {
 
 function ModelUpdateRow({ update }: { update: ModelUpdate }) {
   const queryClient = useQueryClient();
+  const { data: jobs } = useQuery({ queryKey: ["downloads"], queryFn: api.downloads, staleTime: 5_000 });
+  const held = updateHeld(jobs, update);
   const changed = update.files.filter((file) => file.change === "changed").length;
   const added = update.files.length - changed;
   const apply = useMutation({
@@ -276,7 +278,7 @@ function ModelUpdateRow({ update }: { update: ModelUpdate }) {
             {update.target_dir}
           </div>
         </div>
-        <Button size="sm" variant="outline" className="self-start sm:self-auto" disabled={apply.isPending || apply.isSuccess || update.files.length === 0} onClick={() => apply.mutate()}>
+        <Button size="sm" variant="outline" className="self-start sm:self-auto" disabled={apply.isPending || held || update.files.length === 0} onClick={() => apply.mutate()}>
           <CloudDownload />
           Update
         </Button>

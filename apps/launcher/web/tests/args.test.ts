@@ -25,12 +25,12 @@ export function run(): string[] {
   ]);
   const takesValue = makeTakesValue(optionArgs);
   {
-    const exact = { path: "exact", gated: true, fitted_models: ["id"] };
-    const other = { path: "other", gated: true, fitted_models: ["other-id"] };
+    const exact = { path: "exact", fitted_models: ["id"] };
+    const other = { path: "other", fitted_models: ["other-id"] };
     const choose = (args: string[], matches: typeof exact[]) =>
       dynamicLoraPair(setConditionalAdapter(args, "adapter", takesValue, "id", matches), takesValue).gate;
     check(choose([], [other, exact]) === "exact", "unique fitted gate selected");
-    check(choose([], [other, { ...exact, gated: false }]) === "", "no geometry fallback or ungated file");
+    check(choose([], [other]) === "", "no geometry fallback");
     check(choose([], [exact, { ...exact, path: "second" }]) === "", "ambiguous match needs selection");
     check(choose(["--ablation-gate", "manual"], [exact]) === "manual", "preserve explicit gate");
     check(choose(["--chat-template", "custom"], [exact]) === "", "custom template needs explicit gate");

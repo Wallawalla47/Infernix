@@ -1,6 +1,6 @@
 // infernix-launcher defect-fix checks (2026-12-16 pass, launcher-b): launch-script import, the Hub's listing, downloads
-// and their update, the library scan's caches and checks, default aliases, load advice, the --help cache, old-sidecar
-// conversion. Complements test_launcher.cpp.
+// and their update, the library scan's caches and checks, default aliases, load advice, the --help cache.
+// Complements test_launcher.cpp.
 
 #include "launcher/artifact_scan.h"
 #include "launcher/downloads.h"
@@ -10,7 +10,6 @@
 #include "launcher/model_defaults.h"
 #include "launcher/serve_help.h"
 #include "launcher/sha256.h"
-#include "launcher/sidecar_convert.h"
 #include "launcher/updates.h"
 #include "launcher/util.h"
 #include "test_temp_path.h"
@@ -1457,17 +1456,16 @@ void test_scan_caches() {
     fs::remove_all(dir, ignored);
 }
 
-void write_sidecar(const fs::path& path, const Json& config, std::uint64_t gate_shape_rows) {
-    Json header = {{"__metadata__", {{"format", "ablate-direction-v3"}, {"config", config.dump()}}},
-                   {"direction", {{"dtype", "F32"}, {"shape", {1, 4}}, {"data_offsets", {0, 16}}}}};
-    if (gate_shape_rows != 0) {
-        header["gate"] = {{"dtype", "F32"}, {"shape", {gate_shape_rows, 4}}, {"data_offsets", {16, 16 + gate_shape_rows * 16}}};
-    }
+void write_gate(const fs::path& path, const Json& gate, std::uint64_t rows) {
+    const Json config = {{"artifact_id", "00112233445566778899aabbccddeeff"}, {"position", "last_user_end"},
+                         {"n_layers", 4}, {"gate", gate}};
+    const Json header = {{"__metadata__", {{"format", "ablate-gate-v1"}, {"config", config.dump()}}},
+                         {"gate", {{"dtype", "F32"}, {"shape", {rows, 4}}, {"data_offsets", {0, rows * 16}}}}};
     std::string text = header.dump();
     while (text.size() % 8 != 0) { text.push_back(' '); }
     std::string bytes(8, '\0');
     for (int i = 0; i < 8; ++i) { bytes[i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
-    bytes += text + std::string((1 + gate_shape_rows) * 16, '\0');
+    bytes += text + std::string(rows * 16, '\0');
     write_text(path, bytes);
 }
 
@@ -1492,71 +1490,24 @@ void test_running_model_outlives_its_folder() {
     check(present.models.empty(), "a model that was deleted from its folder stays in the library");
 }
 
-void test_scan_sidecars() {
-    const fs::path dir = fresh_dir("infernix-launcher-b-sidecars");
+void test_scan_gates() {
+    const fs::path dir = fresh_dir("infernix-launcher-b-gates");
     // DR-904: a gate the engine would refuse is not advertised as one.
-    const Json base = {{"alpha_attn_per_layer", {{"1", 1.0}}}, {"generation", {{"source", "test"}}}};
-    Json whole      = base;
-    whole["gate"]   = {{"layers", {1}}, {"weights", {1.0}}, {"thresholds", {{"off", 0.5}, {"on", 0.6}}}, {"calibration", "rule"}};
-    Json no_on      = whole;
-    no_on["gate"]["thresholds"] = {{"off", 0.5}};
-    Json no_note    = whole;
-    no_note["gate"].erase("calibration");
-    Json unordered  = whole;
-    unordered["gate"]["layers"]  = {3, 2};
-    unordered["gate"]["weights"] = {1.0, 1.0};
-    write_sidecar(dir / "whole.safetensors", whole, 1);
-    write_sidecar(dir / "no_on.safetensors", no_on, 1);
-    write_sidecar(dir / "no_note.safetensors", no_note, 1);
-    write_sidecar(dir / "unordered.safetensors", unordered, 2);
+    const Json whole = {{"layers", {1}}, {"weights", {1.0}}, {"thresholds", {{"off", 0.5}, {"on", 0.6}}}, {"calibration", "rule"}};
+    Json no_on       = whole;
+    no_on["thresholds"] = {{"off", 0.5}};
+    Json no_note = whole;
+    no_note.erase("calibration");
+    Json unordered       = whole;
+    unordered["layers"]  = {3, 2};
+    unordered["weights"] = {1.0, 1.0};
+    write_gate(dir / "whole.safetensors", whole, 1);
+    write_gate(dir / "no_on.safetensors", no_on, 1);
+    write_gate(dir / "no_note.safetensors", no_note, 1);
+    write_gate(dir / "unordered.safetensors", unordered, 2);
     const LibraryScan scan = scan_library({dir}, 1);
-    std::map<std::string, bool> gated;
-    for (const ScannedSidecar& sidecar : scan.sidecars) { gated[sidecar.name] = sidecar.gated; }
-    check(gated.size() == 4 && gated["whole"] && !gated["no_on"] && !gated["no_note"] && !gated["unordered"],
-          "DR-904: only a gate with its thresholds, note and ordered layers is advertised");
-    std::error_code ignored;
-    fs::remove_all(dir, ignored);
-}
-
-void test_old_sidecars_b() {
-    const fs::path dir = fresh_dir("infernix-launcher-b-old-sidecar");
-    const std::string floats(16, '\0');
-    const auto write_old = [&](const char* folder, Json config) {
-        write_text(dir / folder / "d.f32.bin", floats);
-        write_text(dir / folder / "sidecar.json", config.dump());
-    };
-    const Json base = {{"format", "ablate-direction-v2"}, {"direction_dtype", "float32"}, {"direction_dim", 4},
-                       {"direction_file", "d.f32.bin"}, {"alpha_per_layer", {{"1", 1.0}}}, {"generation", {{"source", "s"}}}};
-    // DR-901: wrong-typed fields are that file's problem, not the scan's.
-    Json odd      = base;
-    odd["direction_layout"] = 5;
-    write_old("odd", odd);
-    bool threw = false;
-    LibraryScan scan;
-    try {
-        scan = scan_library({dir}, 2);
-    } catch (const std::exception&) { threw = true; }
-    check(!threw, "DR-901: a legacy sidecar with a wrong-typed field does not end the scan");
-    check(scan.old_sidecars.size() == 1 && scan.old_sidecars[0].problem.has_value(), "...and is listed with its problem");
-
-    // DR-903: no generation.source: the engine refuses it, so the converter does not make it (and keeps the original).
-    Json no_source = base;
-    no_source.erase("generation");
-    write_old("nosource", no_source);
-    bool refused = false;
-    try {
-        (void)convert_old_sidecar(dir / "nosource" / "sidecar.json");
-    } catch (const std::invalid_argument&) { refused = true; }
-    check(refused && fs::exists(dir / "nosource" / "sidecar.json") && !fs::exists(dir / "nosource" / "nosource.safetensors"),
-          "DR-903: a sidecar the engine would refuse is not converted, and the original stays");
-    Json both = base;
-    both["alpha_attn_per_layer"] = {{"1", 1.0}};
-    write_old("both", both);
-    refused = false;
-    try {
-        (void)convert_old_sidecar(dir / "both" / "sidecar.json");
-    } catch (const std::invalid_argument&) { refused = true; }
-    check(refused, "DR-903: shared and per-lane alpha tables together are refused");
+    check(scan.gates.size() == 1 && scan.gates[0].name == "whole" && scan.issues.size() == 3,
+          "DR-904: only a gate with its thresholds, note and ordered layers is listed");
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }
@@ -1859,9 +1810,8 @@ int main() {
     test_model_updates_b();
     test_restart_arguments();
     test_scan_caches();
-    test_scan_sidecars();
+    test_scan_gates();
     test_running_model_outlives_its_folder();
-    test_old_sidecars_b();
     test_aliases_and_advice();
     test_help_cache_identity();
     test_update_leftovers();

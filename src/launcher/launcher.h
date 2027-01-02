@@ -152,8 +152,6 @@ private:
     // (what auto reaches with enough VRAM; 1,048,576 tokens for Qwen4-35B-A3B).
     [[nodiscard]] std::uint64_t advertised_context(const std::string& config_id, const ScannedModel& model,
                                                    const Args& args) const;
-    // The configuration using this model id, if any.
-    [[nodiscard]] std::optional<std::string> alias_owner(const std::string& alias) const;
     // POST /scripts/import: the script's server commands, matched to the library.
     [[nodiscard]] Json import_script_json(const std::string& text, const std::string& file_name) const;
     // POST /models/{id}/plan: infernix-serve --plan for these parameters, as a FitPlan; a plan not

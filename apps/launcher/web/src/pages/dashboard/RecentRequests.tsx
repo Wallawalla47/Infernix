@@ -5,14 +5,12 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Hint } from "@/components/ui/tooltip";
-import type { MetricsRequestRow, MetricsSnapshot } from "@/lib/api-types";
+import type { MetricsRequestRow } from "@/lib/api-types";
 import { useLive } from "@/lib/events";
 import { formatClock, formatCount, formatMs, formatRatio, formatTokS } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
-type AblationMode = NonNullable<MetricsSnapshot["engine"]["ablation"]>;
-
-// The table's cells 8 px apart, not the default 12: its twelve columns (the Ablation column under a gated sidecar, or
+// The table's cells 8 px apart, not the default 12: its twelve columns (the Gate column under a gate, or
 // the Experts column of an offloaded-expert model) fit the card at a 1,600 px window.
 function Head({ className, ...props }: ComponentProps<typeof TableHead>) {
   return <TableHead className={cn("px-2", className)} {...props} />;
@@ -51,9 +49,8 @@ function gateScore(score: number | null, threshold: number): string {
   return score === null ? `no finite score (threshold ${shown(threshold)})` : `score ${shown(score)}, threshold ${shown(threshold)}`;
 }
 
-/** --dynamic-ablation on: whether the gate sent the request to the sidecar's cut, with its reading in a hint. (With the
- * sidecar always on every request is cut, which the card's badge says, so the column is not shown.) */
-function CutCell({ row }: { row: MetricsRequestRow }) {
+/** Whether the gate selected the request, with its reading in a hint. */
+function GateCell({ row }: { row: MetricsRequestRow }) {
   const gate = row.ablation_gate ?? null;
   if (row.ablated) {
     const hint = gate
@@ -81,7 +78,7 @@ function CutCell({ row }: { row: MetricsRequestRow }) {
   );
 }
 
-/** Prompt tokens the model computed, not from the prefix cache; a gated cut's two passes in a hint. */
+/** Prompt tokens the model computed, not from the prefix cache; a selected request's two passes in a hint. */
 function FilledCell({ row }: { row: MetricsRequestRow }) {
   const filled = row.prefilled_tokens;
   const gate = row.ablation_gate ?? null;
@@ -91,7 +88,7 @@ function FilledCell({ row }: { row: MetricsRequestRow }) {
       <Hint
         label={`${formatCount(gate.stock_prefill_tokens)} on the unchanged model up to the gate, then ${formatCount(
           gate.cut_prefill_tokens,
-        )} again with the LoRA or cut applied`}
+        )} again with the gate's change applied`}
       >
         <span className="cursor-default underline decoration-dotted underline-offset-2" tabIndex={0}>
           {formatCount(filled)}
@@ -102,22 +99,13 @@ function FilledCell({ row }: { row: MetricsRequestRow }) {
   return <>{formatCount(filled)}</>;
 }
 
-function ModeBadge({ mode, rows }: { mode: AblationMode; rows: MetricsRequestRow[] }) {
-  if (mode === "always") {
-    return (
-      <Hint label="--ablate: the sidecar's cut applies to every request.">
-        <Badge variant="accent" className="cursor-default" tabIndex={0}>
-          Ablation cut: every request
-        </Badge>
-      </Hint>
-    );
-  }
+function GateBadge({ rows }: { rows: MetricsRequestRow[] }) {
   const settled = rows.filter((row) => row.finish !== "failed" && row.finish !== "cancelled");
-  const cut = settled.filter((row) => row.ablated).length;
+  const selected = settled.filter((row) => row.ablated).length;
   return (
-    <Hint label="A gate decides which requests run with the dynamic LoRA or the ablation cut. The count covers the requests listed here.">
+    <Hint label="A gate decides which requests run with the dynamic LoRA. The count covers the requests listed here.">
       <Badge variant="accent" className="cursor-default tabular-nums" tabIndex={0}>
-        Gate: applied to {cut} of {settled.length}
+        Gate: applied to {selected} of {settled.length}
       </Badge>
     </Hint>
   );
@@ -128,8 +116,7 @@ export function RecentRequests({ className }: { className?: string }) {
   // Every request the server keeps (its last 128), newest first; the table scrolls.
   const rows = useMemo(() => (metrics ? metrics.requests.slice().reverse() : []), [metrics]);
   const experts = rows.some((row) => row.expert_lookups > 0);
-  const mode = metrics?.engine.ablation ?? null;
-  const gated = mode === "dynamic";
+  const gated = metrics?.engine.ablation === "dynamic";
 
   return (
     <Card className={cn("gap-3", className)}>
@@ -142,9 +129,9 @@ export function RecentRequests({ className }: { className?: string }) {
           The newest first: {rows.length === 1 ? "the one request" : `all ${rows.length} requests`} the server keeps (its
           last 128).
         </CardDescription>
-        {mode && metrics ? (
+        {gated && metrics ? (
           <CardAction>
-            <ModeBadge mode={mode} rows={metrics.requests} />
+            <GateBadge rows={metrics.requests} />
           </CardAction>
         ) : null}
       </CardHeader>
@@ -162,7 +149,7 @@ export function RecentRequests({ className }: { className?: string }) {
                 <Head>Finish</Head>
                 {gated ? (
                   <Head>
-                    <Hint label="Whether the gate selected the request, which then ran with the dynamic LoRA or the ablation cut">
+                    <Hint label="Whether the gate selected the request, which then ran with the dynamic LoRA">
                       <span tabIndex={0} className="cursor-default">Gate</span>
                     </Hint>
                   </Head>
@@ -200,7 +187,7 @@ export function RecentRequests({ className }: { className?: string }) {
                     <Cell>
                       <FinishBadge finish={row.finish} />
                     </Cell>
-                    {gated ? <Cell>{failed ? "—" : <CutCell row={row} />}</Cell> : null}
+                    {gated ? <Cell>{failed ? "—" : <GateCell row={row} />}</Cell> : null}
                     <Cell className="text-right tabular-nums">{failed ? "—" : formatCount(row.prompt_tokens)}</Cell>
                     <Cell className="text-right tabular-nums">{failed ? "—" : formatRatio(row.hit_rate, 0)}</Cell>
                     <Cell className="text-right tabular-nums">{failed ? "—" : <FilledCell row={row} />}</Cell>

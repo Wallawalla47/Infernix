@@ -21,7 +21,6 @@ import {
   Layers,
   Puzzle,
   Repeat,
-  Scissors,
   ScrollText,
   Sparkles,
   Wrench,
@@ -118,7 +117,7 @@ const MODEL_LIMITS: Record<string, Record<string, ModelLimits>> = {
       step: 1,
     },
     "--top-k": {
-      help: "Sample only from the K most likely tokens (0-64 on Muse Glimmer 1.5). 0 is no limit of its own: the top-64 cap. Unset: the model's preset.",
+      help: "Sample only from the K most likely tokens (0-64 on Muse Glimmer 1.5). 0 is no limit: the whole vocabulary. Unset: the model's preset.",
       max: 64,
     },
     "--ngram-draft-tokens": { max: 127 },
@@ -192,7 +191,7 @@ const CONTEXT: FormSection = {
       kind: "auto",
       flag: "--vram-headroom-mib",
       label: "VRAM headroom (MiB)",
-      help: "VRAM that startup sizing leaves free for the display and other programs (default auto: 1024 MiB with a display on the GPU, 256 without). Qwen3.5 models apply it only with KV capacity auto; with offloaded experts it is left after the expert cache.",
+      help: "VRAM that startup sizing leaves free for the display and other programs (default auto: 1024 MiB with a display on the GPU, 512 there with offloaded experts whose cache can resize, 256 without a display). Qwen3.5 models apply it only with KV capacity auto; with offloaded experts it is left after the expert cache.",
       usage: "Raise it if other programs need VRAM while the model is loaded. Lower it to give the KV cache (or the expert cache) more. Will it fit? shows the effect.",
       placeholder: "auto (default)",
       min: 0,
@@ -543,7 +542,7 @@ const EXPERTS: FormSection = {
 const SPECULATION: FormSection = {
   id: "speculation",
   title: "Speculative decoding",
-  description: "A drafter proposes tokens ahead and the model checks them together, so decode is faster without changing what the model says",
+  description: "A drafter proposes tokens ahead and the model checks them together, so decode is faster. On the default route a reply can still differ at a near-tie, from plain decoding's or between runs; the reproducible route gives the same reply every run",
   icon: Sparkles,
   startsOpen: true,
   fields: ["--spec", "--draft-model"],
@@ -913,7 +912,7 @@ const CLIENTS: FormSection = {
       flag: "--prefill-groups",
       label: "Prefill groups",
       help: "on (the default): prompts that arrive together prefill their last parts in one call where the model allows it, so they all finish sooner and the last one starts answering earlier, while the first ones start a little later than alone. off: one prompt per call.",
-      usage: "Leave on. Use off if you want each prompt's first token as early as it would be alone. Mistral 5 Nano groups prompts only with prefill-groups in Fast paths added, since short prompts waited longer there.",
+      usage: "Leave on. Use off if you want each prompt's first token as early as it would be alone. Mistral 5 Nano groups by itself, with no fast path to add: prompts with more than 128 uncached tokens, on the default route with Dense8 weights, INT8 KV, default activations, two or more lanes and no gate.",
       options: [
         { value: "on", label: "on" },
         { value: "off", label: "off" },
@@ -1043,7 +1042,7 @@ const SAMPLING: FormSection = {
       kind: "number",
       flag: "--top-k",
       label: "Top-k",
-      help: "Sample only from the K most likely tokens (0-20). 0 is no limit: the top-20 cap, or the whole vocabulary on Inkling 2 with top-p 1 and min-p 0. Unset: the model's preset.",
+      help: "Sample only from the K most likely tokens (0-20). 0 is no limit of its own: the whole vocabulary on Mistral 5 Nano, and on Inkling 2 with top-p 1 and min-p 0; the top-20 cap elsewhere. Unset: the model's preset.",
       usage: "Leave unset unless you are matching another setup (Qwen3.8 presets use 20).",
       placeholder: "model preset",
       min: 0,
@@ -1282,7 +1281,7 @@ const ROUTES: FormSection = {
       flag: "--fast-path",
       label: "Fast paths added",
       help: "Names of fast paths to run as well, qualified for this configuration or not. A path that cannot apply to the model fails the start. None by default.",
-      usage: "Leave empty for normal use. Nano already runs mxfp4-bf16-prompt, bf16-prompt-mma and q8-dual-int8 with INT8 KV. Its candidates to add are sampled-mtp-drafts and mxfp4-bf16-short-prompt, which starts short turns sooner. On Muse Glimmer 1.5's 8-bit artifact prompt-headers shows a reply's first text one decode round sooner; the 4-bit one runs it already.",
+      usage: "Leave empty for normal use. Nano already runs mxfp4-bf16-prompt, bf16-prompt-mma and q8-dual-int8 with INT8 KV, and prefill-groups by itself (see Prefill groups). Its candidates to add are sampled-mtp-drafts and mxfp4-bf16-short-prompt, which starts short turns sooner. On Muse Glimmer 1.5's 8-bit artifact prompt-headers shows a reply's first text one decode round sooner; the 4-bit one runs it already.",
       placeholder: "none",
       more: true,
     },
@@ -1355,7 +1354,7 @@ const LOOP: FormSection = {
       flag: "--loop-adapter",
       label: "Loop adapter folder",
       help: "The Looped Qwen adapter's folder (one ckpt_*.safetensors with its .json beside it). Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (on Qwen4-35B-A3B and Qwen3.8-Flash-Next every request runs at this depth). None by default.",
-      usage: "Use it to run the looped model instead of the base one. It combines with an ablation sidecar on all three, and with a LoRA adapter on Qwen3.8-27B (their ranks together up to 128) and Qwen4-35B-A3B.",
+      usage: "Use it to run the looped model instead of the base one. It combines with a LoRA adapter on Qwen3.8-27B (their ranks together up to 128) and Qwen4-35B-A3B.",
       placeholder: "none",
       mono: true,
       path: "folder",
@@ -1402,29 +1401,6 @@ const LOOP: FormSection = {
       help: "Qwen4-35B-A3B only: prompts run the core once and give the later passes that state; decode and verification run every pass. Prompts run at about the base model's speed; the output changes. Off by default.",
       usage: "Turn on for prompt-heavy work when you accept a different model for faster prompts. Needs two passes or more; a cache written with it is never read without it.",
       more: true,
-    },
-  ],
-};
-
-const ABLATE: FormSection = {
-  id: "ablate",
-  title: "Ablation sidecar",
-  description: "Removes one behaviour, usually refusal, from the model as it loads, for every request or for those a gate selects",
-  icon: Scissors,
-  // The page's own field: the library's sidecars that fit the model, or a path.
-  fields: ["--ablate"],
-  controls: [
-    {
-      kind: "select",
-      flag: "--dynamic-ablation",
-      label: "Dynamic ablation",
-      help: "On: each request runs on the original model unless the sidecar's refusal gate, read at the end of each of its prompt's user messages, sends it to the cut (that request then prefills again with the cut, and its conversation stays cut). Off (default): the sidecar cuts every request.",
-      usage: "Requires a gated sidecar. Available on Mistral 5 Nano, Inkling 2, Qwen3.8-27B without a loop adapter, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5. See docs/ablate.md.",
-      options: [
-        { value: "on", label: "on" },
-        { value: "off", label: "off" },
-      ],
-      unsetLabel: "off (default)",
     },
   ],
 };
@@ -1548,12 +1524,15 @@ export const FORM_SECTIONS: readonly FormSection[] = [
   LORA,
   DYNAMIC_LORA,
   LOOP,
-  ABLATE,
   LOGGING,
 ];
 
-/** Options the launcher sets itself or that only make sense on a command line: no control. */
+/** Options with no control: those the launcher sets itself, those that only make sense on a command line, and the
+ * server's direction cut (--ablate, --dynamic-ablation): the form offers dynamic LoRA with a gate instead
+ * (--dynamic-lora, --ablation-gate). A configuration that has them keeps them in its launch parameters. */
 export const LAUNCHER_FLAGS: readonly string[] = [
+  "--ablate",
+  "--dynamic-ablation",
   "--host",
   "--port",
   "--model-id",

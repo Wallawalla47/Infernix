@@ -126,7 +126,7 @@ struct Sample {
     std::uint64_t lookups  = 0;
     std::uint64_t hits     = 0;
     // The prompt tokens computed (both passes of a request the gate cut), whether it ran cut, and its gate decision
-    // (--dynamic-ablation on; null otherwise).
+    // (--ablation-gate; null otherwise).
     std::uint64_t prefilled = 0;
     bool ablated            = false;
     Json gate               = nullptr;
@@ -154,10 +154,9 @@ struct State {
     bool experts = false;
     bool memory  = true; // --fake-no-memory: an older server without the memory breakdown
     bool lora    = false; // --lora: a rank-32 adapter's factors on the device
-    bool ablate  = false; // --ablate: a shared direction (a dense 27B's 20 KiB, Flash-Next's 10 KiB)
-    // --dynamic-ablation on: the stand-in's gate cuts a request whose body says "fake-cut" (a stock pass past the cache,
-    // then a cut pass from the root); the others run stock.
-    bool dynamic = false;
+    // --ablation-gate (with --dynamic-lora): the stand-in's gate selects a request whose body says "fake-cut" (a stock
+    // pass past the cache, then a pass with the adapter from the root); the others run stock.
+    bool gated = false;
     std::uint64_t next_id        = 1;
     std::uint64_t completed      = 0;
     std::uint64_t prefill_tokens = 0;
@@ -257,8 +256,6 @@ Json memory_json() {
         device   = {part("weights", 6608125952ull), part("drafter", 775946240ull), experts(8729, 2763828),
                     filled("kv_cache", 170 * kMiB, held * 8192), part("state", 680 * kMiB), part("prefix_cache", 0),
                     part("workspace", 356 * kMiB), part("cuda_graphs", 136 * kMiB), part("staging", 210 * kMiB)};
-        // An ablation sidecar's direction beside the experts, as Qwen3.8-Flash-Next reports it.
-        if (g_state.ablate) { device.insert(device.begin() + 2, part("adapter", 10240)); }
         ram_others = 14 * kGiB;
         host       = {part("weights", 910 * kMiB), experts(23808, 2815313), filled("prefix_cache", 4 * kGiB, computed * 24576),
                       part("ngram", kGiB), part("staging", 288 * kMiB)};
@@ -271,10 +268,8 @@ Json memory_json() {
                     filled("kv_cache", 2 * kGiB, held * 32768), part("mtp_kv", 48 * kMiB), part("state", 680 * kMiB),
                     filled("prefix_cache", 256 * kMiB, g_state.completed * 24 * kMiB), part("workspace", 1500000000ull),
                     part("cuda_graphs", 530000000ull), part("staging", 64 * kMiB)};
-        // A dense model's adapters (a LoRA adapter's factors, an ablation sidecar's direction) after the drafter: the
-        // server omits a part that holds nothing.
-        const std::uint64_t adapter = (g_state.lora ? 304 * kMiB : 0) + (g_state.ablate ? 20480 : 0);
-        if (adapter != 0) { device.insert(device.begin() + 2, part("adapter", adapter)); }
+        // A dense model's LoRA factors after the drafter: the server omits a part that holds nothing.
+        if (g_state.lora) { device.insert(device.begin() + 2, part("adapter", 304 * kMiB)); }
         ram_others = 18 * kGiB;
         host       = {part("weights", 910 * kMiB), filled("prefix_cache", 4 * kGiB, computed * 24576), part("staging", 288 * kMiB)};
     }
@@ -363,7 +358,7 @@ Json metrics_json() {
               {"speculative_backend", "dflash2"},
               {"max_context", 262144},
               {"max_concurrency", 2},
-              {"ablation", !g_state.ablate ? Json(nullptr) : Json(g_state.dynamic ? "dynamic" : "always")}}},
+              {"ablation", g_state.gated ? Json("dynamic") : Json(nullptr)}}},
             {"live",
              {{"state", running > 0 ? "generating" : "idle"},
               {"running", running},
@@ -557,8 +552,7 @@ std::shared_ptr<Generation> begin_generation(const std::string& protocol, const 
     g->prompt = body.dump().size() / 4 + 400 + g_state.random() % 4000;
     g->cached    = g->prompt * (g_state.random() % 85) / 100;
     g->prefilled = g->prompt - g->cached;
-    g->ablated   = g_state.ablate && !g_state.dynamic;
-    if (g_state.ablate && g_state.dynamic) {
+    if (g_state.gated) {
         // The stand-in's gate: the first user turn of a prompt that says "fake-cut" fires.
         const bool fires = body.dump().find("fake-cut") != std::string::npos;
         const std::uint64_t stock = fires ? g->prompt - g->cached : 0;
@@ -732,8 +726,8 @@ void print_help() {
         "  --expert-state FILE|off    expert cache state\n"
         "  --vision                   load the vision tower\n"
         "  --lora PATH                a LoRA adapter (its factors: 304 MiB of VRAM)\n"
-        "  --ablate FILE              an ablation sidecar (its direction: 20 KiB of VRAM)\n"
-        "  --dynamic-ablation on|off  --ablate cuts only the requests its gate selects\n"
+        "  --dynamic-lora PATH        a LoRA adapter for the requests the gate selects\n"
+        "  --ablation-gate FILE       the gate of --dynamic-lora\n"
         "FAKE\n"
         "  --fake-load-ms N           loading time\n"
         "  --fake-fail-load TEXT      fail the load\n"
@@ -755,7 +749,7 @@ int write_plan(const std::string& file, std::uint64_t context, std::uint64_t fre
     const std::uint64_t max_context = (free_bytes - weights - headroom - 2030000000ull) / 33792ull / 4096 * 4096;
     if (context == 0) { context = max_context; }
     const std::uint64_t minimum    = 2030000000ull + context * 33792ull;
-    const std::uint64_t adapter    = (g_state.lora ? 318767104ull : 0ull) + (g_state.ablate ? 20480ull : 0ull);
+    const std::uint64_t adapter    = g_state.lora ? 318767104ull : 0ull;
     const std::uint64_t planned    = weights + adapter + minimum + headroom;
     const bool fits                = planned <= free_bytes;
     const Json plan = {
@@ -862,14 +856,12 @@ int main(int argc, char** argv) {
             g_state.experts = true;
         } else if (arg == "--fake-no-memory") {
             g_state.memory = false;
-        } else if (arg == "--lora") {
+        } else if (arg == "--lora" || arg == "--dynamic-lora") {
             (void)value();
             g_state.lora = true;
-        } else if (arg == "--ablate") {
+        } else if (arg == "--ablation-gate") {
             (void)value();
-            g_state.ablate = true;
-        } else if (arg == "--dynamic-ablation") {
-            g_state.dynamic = value() == "on";
+            g_state.gated = true;
         } else if (arg == "--log-level") {
             const std::string level = value();
             g_info_logged = level == "trace" || level == "debug" || level == "info";

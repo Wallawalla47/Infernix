@@ -57,7 +57,7 @@ const NAV: NavItem[] = [
   { to: "/chat", label: "Chat", icon: MessageSquare },
   { to: "/models", label: "Models", icon: Boxes },
   { to: "/discover", label: "Discover", icon: CloudDownload },
-  { to: "/ablation", label: "Dynamic LoRA", icon: Scissors },
+  { to: "/dynamic-lora", label: "Dynamic LoRA", icon: Scissors },
   { to: "/connect", label: "Connect", icon: Plug },
   { to: "/usage", label: "Usage", icon: ChartColumnBig },
   { to: "/logs", label: "Logs", icon: ScrollText },

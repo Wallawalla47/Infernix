@@ -36,10 +36,10 @@ import { PathPicker } from "@/components/PathPicker";
 import { ModelIdEditor } from "@/components/models/ConfigEditors";
 import {
   adapterDeleteTarget,
+  gateDeleteTarget,
   DeleteFilesDialog,
   drafterDeleteTarget,
   modelDeleteTarget,
-  sidecarDeleteTarget,
   volumeDeleteTarget,
   type DeleteTarget,
 } from "@/components/models/DeleteFilesDialog";
@@ -65,9 +65,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Hint } from "@/components/ui/tooltip";
-import { api, errorMessage } from "@/lib/api";
+import { api } from "@/lib/api";
 import type {
-  AblationSidecar,
   DrafterArtifact,
   InstanceInfo,
   Library,
@@ -77,8 +76,7 @@ import type {
   ModelDir,
   ModelFamily,
   NgramVolume,
-  OldAblationSidecar,
-  SidecarConversion,
+  RefusalGate,
 } from "@/lib/api-types";
 import {
   configPath,
@@ -677,102 +675,13 @@ function DeleteButton({ label, onClick }: { label: string; onClick: () => void }
   );
 }
 
-/** Old-format sidecars (a folder's sidecar.json) the server no longer reads, each with Convert, and Convert all. */
-function OldSidecars({ old }: { old: OldAblationSidecar[] }) {
-  const convert = useMutation({
-    // Each sidecar is converted on its own: a failure does not hide the ones already converted (their files and
-    // configurations changed) or stop the rest.
-    mutationFn: async (keys: string[]) => {
-      const done: SidecarConversion[] = [];
-      const failed: { key: string; message: string }[] = [];
-      for (const key of keys) {
-        try {
-          done.push(await api.convertOldSidecar(key));
-        } catch (error) {
-          failed.push({ key, message: errorMessage(error) });
-        }
-      }
-      // Nothing converted: the mutation fails as one request would.
-      if (done.length === 0 && failed.length > 0) throw new Error(failed[0].message);
-      return { done, failed };
-    },
-    onSuccess: ({ done, failed }) => {
-      for (const item of failed) {
-        const name = old.find((candidate) => candidate.key === item.key)?.name ?? item.key;
-        toast.error(`${name} was not converted: ${item.message}`);
-      }
-      const configs = done.reduce((count, item) => count + item.configs, 0);
-      toast.success(
-        done.length === 1
-          ? `Converted to ${done[0].target}`
-          : `Converted ${done.length} sidecars`,
-        {
-          description:
-            (configs > 0 ? `${configs} configuration${configs === 1 ? "" : "s"} now name the new file. ` : "") +
-            "The old sidecar.json is kept as sidecar.v2.json, beside its rows files.",
-        },
-      );
-    },
-  });
-  const ready = old.filter((item) => item.problem === null);
-  if (old.length === 0) return null;
-  return (
-    <div className="mx-4 mb-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
-      <div className="flex items-start gap-3">
-        <div className="min-w-0 flex-1 text-xs">
-          <div className="font-medium text-sm">Old format: convert to use</div>
-          <p className="text-muted-foreground">
-            infernix-serve now reads one .safetensors file a sidecar. Convert writes it beside the old files, with the
-            same direction and gate values, and points your configurations at it.
-          </p>
-        </div>
-        {ready.length > 1 ? (
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={convert.isPending}
-            onClick={() => convert.mutate(ready.map((item) => item.key))}
-          >
-            Convert all
-          </Button>
-        ) : null}
-      </div>
-      <ul className="mt-2 divide-y">
-        {old.map((item) => (
-          <li key={item.key} className="flex items-center gap-3 py-2">
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-medium">{item.name}</div>
-              <Hint label={item.problem ? `${item.path}\n${item.problem}` : `${item.path}\n→ ${item.target}`}>
-                <div className="cursor-default truncate text-xs text-muted-foreground">
-                  {item.problem ? `Cannot convert: ${item.problem}` : item.dir}
-                </div>
-              </Hint>
-            </div>
-            <span className="w-16 text-right text-xs tabular-nums">{formatBytes(item.bytes)}</span>
-            <Button
-              size="sm"
-              variant="secondary"
-              disabled={item.problem !== null || convert.isPending}
-              onClick={() => convert.mutate([item.key])}
-            >
-              Convert
-            </Button>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 function Companions({ library, actions }: { library: Library; actions: Actions }) {
-  const { drafters, ngram_volumes: volumes, adapters, sidecars } = library;
-  const old = library.old_sidecars;
+  const { drafters, ngram_volumes: volumes, adapters, gates } = library;
   if (
     drafters.length === 0 &&
     volumes.length === 0 &&
     adapters.length === 0 &&
-    sidecars.length === 0 &&
-    old.length === 0
+    gates.length === 0
   )
     return null;
   return (
@@ -780,7 +689,7 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
       <div>
         <h2 className="text-sm font-semibold">Companions</h2>
         <p className="text-xs text-muted-foreground">
-          Drafters, n-gram tables, LoRA adapters and ablation sidecars found beside your models; pick them per
+          Drafters, n-gram tables, LoRA adapters and gates found beside your models; pick them per
           configuration under Configure.
         </p>
       </div>
@@ -923,51 +832,48 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
           <CardHeader>
             <CardTitle>
               <Scissors className="size-4 text-muted-foreground" />
-              Ablation sidecars and gates
+              Gates
             </CardTitle>
             <CardDescription>
-              A sidecar removes one behaviour, usually refusal, from every request (--ablate); a gate decides which
-              conversations a dynamic LoRA applies to.{" "}
-              <Link to="/ablation" className="font-medium text-foreground underline-offset-4 hover:underline">
+              A gate decides which conversations a dynamic LoRA applies to.{" "}
+              <Link to="/dynamic-lora" className="font-medium text-foreground underline-offset-4 hover:underline">
                 Set up dynamic LoRA
               </Link>
             </CardDescription>
           </CardHeader>
           <CardContent className="px-0">
-            <OldSidecars old={old} />
-            {sidecars.length === 0 ? (
+            {gates.length === 0 ? (
               <div className="px-4 text-sm text-muted-foreground">None found.</div>
             ) : (
               <ul className="divide-y">
-                {sidecars.map((sidecar: AblationSidecar) => (
-                  <li key={sidecar.key} className="flex items-center gap-3 py-2.5 pr-2 pl-4">
+                {gates.map((gate: RefusalGate) => (
+                  <li key={gate.key} className="flex items-center gap-3 py-2.5 pr-2 pl-4">
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-sm font-medium">{sidecar.name}</div>
-                      <Hint label={[sidecar.path, sidecar.source].filter(Boolean).join("\n")}>
+                      <div className="truncate text-sm font-medium">{gate.name}</div>
+                      <Hint label={[gate.path, gate.source].filter(Boolean).join("\n")}>
                         <div className="cursor-default truncate text-xs text-muted-foreground">
-                          {sidecar.fitted_artifact ? `${sidecar.fitted_artifact} · ` : ""}
-                          {sidecar.dir}
+                          {gate.fitted_artifact ? `${gate.fitted_artifact} · ` : ""}
+                          {gate.dir}
                         </div>
                       </Hint>
                     </div>
-                    <Badge variant="muted">{sidecar.gate_only ? "gate" : sidecar.gated ? "sidecar with gate" : "sidecar"}</Badge>
                     <Hint
                       label={
-                        sidecar.compatible_models.length === 0
-                          ? `No model in your folders has hidden size ${sidecar.direction_dim}`
-                          : sidecar.fitted_models.length > 0
-                            ? `Fitted on ${modelNames(library, sidecar.fitted_models)}; fits ${modelNames(library, sidecar.compatible_models)}`
-                            : `Fits ${modelNames(library, sidecar.compatible_models)} (fitted on none of them)`
+                        gate.compatible_models.length === 0
+                          ? `No model in your folders has its hidden size (${gate.hidden_size}) and depth`
+                          : gate.fitted_models.length > 0
+                            ? `Fitted on ${modelNames(library, gate.fitted_models)}; fits ${modelNames(library, gate.compatible_models)}`
+                            : `Fits ${modelNames(library, gate.compatible_models)} (fitted on none of them)`
                       }
                     >
                       <span className="w-20 cursor-default text-right text-xs text-muted-foreground tabular-nums">
-                        {sidecar.compatible_models.length} model{sidecar.compatible_models.length === 1 ? "" : "s"}
+                        {gate.compatible_models.length} model{gate.compatible_models.length === 1 ? "" : "s"}
                       </span>
                     </Hint>
-                    <span className="w-16 text-right text-xs tabular-nums">{formatBytes(sidecar.bytes)}</span>
+                    <span className="w-16 text-right text-xs tabular-nums">{formatBytes(gate.bytes)}</span>
                     <DeleteButton
-                      label={`Delete ${sidecar.name}`}
-                      onClick={() => actions.deleteFiles("sidecar", sidecar.key)}
+                      label={`Delete ${gate.name}`}
+                      onClick={() => actions.deleteFiles("gate", gate.key)}
                     />
                   </li>
                 ))}
@@ -1058,9 +964,9 @@ export function ModelsPage() {
       const adapter = library.adapters.find((item) => item.key === deletingFiles.key);
       return adapter ? adapterDeleteTarget(adapter, instance) : null;
     }
-    if (deletingFiles.kind === "sidecar") {
-      const sidecar = library.sidecars.find((item) => item.key === deletingFiles.key);
-      return sidecar ? sidecarDeleteTarget(sidecar, instance) : null;
+    if (deletingFiles.kind === "gate") {
+      const gate = library.gates.find((item) => item.key === deletingFiles.key);
+      return gate ? gateDeleteTarget(gate, instance) : null;
     }
     const volume = library.ngram_volumes.find((item) => item.key === deletingFiles.key);
     return volume ? volumeDeleteTarget(volume, instance) : null;

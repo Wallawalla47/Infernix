@@ -37,13 +37,10 @@ constexpr std::uint64_t kMaxAdapterConfigBytes = 4ull << 20; // a PEFT adapter_c
 constexpr const char* kAdapterConfig  = "adapter_config.json";
 constexpr const char* kAdapterWeights = "adapter_model.safetensors";
 constexpr std::uint64_t kMaxRunJsonBytes = 1ull << 20; // a tools/ablate run.json is a few kB
-// A sidecar's safetensors header is its config and two tensor entries: a few kB (its gate's fit record included). A
-// larger header is some other safetensors file (a checkpoint shard), not read.
-constexpr std::uint64_t kMaxSidecarHeaderBytes = 1ull << 20;
-constexpr const char* kGateFormat     = "ablate-gate-v1";
-constexpr const char* kSidecarFormat  = "ablate-direction-v3";
-// The file name tools/ablate gives the sidecars inside its run folders: such a sidecar takes its folder's name.
-constexpr const char* kRunSidecarFile = "sidecar.safetensors";
+// A gate's safetensors header is its config and one tensor entry: a few kB (its fit record included). A larger header is
+// some other safetensors file (a checkpoint shard), not read.
+constexpr std::uint64_t kMaxGateHeaderBytes = 1ull << 20;
+constexpr const char* kGateFormat = "ablate-gate-v1";
 
 // NVIDIA's published FP8 table records no scale in its header; infernix-serve knows it by id.
 constexpr const char* kKnownFp8Volumes[] = {"59e5d77e802ac95d8faf0a800b8f2301"};
@@ -240,29 +237,29 @@ std::optional<ScannedAdapter> read_adapter(const std::filesystem::path& config_p
     return adapter;
 }
 
-// A .safetensors file in the folders: a sidecar when its header's metadata names the sidecar format; nothing for any
-// other safetensors file (an adapter's weights, a checkpoint shard) or a sidecar cutting no layer.
-std::optional<ScannedSidecar> read_sidecar(const std::filesystem::path& path, std::optional<std::string>& issue) {
+// A .safetensors file in the folders: a gate when its header's metadata names the gate format; nothing for any other
+// safetensors file (an adapter's weights, a checkpoint shard).
+std::optional<ScannedGate> read_gate(const std::filesystem::path& path, std::optional<std::string>& issue) {
     const std::uint64_t bytes = file_size_or_zero(path);
     if (bytes < 8) { return std::nullopt; }
     std::ifstream in(path, std::ios::binary);
     char length[8];
     if (!in.read(length, sizeof(length))) { return std::nullopt; }
     const std::uint64_t header_bytes = read_le<std::uint64_t>(length);
-    if (header_bytes == 0 || header_bytes > kMaxSidecarHeaderBytes || header_bytes > bytes - 8) { return std::nullopt; }
+    if (header_bytes == 0 || header_bytes > kMaxGateHeaderBytes || header_bytes > bytes - 8) { return std::nullopt; }
     std::string text(static_cast<std::size_t>(header_bytes), '\0');
     if (!in.read(text.data(), static_cast<std::streamsize>(text.size()))) { return std::nullopt; }
-    if (text.find(kSidecarFormat) == std::string::npos && text.find(kGateFormat) == std::string::npos) { return std::nullopt; } // not a sidecar: skip the parse
+    if (text.find(kGateFormat) == std::string::npos) { return std::nullopt; } // not a gate: skip the parse
     Json header;
     try {
         header = Json::parse(text);
     } catch (const Json::exception&) {
         return std::nullopt;
     }
-    return parse_sidecar(path, header, bytes - 8 - header_bytes, issue);
+    return parse_gate(path, header, bytes - 8 - header_bytes, issue);
 }
 
-// A tools/ablate run directory's fit/ folder (one trial sidecar per trial): not walked.
+// A tools/ablate run directory's fit/ folder (one file per trial, nothing the library lists): not walked.
 bool ablate_run_fit_folder(const std::filesystem::path& dir) {
     if (!iequals(path_utf8(dir.filename()), "fit")) { return false; }
     const std::filesystem::path run = dir.parent_path() / "run.json";
@@ -775,23 +772,11 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
                 const std::string id = path_utf8(std::filesystem::weakly_canonical(path, status_error));
                 if (!visited_files.insert(id).second) { continue; }
                 std::optional<std::string> issue;
-                if (std::optional<ScannedSidecar> sidecar = read_sidecar(path, issue)) {
-                    ++dir.sidecars;
-                    scan.sidecars.push_back(std::move(*sidecar));
+                if (std::optional<ScannedGate> gate = read_gate(path, issue)) {
+                    ++dir.gates;
+                    scan.gates.push_back(std::move(*gate));
                 }
                 if (issue) { scan.issues.push_back({path, *issue}); }
-                continue;
-            }
-            if (iequals(path_utf8(path.filename()), "sidecar.json")) {
-                // An old-format sidecar: listed for the launcher's Convert, never offered to --ablate.
-                const std::string id = path_utf8(std::filesystem::weakly_canonical(path, status_error));
-                if (!visited_files.insert(id).second) { continue; }
-                // One file that cannot be read is that file's issue, never the scan's (and the launcher's) end.
-                try {
-                    if (std::optional<OldSidecar> old = read_old_sidecar(path)) { scan.old_sidecars.push_back(std::move(*old)); }
-                } catch (const std::exception& error) {
-                    scan.issues.push_back({path, std::string("unreadable sidecar.json: ") + error.what()});
-                }
                 continue;
             }
             if (iequals(path_utf8(path.filename()), kAdapterConfig)) {
@@ -963,17 +948,14 @@ LibraryScan scan_library(const std::vector<std::filesystem::path>& dirs, int dep
     std::sort(scan.adapters.begin(), scan.adapters.end(), [](const ScannedAdapter& a, const ScannedAdapter& b) {
         return std::tie(a.name, a.key) < std::tie(b.name, b.key);
     });
-    for (ScannedSidecar& sidecar : scan.sidecars) {
+    for (ScannedGate& gate : scan.gates) {
         for (const ScannedModel& model : scan.models) {
-            if (!sidecar_fits(model, sidecar)) { continue; }
-            sidecar.compatible_models.push_back(model.key);
-            if (sidecar.artifact_id && *sidecar.artifact_id == model.key) { sidecar.fitted_models.push_back(model.key); }
+            if (!gate_fits(model, gate)) { continue; }
+            gate.compatible_models.push_back(model.key);
+            if (gate.artifact_id == model.key) { gate.fitted_models.push_back(model.key); }
         }
     }
-    std::sort(scan.sidecars.begin(), scan.sidecars.end(), [](const ScannedSidecar& a, const ScannedSidecar& b) {
-        return std::tie(a.name, a.key) < std::tie(b.name, b.key);
-    });
-    std::sort(scan.old_sidecars.begin(), scan.old_sidecars.end(), [](const OldSidecar& a, const OldSidecar& b) {
+    std::sort(scan.gates.begin(), scan.gates.end(), [](const ScannedGate& a, const ScannedGate& b) {
         return std::tie(a.name, a.key) < std::tie(b.name, b.key);
     });
     std::sort(scan.models.begin(), scan.models.end(), [](const ScannedModel& a, const ScannedModel& b) {
@@ -991,7 +973,7 @@ Json to_json(const LibraryScan& scan) {
                         {"drafters", dir.drafters},
                         {"ngram_volumes", dir.ngram_volumes},
                         {"adapters", dir.adapters},
-                        {"sidecars", dir.sidecars},
+                        {"gates", dir.gates},
                         {"free_bytes", dir.free_bytes ? Json(*dir.free_bytes) : Json(nullptr)},
                         {"total_bytes", dir.total_bytes ? Json(*dir.total_bytes) : Json(nullptr)},
                         {"error", dir.error ? Json(*dir.error) : Json(nullptr)}});
@@ -1084,38 +1066,21 @@ Json to_json(const LibraryScan& scan) {
         });
     }
     const auto optional_text = [](const std::optional<std::string>& text) { return text ? Json(*text) : Json(nullptr); };
-    Json sidecars = Json::array();
-    for (const ScannedSidecar& c : scan.sidecars) {
-        sidecars.push_back({
-            {"key", c.key},
-            {"name", c.name},
-            {"path", path_utf8(c.path)},
-            {"dir", path_utf8(c.path.parent_path())},
-            {"bytes", c.bytes},
-            {"direction_dim", c.direction_dim},
-            {"rows", c.rows},
-            {"attn_layers", c.attn_layers},
-            {"mlp_layers", c.mlp_layers},
-            {"gate_only", c.gate_only},
-            {"gated", c.gated},
-            {"artifact_id", optional_text(c.artifact_id)},
-            {"fitted_artifact", optional_text(c.fitted_artifact)},
-            {"source", optional_text(c.source)},
-            {"compatible_models", c.compatible_models},
-            {"fitted_models", c.fitted_models},
-            {"modified", c.modified},
-        });
-    }
-    Json old_sidecars = Json::array();
-    for (const OldSidecar& o : scan.old_sidecars) {
-        old_sidecars.push_back({
-            {"key", o.key},
-            {"name", o.name},
-            {"path", path_utf8(o.path)},
-            {"dir", path_utf8(o.path.parent_path())},
-            {"target", path_utf8(o.target)},
-            {"bytes", o.bytes},
-            {"problem", optional_text(o.problem)},
+    Json gates = Json::array();
+    for (const ScannedGate& g : scan.gates) {
+        gates.push_back({
+            {"key", g.key},
+            {"name", g.name},
+            {"path", path_utf8(g.path)},
+            {"dir", path_utf8(g.path.parent_path())},
+            {"bytes", g.bytes},
+            {"hidden_size", g.hidden_size},
+            {"artifact_id", g.artifact_id},
+            {"fitted_artifact", optional_text(g.fitted_artifact)},
+            {"source", optional_text(g.source)},
+            {"compatible_models", g.compatible_models},
+            {"fitted_models", g.fitted_models},
+            {"modified", g.modified},
         });
     }
     Json issues = Json::array();
@@ -1129,8 +1094,7 @@ Json to_json(const LibraryScan& scan) {
             {"drafters", drafters},
             {"ngram_volumes", volumes},
             {"adapters", adapters},
-            {"sidecars", sidecars},
-            {"old_sidecars", old_sidecars},
+            {"gates", gates},
             {"issues", issues}};
 }
 
@@ -1242,161 +1206,94 @@ bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter) {
     return lower(*adapter.config.base_model).find(model.family) != std::string::npos;
 }
 
-std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, const Json& header,
-                                            const std::uint64_t data_bytes, std::optional<std::string>& issue) {
-    if (!header.is_object()) { return std::nullopt; }
-    const auto metadata = header.find("__metadata__");
-    if (metadata == header.end() || !metadata->is_object()) { return std::nullopt; }
-    const auto text = [](const Json& object, const char* key) -> std::optional<std::string> {
-        if (!object.is_object()) { return std::nullopt; }
+std::optional<ScannedGate> parse_gate(const std::filesystem::path& path, const Json& header,
+                                      const std::uint64_t data_bytes, std::optional<std::string>& issue) {
+    const auto member = [](const Json& object, const char* key) -> const Json* {
+        if (!object.is_object()) { return nullptr; }
         const auto it = object.find(key);
-        return it != object.end() && it->is_string() ? std::optional<std::string>(it->get<std::string>()) : std::nullopt;
+        return it == object.end() ? nullptr : &*it;
     };
-    const auto format = text(*metadata, "format");
-    if (format != kSidecarFormat && format != kGateFormat) { return std::nullopt; }
-    ScannedSidecar result;
-    result.gate_only = format == kGateFormat;
-    result.path = path;
-    result.key  = sha256_hex(path_utf8(path)).substr(0, 32);
-    result.name = iequals(path_utf8(path.filename()), kRunSidecarFile) ? path_utf8(path.parent_path().filename())
-                                                                       : path_utf8(path.stem());
-    Json sidecar;
-    try {
-        sidecar = Json::parse(text(*metadata, "config").value_or(""));
-    } catch (const Json::exception&) {
-        issue = "ablation sidecar: its metadata's config is not JSON";
-        return std::nullopt;
-    }
-    if (!sidecar.is_object()) {
-        issue = "ablation sidecar: its metadata's config is not a JSON object";
-        return std::nullopt;
-    }
-    // A standalone detector has only its gate rows. The fitted depth is independent of their count.
-    const auto direction = header.find(result.gate_only ? "gate" : "direction");
-    const bool shaped    = direction != header.end() && direction->is_object() &&
-                        text(*direction, "dtype") == "F32" && direction->contains("shape") &&
-                        (*direction)["shape"].is_array() && (*direction)["shape"].size() == 2 &&
-                        (*direction)["shape"][0].is_number_unsigned() && (*direction)["shape"][1].is_number_unsigned() &&
-                        direction->contains("data_offsets") && (*direction)["data_offsets"].is_array() &&
-                        (*direction)["data_offsets"].size() == 2 &&
-                        (*direction)["data_offsets"][0].is_number_unsigned() &&
-                        (*direction)["data_offsets"][1].is_number_unsigned();
-    if (shaped) {
-        result.rows          = (*direction)["shape"][0].get<std::uint64_t>();
-        result.direction_dim = (*direction)["shape"][1].get<std::uint64_t>();
-    }
-    const std::uint64_t begin = shaped ? (*direction)["data_offsets"][0].get<std::uint64_t>() : 0;
-    const std::uint64_t end   = shaped ? (*direction)["data_offsets"][1].get<std::uint64_t>() : 0;
-    if (!shaped || result.rows == 0 || result.direction_dim == 0 || result.rows > (1ull << 20) ||
-        result.direction_dim > (1ull << 20) || end < begin || end > data_bytes ||
-        end - begin != result.rows * result.direction_dim * 4) {
-        issue = result.gate_only ? "invalid standalone gate tensor" : "ablation sidecar: no F32 [rows, hidden size] direction tensor inside the file";
-        return std::nullopt;
-    }
-    result.bytes = file_size_or_zero(path);
-    // The lanes' tables: alpha_attn_per_layer and alpha_mlp_per_layer, or alpha_per_layer for both. A layer's value is
-    // one alpha, or (a layer the model runs more than once) a list of one a pass; the layer is cut when one is above 0.
-    const auto lane = [&](const char* key, std::uint64_t& cut) -> bool {
-        const auto table = sidecar.find(key);
-        if (table == sidecar.end()) { return true; }
-        if (!table->is_object()) { return false; }
-        for (const auto& [layer, alpha] : table->items()) {
-            if (layer.empty() || !std::all_of(layer.begin(), layer.end(), [](char c) { return c >= '0' && c <= '9'; }) ||
-                layer.size() > 6) {
-                return false;
-            }
-            bool cuts = false;
-            if (alpha.is_number()) {
-                cuts = alpha.get<double>() > 0.0;
-            } else if (alpha.is_array() && !alpha.empty()) {
-                for (const Json& pass : alpha) {
-                    if (!pass.is_number()) { return false; }
-                    cuts = cuts || pass.get<double>() > 0.0;
-                }
-            } else {
-                return false;
-            }
-            result.layer_bound = std::max<std::uint64_t>(result.layer_bound, std::stoull(layer) + 1);
-            if (cuts) { ++cut; }
-        }
-        return true;
+    const auto text = [&member](const Json& object, const char* key) -> std::optional<std::string> {
+        const Json* value = member(object, key);
+        return value != nullptr && value->is_string() ? std::optional<std::string>(value->get<std::string>()) : std::nullopt;
     };
-    std::uint64_t shared_cut = 0;
-    if (!lane("alpha_attn_per_layer", result.attn_layers) || !lane("alpha_mlp_per_layer", result.mlp_layers) ||
-        !lane("alpha_per_layer", shared_cut)) {
-        issue = "ablation sidecar: an alpha table is not layer indices with numbers";
-        return std::nullopt;
-    }
-    result.attn_layers += shared_cut;
-    result.mlp_layers += shared_cut;
-    if (!result.gate_only && result.attn_layers == 0 && result.mlp_layers == 0) { return std::nullopt; } // a base direction: no cut
-    result.artifact_id = text(sidecar, "artifact_id");
-    if (result.gate_only) {
-        if (header.size() != 2 || begin != 0 || end != data_bytes || !result.artifact_id || result.artifact_id->empty() ||
-            text(sidecar, "position") != "last_user_end" || !sidecar.contains("n_layers") ||
-            !sidecar["n_layers"].is_number_unsigned() || sidecar.contains("alpha_per_layer") ||
-            sidecar.contains("alpha_attn_per_layer") || sidecar.contains("alpha_mlp_per_layer")) {
-            issue = "invalid standalone gate metadata or tensor layout";
+    const auto pair = [&member](const Json& object, const char* key) -> std::optional<std::array<std::uint64_t, 2>> {
+        const Json* value = member(object, key);
+        if (value == nullptr || !value->is_array() || value->size() != 2 || !(*value)[0].is_number_unsigned() ||
+            !(*value)[1].is_number_unsigned()) {
             return std::nullopt;
         }
-        result.layer_bound = sidecar["n_layers"].get<std::uint64_t>();
+        return std::array{(*value)[0].get<std::uint64_t>(), (*value)[1].get<std::uint64_t>()};
+    };
+    const Json* metadata = member(header, "__metadata__");
+    if (metadata == nullptr || text(*metadata, "format") != kGateFormat) { return std::nullopt; }
+
+    const Json config = Json::parse(text(*metadata, "config").value_or(""), nullptr, false);
+    if (!config.is_object()) {
+        issue = "refusal gate: its metadata's config is not a JSON object";
+        return std::nullopt;
     }
-    const auto gate    = sidecar.find("gate");
-    // A gate the engine would load: what infernix-serve checks that does not need the model (src/artifact/
-    // ablate_sidecar.cpp read_gate): ascending layers, one finite weight a layer, both thresholds, a calibration note and
-    // an F32 [layers, hidden size] tensor. (Its layer range and unit rows are checked against the model at load.)
-    const auto number_list = [](const Json& list, std::size_t size, bool integers) {
-        if (!list.is_array() || list.size() != size) { return false; }
-        for (const Json& value : list) {
-            if (integers ? !value.is_number_integer() || value.get<std::int64_t>() < 0
-                         : !value.is_number() || !std::isfinite(value.get<double>())) {
+    // Its one tensor: F32 [probed layers, hidden size], the whole data section.
+    const Json* tensor = member(header, "gate");
+    const auto shape   = tensor != nullptr ? pair(*tensor, "shape") : std::nullopt;
+    const auto offsets = tensor != nullptr ? pair(*tensor, "data_offsets") : std::nullopt;
+    constexpr std::uint64_t kMaxEdge = 1ull << 20;
+    if (header.size() != 2 || !shape || !offsets || text(*tensor, "dtype") != "F32" || (*shape)[0] == 0 || (*shape)[1] == 0 ||
+        (*shape)[0] > kMaxEdge || (*shape)[1] > kMaxEdge || (*offsets)[0] != 0 || (*offsets)[1] != data_bytes ||
+        data_bytes != (*shape)[0] * (*shape)[1] * 4) {
+        issue = "refusal gate: no F32 [layers, hidden size] gate tensor that fills the file";
+        return std::nullopt;
+    }
+    // What infernix-serve checks that does not need the model (src/artifact/ablate_sidecar.cpp): the artifact it was
+    // fitted on, where it reads, ascending layers inside its depth, one finite weight a layer, both thresholds and a
+    // calibration note. Its unit rows are checked at load.
+    const auto artifact_id = text(config, "artifact_id");
+    const Json* depth      = member(config, "n_layers");
+    const Json* gate       = member(config, "gate");
+    const auto finite      = [](const Json* value) {
+        return value != nullptr && value->is_number() && std::isfinite(value->get<double>());
+    };
+    const auto probes_ok = [&](const std::uint64_t layers) {
+        const Json* probed     = member(*gate, "layers");
+        const Json* weights    = member(*gate, "weights");
+        const Json* thresholds = member(*gate, "thresholds");
+        if (probed == nullptr || !probed->is_array() || probed->size() != (*shape)[0] || weights == nullptr ||
+            !weights->is_array() || weights->size() != probed->size() || thresholds == nullptr || thresholds->size() != 2 ||
+            !finite(member(*thresholds, "off")) || !finite(member(*thresholds, "on")) ||
+            text(*gate, "calibration").value_or("").empty()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < probed->size(); ++i) {
+            if (!(*probed)[i].is_number_unsigned() || (*probed)[i].get<std::uint64_t>() >= layers || !finite(&(*weights)[i]) ||
+                (i > 0 && (*probed)[i].get<std::uint64_t>() <= (*probed)[i - 1].get<std::uint64_t>())) {
                 return false;
             }
         }
         return true;
     };
-    const auto gate_ok = [&] {
-        if (gate == sidecar.end() || !gate->is_object() || !header.contains("gate")) { return false; }
-        const Json layers = gate->value("layers", Json());
-        if (!layers.is_array() || layers.empty() || !number_list(layers, layers.size(), true)) { return false; }
-        for (std::size_t i = 1; i < layers.size(); ++i) {
-            if (layers[i].get<std::int64_t>() <= layers[i - 1].get<std::int64_t>()) { return false; }
-        }
-        if (result.gate_only && layers.back().get<std::uint64_t>() >= result.layer_bound) { return false; }
-        const Json thresholds = gate->value("thresholds", Json());
-        const auto finite     = [&](const char* form) {
-            return thresholds.is_object() && thresholds.contains(form) && thresholds[form].is_number() &&
-                   std::isfinite(thresholds[form].get<double>());
-        };
-        const Json calibration = gate->value("calibration", Json());
-        const Json& tensor     = header["gate"];
-        return number_list(gate->value("weights", Json()), layers.size(), false) && thresholds.size() == 2 && finite("off") &&
-               finite("on") && calibration.is_string() && !calibration.get<std::string>().empty() && tensor.is_object() &&
-               text(tensor, "dtype") == "F32" && tensor.contains("shape") && tensor["shape"].is_array() &&
-               tensor["shape"].size() == 2 && tensor["shape"][0].is_number_unsigned() &&
-               tensor["shape"][0].get<std::uint64_t>() == layers.size() && tensor["shape"][1].is_number_unsigned() &&
-               tensor["shape"][1].get<std::uint64_t>() == result.direction_dim;
-    };
-    result.gated = gate_ok();
-    if (result.gate_only && !result.gated) {
-        issue = "standalone gate has invalid layers, rows or calibration";
+    if (!artifact_id || artifact_id->empty() || text(config, "position") != "last_user_end" || depth == nullptr ||
+        !depth->is_number_unsigned() || gate == nullptr || !probes_ok(depth->get<std::uint64_t>())) {
+        issue = "refusal gate: its artifact id, depth, position, probed layers, weights, thresholds or calibration is invalid";
         return std::nullopt;
     }
-    const auto generation  = sidecar.find("generation");
-    if (generation != sidecar.end()) {
+    ScannedGate result;
+    result.key         = sha256_hex(path_utf8(path)).substr(0, 32);
+    result.name        = path_utf8(path.stem());
+    result.path        = path;
+    result.bytes       = file_size_or_zero(path);
+    result.hidden_size = (*shape)[1];
+    result.layers      = depth->get<std::uint64_t>();
+    result.artifact_id = *artifact_id;
+    if (const Json* generation = member(config, "generation")) {
         result.source = text(*generation, "source");
-        if (const auto fitted = generation->find("fitted_under"); generation->is_object() && fitted != generation->end()) {
-            result.fitted_artifact = text(*fitted, "artifact");
-        }
+        if (const Json* fitted = member(*generation, "fitted_under")) { result.fitted_artifact = text(*fitted, "artifact"); }
     }
     result.modified = modified_ms(path);
     return result;
 }
 
-bool sidecar_fits(const ScannedModel& model, const ScannedSidecar& sidecar) {
-    if (!model.hidden_size || sidecar.direction_dim != model.hidden_size) { return false; }
-    if (sidecar.gate_only) { return sidecar.layer_bound == model.num_layers; }
-    return (sidecar.rows == 1 || sidecar.rows == model.num_layers) && sidecar.layer_bound <= model.num_layers;
+bool gate_fits(const ScannedModel& model, const ScannedGate& gate) {
+    return model.hidden_size != 0 && gate.hidden_size == model.hidden_size && gate.layers == model.num_layers;
 }
 
 } // namespace infernix::launcher
