@@ -12,7 +12,7 @@ run the CLI or HTTP server.
 | [Mistral 5 Nano](mistral5-nano.md) | Mistral's 95B mixture of experts with its experts in RAM: requirements, the three weight sets, drafting, speed, long contexts, images and quality; [every option](cli.md#mistral-5-nano-text-generation) |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
 | [Qwen3.8-Flash-Next](qwen3_8-flash-next.md) | requirements, conversion (recipes A and B, the GSQ-RCO IQ3_S GGUF import), recommended flags, the n-gram table in RAM, measured speed and quality of the offloaded-expert model |
-| [Qwen4-35B-A3B](qwen4-35b-a3b.md) | Qwen4's 35B MoE resident on one RTX 5090 (in progress): conversion from RadixArk's NVFP4 with the MTP and DFlash2 drafters and the vision tower bundled, running, drafting, what is not supported yet |
+| [Qwen4-35B-A3B](qwen4-35b-a3b.md) | Qwen4's 35B MoE on one RTX 5090, with its experts in VRAM (NVFP4) or RAM (FP8): conversion from NVIDIA's or RadixArk's NVFP4 or Qwen's FP8 with the MTP and DFlash2 drafters and the vision tower bundled, running, drafting, what is not supported yet |
 | [Qwen3.5-122B-A10B](qwen3_5-122b.md) | Ornith-1.5-122B-NVFP4 and its UNCENSORED export with offloaded experts (in progress): requirements, conversion and verification, running, measured speed |
 | [Inkling 2 Mini](inkling2-mini.md) | Thinking Machines' looped model resident on one RTX 5090: requirements, running, what is not supported yet, DSpark, the DFlash2 companion and `--lm-head-draft`, precision routes, KV formats, images, conversion and the token ranking |
 | [Muse Glimmer 1.5](muse-glimmer.md) | Meta's dense 30B with vision resident on one RTX 5090: the two published artifacts, NVFP4 and 8-bit, or preparing them from Meta's releases, running, the DFlash2 drafter, KV formats, images and video, adapters, reproducible and lossless output |
@@ -70,7 +70,9 @@ other references own narrower contracts:
 | [ReplaySSM GDN](maintainer/replayssm-gdn.md) | raw transition records and faithful commitment of the verified state prefix |
 | [Model bring-up playbook](maintainer/model-bring-up-playbook.md) | how to bring up a derivative, new geometry or new family, start real Engine checks early, and prove feature parity across families, numerical correctness and performance. Includes the dated Qwen4-35B inventory and lessons from Inkling 2 |
 | [Op development](maintainer/op-development.md) | semantic boundaries, source ownership, numerical qualification and performance evidence |
+| [Lossless route](maintainer/lossless-route.md) | what `--lossless` computes for each model family, its exact kernels and oracles, and the dated fixes that changed its bits |
 | [Model-level numerical quality](maintainer/model-quality.md) | rounding noise at model scale, the lossless-route reference, Infernix-versus-NInfer prefill and decode results, Flash-Next NVFP4 against Unsloth UD-Q4_K_XL |
+| [Muse quality campaign](maintainer/muse-quality-campaign.md) | operating the optional CPU-only comparison of Muse Glimmer 1.5 against vLLM and Transformers |
 | [Basalt port assessment](maintainer/basalt-port-assessment.md) | which mechanisms of Basalt (a Strata fork for Flash-Next) are adopted, candidates, parked or rejected, and why |
 | [NVFP4 quantization-method adoption](maintainer/nvfp4-quantization-methods.md) | evaluated converter-side 4-bit methods, what each demands of the stored representation, and the measured reason none is adopted |
 | [Operational logging](maintainer/logging.md) | log ownership, presentation, severity and data policy |
