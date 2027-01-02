@@ -26,7 +26,7 @@ the provenance in its header comment, and optionally (--json) the ranks and scor
 
 Usage (from the repository root):
 
-    py -3.11 -m tools.expert_cache_replay.calibrated_order --plain plain.bin --mtp mtp.bin --dflash dflash2.bin \\
+    python3.11 -m tools.expert_cache_replay.calibrated_order --plain plain.bin --mtp mtp.bin --dflash dflash2.bin \\
         --out src/models/qwen3_5/program/calibrated_order.inc [--max-columns 64] [--weights 0.5,0.25,0.25] \\
         [--expect 48,256,8] [--json order.json]
 """

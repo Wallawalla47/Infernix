@@ -1,7 +1,7 @@
 """Writes tests/fixtures/media/video_sparse.h: clips for the sparse decoding of tests/test_media_decode.cpp. Each has 240 small frames that all
 differ, a key frame every 40, B-frames, and open groups of pictures (frames shown before a key frame that refer to the group before it).
 
-py -3.11 -I tests/fixtures/media/make_video_sparse.py tests/fixtures/media/video_sparse.h    (ffmpeg 8.1 with libx264 and libx265 on PATH)
+python3.11 -I tests/fixtures/media/make_video_sparse.py tests/fixtures/media/video_sparse.h    (ffmpeg 8.1 with libx264 and libx265 on PATH)
 """
 import base64
 import pathlib

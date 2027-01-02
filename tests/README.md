@@ -1,7 +1,7 @@
 # Tests
 
-The retained tests protect current `.ninfer`, numerical operator, model, runtime-transaction,
-benchmark-report, and external protocol behavior. Op qualification and CUDA implementation rules
+The retained tests protect current artifact (`.infernix` and `.ninfer`), numerical operator, model,
+runtime-transaction, benchmark-report, and external protocol behavior. Op qualification and CUDA implementation rules
 are defined in [Op development](../docs/maintainer/op-development.md); product execution and
 ownership contracts are defined in [Engine architecture](../docs/maintainer/engine-architecture.md).
 
@@ -11,8 +11,9 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   materialization and Python-writer/C++-reader interoperability;
 - `convert/` — source interpretation, Qwen logical mapping, recipe overrides/sharing, optional
   components, resources, proposals and numerical conversion methods;
-- `models/qwen3_5/` — config/binding, frontend, state/context stores, workspace, MTP alignment and
-  opt-in real Engine integration;
+- `models/<family>/` (`qwen3_5`, `qwen4`, `inkling2`, `mistral5`, `muse_glimmer`) — config/binding, frontend,
+  state/context stores, workspace, drafting and opt-in real Engine integration;
+- `models/conformance/` — the same Engine and frontend scenarios on every family;
 - `ops/` — semantic Op qualification with independent mathematical or state-transition oracles;
   Linear and fused Linear suites are separated by their supported weight/activation paths;
 - `runtime/` — scheduler fairness, cache resource policy, capacity and context-cost calculations;
@@ -26,7 +27,7 @@ ownership contracts are defined in [Engine architecture](../docs/maintainer/engi
   against the fake engine in `ablate_fakes.py`; skipped without the tool's `requirements.txt`.
 
 Tests are grouped by observable risk, not by mirroring every source file or class.
-`CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, `models/qwen3_5/`
+`CMakeLists.txt` includes explicit registrations from `cmake/`, `artifact/`, each folder of `models/`
 and `ops/`. Registration helpers live in `cmake/InfernixTests.cmake`; included manifests keep
 executables and CTest working directories under `build/tests/`.
 `ops/op_tester.h` and `ops/op_check.h` own only reusable device/guard and comparison mechanics.
@@ -67,11 +68,11 @@ The smoke sweeps, operator memory checks, certification runs, reproducibility co
 and benchmark campaigns take the same reservation around their model runs. For a direct
 test executable, a one-off CLI experiment or a sequence of commands, wrap the **outermost**
 driver so ownership covers startup, teardown and every interval between launches. For example,
-from the checkout root on Windows run
+from the checkout root on Windows run (with `py -3.11` where there is no `python3.11` command)
 
 ```powershell
-py -3.11 -m tools.gpu_session -- build-windows/tests/Release/infernix_device_test.exe
-py -3.11 -m tools.gpu_session -- pwsh -File .local/my-model-batch.ps1
+python3.11 -m tools.gpu_session -- build-windows/tests/Release/infernix_device_test.exe
+python3.11 -m tools.gpu_session -- pwsh -File .local/my-model-batch.ps1
 ```
 
 On Linux use `python3.11 -m tools.gpu_session -- COMMAND ...`. In Python, import
@@ -762,7 +763,7 @@ collected trace) and the committed 35B table.
 pipeline) with Hugging Face `tokenizers` on about 2,600 adversarial strings (the shared corpus
 `tests/text/tokenizer_corpus.py`: whitespace families, combining marks, ZWJ emoji, numbers, paths, code,
 special-token spellings; plus contractions under Unicode case folding; `tests/fixtures/qwen3_5/tokenizer_golden.json`). It needs
-the tokenizer files the golden was made from, not an artifact: `py -3.11 -I
+the tokenizer files the golden was made from, not an artifact: `python3.11 -I
 tests/models/qwen3_5/generate_tokenizer_golden.py <artifact> <golden.json> <dir>` writes them from any
 Qwen3.5-family artifact (and regenerates the golden), and `INFERNIX_TEST_TOKENIZER_DIR=<dir>` runs the
 test (skipped without it, and for a tokenizer.json of another size).
@@ -776,7 +777,7 @@ stores as `ids_token_only` for the record). `python -I -B tests/models/qwen3_5/g
 writes the resource directory; `INFERNIX_TEST_VIDEO_RESOURCES_DIR=<dir>` runs the test (skipped without it, and for
 a tokenizer.json of another size).
 `infernix_inkling2_tokenizer_golden_real_test` does the same for Inkling 2's pipeline (no normalizer, the
-o200k-style split with case classes, `ignore_merges`): `py -3.11 -I tests/models/inkling2/generate_tokenizer_golden.py
+o200k-style split with case classes, `ignore_merges`): `python3.11 -I tests/models/inkling2/generate_tokenizer_golden.py
 <checkpoint or artifact> <golden.json> <dir>` writes the fixture (`tests/fixtures/inkling2/tokenizer_golden.json`:
 the shared corpus plus letter-case runs, folded contractions, digit and slash runs) and the resource directory,
 `INFERNIX_TEST_INKLING_TOKENIZER_DIR=<dir>` runs it, and every case must also decode back to its text. With
@@ -1137,7 +1138,7 @@ Neither tool changes `PATH`. It must reach the DLLs the CLI and the tests load.
 and the reply must hold the whole count. Run it after a wide engine change. It uses the GPU.
 
 ```bash
-py -3.11 tools/smoke/options.py --artifacts LOCAL.json --infernix build/apps/Release/infernix.exe --out out/smoke
+python3.11 tools/smoke/options.py --artifacts LOCAL.json --infernix build/apps/Release/infernix.exe --out out/smoke
 ```
 
 `--list` prints the rows and which can run here. `--quick` runs one row an artifact and every row that has stopped an
@@ -1153,7 +1154,7 @@ cleanup run once. The report includes any fixture tests CTest adds to the select
 cleanup. The Qwen4 fault and SSD checks report a missing DFlash2 drafter as a skipped arm.
 
 ```bash
-py -3.11 tools/smoke/real_tests.py --build build --artifacts LOCAL.json --out out/real
+python3.11 tools/smoke/real_tests.py --build build --artifacts LOCAL.json --out out/real
 ```
 
 Each line of `results.jsonl` holds the test's seconds (ctest's JUnit time; null when it was not started), and the run

@@ -424,7 +424,7 @@ After capture and prompt preparation, `gate RUN` can fit a detector without a cu
 Both dense and MoE Qwen3.5-family models use the last user message's closing token.
 Inkling closes its prompt at that boundary, so its default prompt-end recordings are valid too.
 To reuse a fitted last-user-end detector for [dynamic LoRA](lora.md#dynamic-lora), run
-`py -3.11 tools/ablate/ablate.py export-gate RUN --out gate.safetensors`.
+`python tools/ablate/ablate.py export-gate RUN --out gate.safetensors`.
 Export reads the saved fit and capture shape on CPU. It never starts a server.
 Use the same base artifact, template and prompt settings as the fit.
 
@@ -439,7 +439,7 @@ It starts real engines sequentially on the GPU. Use a different run for each bas
 Keep test prompts separate from fitting and calibration. For example, on Windows with the fitting environment active:
 
 ```
-py -3.11 tools/ablate/ablate.py compare-lora RUN --adapter adapters/first --adapter adapters/second --gate refusal-cut.safetensors --compare-cut --harmful test-harmful.txt --benign test-benign.txt --out paired-results
+python tools/ablate/ablate.py compare-lora RUN --adapter adapters/first --adapter adapters/second --gate refusal-cut.safetensors --compare-cut --harmful test-harmful.txt --benign test-benign.txt --out paired-results
 ```
 
 Omit `--compare-cut` for a standalone gate. With a gated direction sidecar this option adds the always-on

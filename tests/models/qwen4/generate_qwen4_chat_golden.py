@@ -5,7 +5,7 @@ text always ordinary). The artifact's frontend renders the release's Jinja compa
 this script records, for conversations with every thinking control, preserved and dropped reasoning, tools, tool rounds
 in and out of call order, and protocol strings inside data, the reference text and ids. It also writes the template
 beside the tokenizer resources generate_qwen4_tokenizer_golden.py writes.
-  py -3.11 generate_qwen4_chat_golden.py <checkpoint dir> <golden.json> <resources dir>
+  python3.11 generate_qwen4_chat_golden.py <checkpoint dir> <golden.json> <resources dir>
 """
 from __future__ import annotations
 

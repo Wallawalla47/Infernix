@@ -34,7 +34,7 @@ Requests file: a JSON list of {"label": str, "body": {...}}, each body an OpenAI
 sampled requests a "seed"); "stream" is forced off and "model" set to the server's own id (GET /v1/models). Exit
 status: 0 when every digest matches, 1 on a difference (in any run), else 2 on a failure to run.
 
-py -3.11 -I tools/reproducible_digest.py --serve <infernix-serve> [--record FILE | --against FILE] (--model <artifact> | --models <file.json>)
+python3.11 -I tools/reproducible_digest.py --serve <infernix-serve> [--record FILE | --against FILE] (--model <artifact> | --models <file.json>)
     --requests <file.json> --out <dir> [--a=ARG ...] [--b=ARG ...] [--b-serve <infernix-serve>]
     [--route reproducible|lossless|both] [--b-warmup <file.json>] [--b-concurrent] [--expert-state FILE] [--b-cold]
     [--port 18431] [--timeout 1800]

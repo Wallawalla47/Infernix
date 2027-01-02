@@ -4,7 +4,7 @@ beside a short video, DR-598 a stream whose size changes, DR-700 a 30-degree dis
 constant-luminance tag, DR-834 an H.264 frame-side orientation, FD-39 an MP4 trimmed by a stream copy, a transport stream cut
 between two key frames).
 
-py -3.11 -I tests/fixtures/media/make_video_extra.py tests/fixtures/media/video_extra.h    (ffmpeg 8.1 on PATH)
+python3.11 -I tests/fixtures/media/make_video_extra.py tests/fixtures/media/video_extra.h    (ffmpeg 8.1 on PATH)
 
 Every clip is lossless or tiny; the files are base64 in the header, as video_png.h's are.
 """

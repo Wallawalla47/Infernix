@@ -936,18 +936,18 @@ same mechanism:
 Generating it (Windows, from the worktree root; about 30-45 minutes of GPU for the three arms):
 
 ```bat
-py -3.11 -m tools.expert_cache_replay.collect_traces ^
+python3.11 -m tools.expert_cache_replay.collect_traces ^
   --serve E:\Infernix\.local\build-r26\apps\Release\infernix-serve.exe ^
   --artifact E:\Infernix\.local\ornith\artifact\Ornith-1.5-122B-NVFP4-Infernix-00001-of-00003.infernix ^
   --agent-plan E:\Infernix\.local\bench-r1026\replay\fn\seed-42\plan.json ^
   --out profiles\calibration\ornith-122b
-py -3.11 -m tools.expert_cache_replay.calibrated_order --expect 48,256,8 ^
+python3.11 -m tools.expert_cache_replay.calibrated_order --expect 48,256,8 ^
   --plain profiles\calibration\ornith-122b\plain.bin --mtp profiles\calibration\ornith-122b\mtp.bin ^
   --dflash profiles\calibration\ornith-122b\dflash2.bin ^
   --out src\models\qwen3_5\program\calibrated_order.inc --json profiles\calibration\ornith-122b\order.json
 ```
 
-Then rebuild. Before timing it, `py -3.11 -m tools.expert_cache_replay.replay <held-out trace> --headroom --seed
+Then rebuild. Before timing it, `python3.11 -m tools.expert_cache_replay.replay <held-out trace> --headroom --seed
 calibrated` against `--seed none` replays the engine arm with and without the seed on a trace the order was not
 made from (for example an agentic A/B run's `--route-trace`).
 **Test.** `infernix_qwen3_5_calibrated_order_test` (host): the shape guard, the conversion, the built-in table and

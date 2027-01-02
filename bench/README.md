@@ -1,6 +1,6 @@
 # Benchmarks
 
-`infernix_bench` measures the complete public `infernix::Engine` route against a `.ninfer` artifact.
+`infernix_bench` measures the complete public `infernix::Engine` route against a `.infernix` or `.ninfer` artifact.
 The `bench/ops/` `infernix_<op>_bench` executables measure central public Op contracts while leaving
 implementation selection behind those contracts. Model benchmarks measure Program/model
 composition. Correctness lives in the affected test suites; development rules are in
@@ -40,7 +40,7 @@ method and how to repeat it.
 served workload. Use it to tell a change of 1 to 3 percent from noise. It runs on Windows.
 
 ```bat
-py -3.11 bench\serve_ab.py --arms arms.json --workload requests.json --starts 8 ^
+python3.11 bench\serve_ab.py --arms arms.json --workload requests.json --starts 8 ^
   --expect-difference engine.max_concurrency --lock E:\locks\gpu.lock --out profiles\bench\serve_ab\run1
 ```
 
@@ -459,7 +459,7 @@ throughput), `ngram=N|auto` and `min-match=M`, `tree=auto|N`, and `prompts` with
 prompts such as `copy_prompts.py`'s copy-heavy rewrites:
 
 ```bat
-py -3.11 bench/decode_quality/copy_prompts.py . HEAD copy.txt
+python3.11 bench/decode_quality/copy_prompts.py . HEAD copy.txt
 infernix_decode_quality_gen model.ninfer copy.txt copy-out.txt 24 2048 512 prompts auto ngram=auto concurrency=2
 ```
 

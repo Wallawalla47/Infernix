@@ -2,7 +2,7 @@
 without V8 and XFA. Checks the archive against its pinned SHA-256, unpacks it and prints the tree to configure with
 (PDFIUM_ROOT, cmake/Dependencies.cmake).
 
-    py -3.11 -I tools/deps/fetch_pdfium.py [--platform win-x64|linux-x64] [--dest DIR] [--archive FILE]
+    python3.11 -I tools/deps/fetch_pdfium.py [--platform win-x64|linux-x64] [--dest DIR] [--archive FILE]
 
 --dest defaults to build-deps/pdfium/<release>/<platform> in the repository (which build_native.bat uses);
 --archive unpacks an archive already downloaded instead of downloading it (it must exist and still match the pin).

@@ -70,8 +70,11 @@ feature's status (§16).
 
 ## Convert
 
+Use the converter's Python 3.11 environment ([weight conversion](weight-conversion.md);
+with a python.org installation on Windows the command is `py -3.11`):
+
 ```bat
-py -3.11 -m tools.convert --model RadixArk-Qwen4-35B-A3B-NVFP4 --recipe qwen4_35b_a3b_nvfp4_dense8 ^
+python3.11 -m tools.convert --model RadixArk-Qwen4-35B-A3B-NVFP4 --recipe qwen4_35b_a3b_nvfp4_dense8 ^
   --components text,vision,mtp,dflash2 --source dflash2=RadixArk-Qwen4-35B-A3B-Dflash2 --proposal --screen-heads ^
   --name Qwen4-35B-A3B-NVFP4-Dense8-Infernix --out Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix
 ```
@@ -111,7 +114,7 @@ from a source whose index maps the `mtp.*` tensors to Qwen's BF16 shards. Agains
 ### The FP8 artifact (Qwen's official FP8 checkpoint)
 
 ```bat
-py -3.11 -m tools.convert --model Qwen4-35B-A3B-FP8 --recipe qwen4_35b_a3b_fp8 ^
+python3.11 -m tools.convert --model Qwen4-35B-A3B-FP8 --recipe qwen4_35b_a3b_fp8 ^
   --components text,vision,mtp,dflash2 --source dflash2=RadixArk-Qwen4-35B-A3B-Dflash2 --proposal --screen-heads ^
   --name Qwen4-35B-A3B-FP8-Infernix --out Qwen4-35B-A3B-FP8-Infernix.infernix ^
   --ngram-out Qwen4-35B-A3B-FP8-Infernix.ngram
@@ -125,7 +128,7 @@ py -3.11 -m tools.convert --model Qwen4-35B-A3B-FP8 --recipe qwen4_35b_a3b_fp8 ^
   projections in Q8, and RadixArk's DFlash2 drafter with its MLP in NVFP4 and its other projections in Q8.
 - The 30 GiB of FP8 experts do not fit a 32 GB card beside the rest of the model, so they stay in RAM (or on the SSD)
   behind a VRAM expert cache, as [Qwen3.8-Flash-Next's](qwen3_8-flash-next.md) do ([experts in RAM](#experts-in-ram)).
-- 40.1 GB in two files (`py -3.11 -m tools.artifact.rename Qwen4-35B-A3B-FP8-Infernix.infernix
+- 40.1 GB in two files (`python3.11 -m tools.artifact.rename Qwen4-35B-A3B-FP8-Infernix.infernix
   Qwen4-35B-A3B-FP8-Infernix.infernix --numbered` names them `-00001-of-00002` and `-00002-of-00002`), plus its 20.5 GB
   n-gram volume.
   `tools.flash_next.verify_artifact` checks a conversion word for word against the checkpoint: all 10,240 experts,
@@ -142,15 +145,15 @@ Give `calibration` that checkpoint or a safetensors file containing those FP32 s
 
 ```bat
 hf download Wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix Qwen4-35B-A3B-BF16-P12.ngram --local-dir .
-py -3.11 -m tools.convert --model Qwen4-35B-A3B-Unbound --recipe qwen4_35b_a3b_bf16_to_nvfp4 ^
+python3.11 -m tools.convert --model Qwen4-35B-A3B-Unbound --recipe qwen4_35b_a3b_bf16_to_nvfp4 ^
   --source calibration=Qwen4-35B-A3B-Unbound-NVFP4 --ngram-reuse Qwen4-35B-A3B-BF16-P12.ngram ^
   --components text,vision,mtp,dflash2 --source dflash2=Qwen4-35B-A3B-Dflash2 --proposal --screen-heads ^
   --name Qwen4-35B-A3B-Unbound-NVFP4-Infernix --out Qwen4-35B-A3B-Unbound-NVFP4-Infernix.infernix
-py -3.11 -m tools.convert --model Qwen4-35B-A3B-Unbound --recipe qwen4_35b_a3b_bf16_to_fp8 ^
+python3.11 -m tools.convert --model Qwen4-35B-A3B-Unbound --recipe qwen4_35b_a3b_bf16_to_fp8 ^
   --ngram-reuse Qwen4-35B-A3B-BF16-P12.ngram ^
   --components text,vision,mtp,dflash2 --source dflash2=Qwen4-35B-A3B-Dflash2 --proposal --screen-heads ^
   --name Qwen4-35B-A3B-Unbound-FP8-Infernix --out Qwen4-35B-A3B-Unbound-FP8-Infernix.infernix
-py -3.11 -m tools.artifact.rename Qwen4-35B-A3B-Unbound-FP8-Infernix.infernix Qwen4-35B-A3B-Unbound-FP8-Infernix.infernix --numbered
+python3.11 -m tools.artifact.rename Qwen4-35B-A3B-Unbound-FP8-Infernix.infernix Qwen4-35B-A3B-Unbound-FP8-Infernix.infernix --numbered
 ```
 
 Both recipes keep the dense weights and vision tower at source precision. They use the same MTP,
@@ -212,9 +215,9 @@ converter, which follows ModelOpt's rule for NVIDIA's checkpoints (v / s rounded
 BF16 P12 volume is made from the BF16 checkpoint's table (shards 1-11 and the hash buffers of shard 33):
 
 ```bat
-py -3.11 -m tools.flash_next.ngram_bf16 --model <Qwen4-35B-A3B BF16 table dir> --out Qwen4-35B-A3B-BF16.ngram
-py -3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --source-width 128 --out Qwen4-35B-A3B-BF16-P12.ngram
-py -3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --source-width 128 --out Qwen4-35B-A3B-BF16-P12.ngram --verify --rows all
+python3.11 -m tools.flash_next.ngram_bf16 --model <Qwen4-35B-A3B BF16 table dir> --out Qwen4-35B-A3B-BF16.ngram
+python3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --source-width 128 --out Qwen4-35B-A3B-BF16-P12.ngram
+python3.11 -m tools.flash_next.ngram_p12 --source Qwen4-35B-A3B-BF16.ngram --source-width 128 --out Qwen4-35B-A3B-BF16-P12.ngram --verify --rows all
 ```
 
 The two volumes measured the same (2026-12-04): perplexity on the quick set 4.7193 (BF16 P12) against 4.7195 (FP8) on
