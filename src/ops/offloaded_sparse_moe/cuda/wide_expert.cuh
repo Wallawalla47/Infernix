@@ -19,6 +19,7 @@
 
 #include "core/device.h"
 #include "core/tma_descriptor_staging.cuh"
+#include "ops/common/dynamic_shared.cuh"
 #include "ops/common/four_over_six.cuh"
 #include "ops/common/mbarrier.cuh"
 #include "ops/common/memory.cuh"
@@ -877,15 +878,9 @@ struct DownEpilogueResidual {
 template <Matrix M, class S = Schedule, class G = FlashNextExperts, class Epilogue>
 void launch(const Call& call, std::int32_t pass, const Epilogue& epilogue, cudaStream_t stream) {
     constexpr int bytes = static_cast<int>(shared_bytes_of<S>());
-    // Static: MSVC 2022 rejects the lambda's use of an automatic constexpr local (C2326).
     static constexpr auto kernel = grouped_kernel<M, Epilogue, S, G>;
-    static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                        cudaSharedmemCarveoutMaxShared));
-        return true;
-    }();
-    (void)configured;
-    const int dynamic = detail::prepare_dynamic_shared<bytes, kernel, true>();
+    (void)detail::reserve_dynamic_shared<kernel, (bytes > 48 * 1024 ? bytes : 0), true>();
+    constexpr int dynamic = bytes;
     // The dispatch zeroes the tile counters of one pass (the words after its tile range).
     if (S::kDynamicTiles && call.passes != 1) { throw std::logic_error("wide experts: the tile counters serve calls of one pass"); }
     // One resident wave of this schedule's CTAs (persistent_ctas() counts Schedule's).

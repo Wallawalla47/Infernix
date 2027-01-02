@@ -421,6 +421,7 @@ private:
     std::deque<PendingCapture> captures_;
     std::unordered_map<std::uint64_t, StagedCapture> staged_;
     std::uint64_t next_staged_ = 1;
+    bool quarantined_ = false; // a transfer could not be drained, retain its fills until teardown
     std::deque<PendingWrite> writes_;
     std::unordered_map<std::uint64_t, runtime::prefix_cache::PublishResult> published_;
     RestoreBatch restore_;

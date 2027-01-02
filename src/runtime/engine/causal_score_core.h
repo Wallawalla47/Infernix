@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/device.h"
+#include "core/launch_context.h"
 #include "infernix/types/memory.h"
 #include "infernix/types/prompt.h"
 #include "infernix/types/score.h"
@@ -38,6 +39,7 @@ public:
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
             try {
                 device_.bind_to_current_thread();
+                bind_launch_worker();
                 startup.set_value();
             } catch (...) {
                 startup.set_exception(std::current_exception());

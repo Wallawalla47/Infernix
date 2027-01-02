@@ -287,6 +287,20 @@ void csf_chunks() {
         infernix::DeviceBuffer ring(table_bytes + 2 * 4 * stride); // two halves of four slots
         cudaStream_t compute = nullptr;
         CUDA_CHECK(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
+        if (!gated) {
+            // Cancel before either layer is reached. Exercise both tail
+            // records and both waits, including a half-installed join.
+            for (int step = 1; step <= 4; ++step) {
+                stream.begin({ring.p, ring.bytes}, residency.data(), compute, gated);
+                const auto faults = infernix::testing::memory_exhausted_injections();
+                infernix::testing::arm_memory_exhausted_here(step, infernix::testing::MemoryFault::Before);
+                const bool retired = stream.end(compute);
+                infernix::testing::disarm_memory_exhausted_everywhere();
+                check(retired && !stream.active() && infernix::testing::memory_exhausted_injections() == faults + 1,
+                      "cancelled compressed stream drains both writers on a failed join");
+                CUDA_CHECK(cudaMemsetAsync(ring.p, 0, ring.bytes, compute));
+            }
+        }
         stream.begin({ring.p, ring.bytes}, residency.data(), compute, gated);
         std::vector<std::uint8_t> slot(stride);
         for (std::uint32_t l = 0; l < kL; ++l) {

@@ -1,6 +1,7 @@
 #include "models/qwen4/program/prefix/prefix_cache.h"
 
 #include "core/device.h"
+#include "runtime/prefix_cache/transfer_ticket.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
@@ -484,6 +485,7 @@ void PrefixCache::order_page_reuse(std::span<const DeviceKVPageLease> pages) con
 }
 
 void PrefixCache::write_blocks(std::span<const pc::NodeRef> nodes, cudaStream_t producer) {
+    if (quarantined_) { throw std::runtime_error("prefix cache: unsettled transfer"); }
     std::vector<pc::NodeRef> written;
     std::vector<DeviceKVPageHandle> pages;
     std::vector<std::byte*> records;
@@ -517,6 +519,7 @@ void PrefixCache::write_blocks(std::span<const pc::NodeRef> nodes, cudaStream_t 
             records.push_back(slab(*slab_id));
             groups.push_back(slab_group(*slab_id));
         }
+        if (!written.empty()) { pc::reserve_transfer(writes_, pc::TransferKind::Write); }
     } catch (...) {
         abort_batch();
         throw;
@@ -524,26 +527,35 @@ void PrefixCache::write_blocks(std::span<const pc::NodeRef> nodes, cudaStream_t 
     if (written.empty()) { return; }
     cudaEvent_t start = nullptr, done = nullptr;
     try {
+        done = take_event();
         start = take_event();
         CUDA_CHECK(cudaEventRecord(start, producer));
         CUDA_CHECK(cudaStreamWaitEvent(transfer_, start, 0));
         recycle(std::exchange(start, nullptr));
         pool_->copy_to_host_records(pages, records, groups, host_.page, transfer_);
-        done = take_event();
         CUDA_CHECK(cudaEventRecord(done, transfer_));
     } catch (...) {
-        (void)cudaStreamSynchronize(transfer_); // copies already enqueued land before their slabs go back
+        const bool settled = pc::settle_failed_transfer(transfer_);
         if (start != nullptr) { recycle(start); }
+        if (!settled) {
+            quarantined_ = true;
+            writes_.back().nodes.swap(written);
+            writes_.back().done = done;
+            throw;
+        }
+        writes_.pop_back();
         if (done != nullptr) { recycle(done); }
         abort_batch();
         throw;
     }
     counters_.host_block_writes += written.size();
     counters_.host_write_bytes += written.size() * host_.page.page_stride;
-    writes_.push_back(PendingWrite{std::move(written), done});
+    writes_.back().nodes.swap(written);
+    writes_.back().done = done;
 }
 
 void PrefixCache::poll() {
+    if (quarantined_) { throw std::runtime_error("prefix cache: unsettled transfer"); }
     while (!captures_.empty()) {
         PendingCapture& c = captures_.front();
         const cudaError_t status = event_state(c.events.back());
@@ -723,6 +735,7 @@ void PrefixCache::forget_capture(std::uint64_t id) noexcept {
 // ---- restores --------------------------------------------------------------------------------------
 
 void PrefixCache::open_restore(cudaStream_t producer) {
+    if (quarantined_) { throw std::runtime_error("prefix cache: unsettled transfer"); }
     if (restore_.open) { throw std::logic_error("Qwen4 prefix cache: a restore is already open"); }
     restore_          = RestoreBatch{};
     restore_.open     = true;
@@ -821,7 +834,9 @@ void PrefixCache::copy_pages_from_host(std::span<const PageCopy> copies, std::si
 
 RestoreTicket PrefixCache::submit_restore() {
     if (!restore_.open) { throw std::logic_error("Qwen4 prefix cache: no restore is open"); }
+    pc::LandingSlot slot(landing_);
     const StateImageLayout& layout = lanes_->layout();
+    restore_.events.reserve(layout.groups());
     std::vector<const std::byte*> segments;
     std::uint32_t frontier = 0; // the restored image's
     if (restore_.image) {
@@ -842,15 +857,12 @@ RestoreTicket PrefixCache::submit_restore() {
             copy_pages_from_host(restore_.pages, planes.begin, planes.end, restore_stream_);
         }
         if (restore_.image) { lanes_->copy_group_from_host(g, image, restore_.image_lane, frontier, restore_stream_); }
-        cudaEvent_t event = take_event();
-        CUDA_CHECK(cudaEventRecord(event, restore_stream_));
-        restore_.events.push_back(event);
+        restore_.events.push_back(take_event());
+        CUDA_CHECK(cudaEventRecord(restore_.events.back(), restore_stream_));
     }
     counters_.host_restore_bytes += restore_.pages.size() * host_.page.page_stride + (restore_.image ? host_.image_bytes : 0U);
-    restore_.open             = false;
     const RestoreTicket ticket = restore_.ticket;
-    landing_.push_back(std::move(restore_));
-    restore_ = RestoreBatch{};
+    slot.publish(restore_);
     return ticket;
 }
 
@@ -883,7 +895,7 @@ void PrefixCache::finish_restore(RestoreBatch& batch) noexcept {
 }
 
 void PrefixCache::abort_restore() noexcept {
-    if (!restore_.open) { return; }
+    if (!restore_.open || quarantined_) { return; }
     // Nothing was enqueued yet: the destinations go back and the pins are dropped.
     for (const pc::NodeRef node : restore_.nodes) { index_->abort_device_fill(node); }
     for (const pc::NodeRef node : restore_.pins) { index_->unpin_node(node); }
@@ -893,10 +905,16 @@ void PrefixCache::abort_restore() noexcept {
 }
 
 void PrefixCache::fail_restore() noexcept {
-    if (!restore_.open) { return; }
+    if (!restore_.open || quarantined_) { return; }
     // Part of the batch may be enqueued (a failure inside submit_restore): those copies land, or fail, before their
     // destination pages return to the pool.
-    (void)cudaStreamSynchronize(restore_stream_);
+    if (!pc::settle_failed_transfer(restore_stream_)) {
+        // Tail destinations are borrowed from a lane. Its teardown must not
+        // make them available while this queue can still write them.
+        quarantined_ = true;
+        for (const auto& copy : restore_.pages) { pool_->quarantine(copy.page); }
+        return;
+    }
     for (cudaEvent_t event : restore_.events) { recycle(event); }
     restore_.events.clear();
     abort_restore();
@@ -904,6 +922,7 @@ void PrefixCache::fail_restore() noexcept {
 
 void PrefixCache::clear() noexcept {
     fail_restore(); // a batch a failed activation left open names this index's entries
+    if (quarantined_) { return; }
     try {
         drain();
     } catch (...) {}

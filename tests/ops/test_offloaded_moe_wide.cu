@@ -28,6 +28,7 @@
 //   C6  Placement invariance: outputs bit-identical for records in frames, staged through 3 or 64
 //       slots, read zero-copy (bulk copies from mapped host memory, last, since only tests use it),
 //       in the double-buffered prefill passes, and on a rerun.
+#include "ops/wide_graph_check.cuh"
 #include "ops/op_family.h"
 #include "core/vmm_arena.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
@@ -388,6 +389,11 @@ void test_layer(const char* name, int experts, int columns, int top_k, const std
         infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr);
         cuda_check(cudaDeviceSynchronize(), "moe_experts");
         const auto got = host_copy(d_out, out_elements);
+        if (columns == 300 && first_outputs.empty()) {
+            infernix::test::check_wide_graph(d_out, got, [&](cudaStream_t stream) {
+                infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, stream);
+            });
+        }
         if (first_outputs.empty()) {
             first_outputs = got;
         } else {
@@ -794,6 +800,11 @@ void test_layer_a16(const char* name, int experts, int columns, int top_k, const
         infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, nullptr);
         cuda_check(cudaDeviceSynchronize(), "moe_experts");
         const auto got = host_copy(d_out, out_elements);
+        if (columns == 300 && first_outputs.empty()) {
+            infernix::test::check_wide_graph(d_out, got, [&](cudaStream_t stream) {
+                infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, stream);
+            });
+        }
         if (first_outputs.empty()) {
             first_outputs = got;
         } else {

@@ -384,6 +384,7 @@ private:
     std::vector<std::optional<DeviceKVPageLease>> blocks_;
     std::vector<std::uint32_t> free_blocks_;
     std::deque<PendingCapture> captures_;
+    bool quarantined_ = false; // a transfer could not be drained, retain its fills until teardown
     std::deque<PendingWrite> writes_;
     std::unordered_map<std::uint64_t, CaptureResult> published_;
     RestoreBatch restore_;

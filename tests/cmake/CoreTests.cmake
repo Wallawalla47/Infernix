@@ -8,6 +8,9 @@ target_link_libraries(infernix_public_api_test PRIVATE infernix::engine)
 add_test(NAME infernix_public_api_test COMMAND infernix_public_api_test)
 set_property(TEST infernix_public_api_test APPEND PROPERTY LABELS cpu)
 
+infernix_add_test(infernix_launch_context_test GPU SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launch_context.cu"
+  LIBRARIES infernix_core)
+set_tests_properties(infernix_launch_context_test PROPERTIES SKIP_RETURN_CODE 77)
 infernix_add_test(infernix_device_test GPU       SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device.cpp"
   LIBRARIES infernix_core)
 

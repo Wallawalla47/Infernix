@@ -5,6 +5,7 @@
 #include "core/clock_hold.h"
 #include "core/cpu_topology.h"
 #include "core/device.h"
+#include "core/launch_context.h"
 #include "core/nvtx.h"
 #include "core/temporary_switches.h"
 #include "core/timer_resolution.h"
@@ -151,6 +152,7 @@ public:
         worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
             try {
                 device_.bind_to_current_thread();
+                bind_launch_worker();
                 // A Program whose CPU expert team leaves a core to this round thread (the Qwen3.5-122B's
                 // offloaded experts) places it there; any other runs it on a hybrid CPU's fast cores (one class of
                 // cores: unpinned), so the OS never puts it on a slow one. The host's share of a drafted round

@@ -29,6 +29,7 @@
 //   C  Column-count invariance: an expert's output for a token is bit-equal in calls where the expert holds 300 and
 //      140 columns (two and three tiles, partial last tiles of different widths) and with the other tokens changed.
 
+#include "ops/wide_graph_check.cuh"
 #include "ops/op_family.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "core/ggml_format.h"
@@ -546,6 +547,11 @@ std::vector<std::uint16_t> layer_call(Bank& bank, const std::vector<float>& logi
     cpu_served = config.cpu && bank.service && infernix::test::served_experts_past(*bank.service, served) > served;
     std::vector<std::uint16_t> got(static_cast<std::size_t>(H) * entries);
     cuda_check(cudaMemcpy(got.data(), d_out, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy");
+    if (columns == 300 && !bank.ggml && !config.slots && !config.cpu) {
+        infernix::test::check_wide_graph(d_out, got, [&](cudaStream_t stream) {
+            infernix::ops::moe_experts(tx, dispatch, source, top_k, max_jobs, d_workspace, out, stream);
+        });
+    }
     cudaFree(d_out);
     cudaFree(d_workspace);
     cudaFree(d_dispatch);

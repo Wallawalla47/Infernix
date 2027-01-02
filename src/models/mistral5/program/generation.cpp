@@ -567,6 +567,7 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
     const int unit = grouped ? segments.front().columns : n;
     if (cpu_ && (decode || unit <= cpu_prompt_columns_)) { cpu_->wake(); }
     using Cache = runtime::expert_offload::ExpertResidency;
+    if (quarantined_ring_.valid()) { throw std::runtime_error("Nano: unretired expert ring"); }
     Cache::LeaseHold hold;
     // A wide prompt call runs in arenas inside the loan. They go back
     // before the loan does, on every path.
@@ -592,11 +593,15 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
     struct AheadSpan {
         runtime::expert_offload::ExpertStream* stream;
         cudaStream_t compute;
+        Cache::LeaseHold& hold;
+        Cache::FrameLease& quarantined;
         void end() noexcept {
-            if (stream && stream->active()) { stream->end(compute); }
+            if (stream && stream->active() && !stream->end(compute) && hold.get().valid()) {
+                quarantined = hold.release(); // the destructor must not refill these frames
+            }
         }
         ~AheadSpan() { end(); }
-    } ahead{ahead_.get(), stream};
+    } ahead{ahead_.get(), stream, hold, quarantined_ring_};
     const bool wide = !decode && n > plan_.resident_columns;
     // A wide call can route to more experts than the fixed slots hold. Use two buffers,
     // one filling while the other computes.
@@ -764,6 +769,7 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
     // route log and actual landings are separate from staged records.
     arenas.leave();
     ahead.end();
+    if (ahead_) { ahead_->require_retired(); }
     if (hold.get().valid()) { hold.give_back(); }
     if (cache_) {
         // The compute stream has joined the expert stream at every merge.

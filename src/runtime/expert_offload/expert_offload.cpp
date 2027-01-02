@@ -1545,6 +1545,7 @@ bool ExpertOffload::lend_stream(std::int32_t width, std::uint64_t wide_bytes, st
 
 void ExpertOffload::return_stream(cudaStream_t compute) {
     if (!leases_.ring.valid()) { return; }
+    stream_->require_retired();
     residency_->give_back(leases_.ring, compute);
     residency_->give_back(leases_.wide, compute);
     residency_->give_back(leases_.walk, compute);

@@ -802,13 +802,7 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
 }
 
 int persistent_ctas() {
-    static const int ctas = [] {
-        int device = 0, sms = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-        return sms * Schedule::kMinBlocksPerSm;
-    }();
-    return ctas;
+    return launch_context().multiprocessors * Schedule::kMinBlocksPerSm;
 }
 
 Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source, std::int32_t top_k,

@@ -6,6 +6,7 @@
 // drafter's context ring (five layers of one lane's K and V) rides in the drafter group. A tap's
 // partial page that returns to the pool while the tap still copies it is reused only after the copy.
 
+#include "runtime/prefix_cache/transfer_ticket.h"
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
 #include "core/device.h"
@@ -583,6 +584,15 @@ void test_tap_page_reuse(const TextConfig& c) {
         const auto published = cache.capture_result(id);
         require(published && published->created, "the tap is published");
         DeviceKVPageLease target = pool.materialize_one(*reservation);
+        cache.open_restore(compute);
+        cache.restore_tail_page(published->snapshot, target.handle());
+        pc::testing::refuse_ticket = pc::TransferKind::Restore;
+        try {
+            (void)cache.submit_restore();
+            require(false, "the restore must not start without retirement storage");
+        } catch (const std::bad_alloc&) {
+            cache.fail_restore();
+        }
         cache.open_restore(compute);
         cache.restore_tail_page(published->snapshot, target.handle());
         cache.await_restore(cache.submit_restore());

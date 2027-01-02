@@ -3,6 +3,7 @@
 #include "core/range_batch.h"
 
 #include "core/device.h"
+#include "runtime/prefix_cache/transfer_ticket.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
 #include <algorithm>
@@ -325,6 +326,7 @@ pc::InsertResult PrefixCache::insert_block(pc::NodeRef parent, std::uint64_t loo
 // ---- captures and write-through ------------------------------------------------------------------
 
 bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const pc::NodeRef> path, cudaStream_t producer) {
+    if (quarantined_) { throw std::runtime_error("prefix cache: unsettled transfer"); }
     const bool tail = !capture.tail.empty();
     if (tail != capture.tail_page.has_value() || capture.tail.size() >= pc::kBlockTokens) {
         throw std::invalid_argument("paged prefix cache: a capture's tail does not match its page");
@@ -442,6 +444,7 @@ void PrefixCache::hold_tail(std::uint64_t id, DeviceKVPageLease&& page) noexcept
 }
 
 void PrefixCache::write_blocks(std::span<const pc::NodeRef> nodes, cudaStream_t producer) {
+    if (quarantined_) { throw std::runtime_error("prefix cache: unsettled transfer"); }
     std::vector<pc::NodeRef> written;
     std::vector<DeviceKVPageHandle> pages;
     std::vector<std::byte*> records;
@@ -470,6 +473,7 @@ void PrefixCache::write_blocks(std::span<const pc::NodeRef> nodes, cudaStream_t 
             records.push_back(slab(*slab_id));
             groups.push_back(slab_group(*slab_id));
         }
+        if (!written.empty()) { pc::reserve_transfer(writes_, pc::TransferKind::Write); }
     } catch (...) {
         abort_batch();
         throw;
@@ -477,26 +481,35 @@ void PrefixCache::write_blocks(std::span<const pc::NodeRef> nodes, cudaStream_t 
     if (written.empty()) { return; }
     cudaEvent_t start = nullptr, done = nullptr;
     try {
+        done = take_event();
         start = take_event();
         CUDA_CHECK(cudaEventRecord(start, producer));
         CUDA_CHECK(cudaStreamWaitEvent(transfer_, start, 0));
         recycle(std::exchange(start, nullptr));
         (void)pool_->copy_to_host_records(pages, records, groups, host_.page, transfer_);
-        done = take_event();
         CUDA_CHECK(cudaEventRecord(done, transfer_));
     } catch (...) {
-        (void)cudaStreamSynchronize(transfer_);
+        const bool settled = pc::settle_failed_transfer(transfer_);
         if (start != nullptr) { recycle(start); }
+        if (!settled) {
+            quarantined_ = true;
+            writes_.back().nodes.swap(written);
+            writes_.back().done = done;
+            throw;
+        }
+        writes_.pop_back();
         if (done != nullptr) { recycle(done); }
         abort_batch();
         throw;
     }
     counters_.host_block_writes += written.size();
     counters_.host_write_bytes += written.size() * host_.page.page_stride;
-    writes_.push_back(PendingWrite{std::move(written), done});
+    writes_.back().nodes.swap(written);
+    writes_.back().done = done;
 }
 
 void PrefixCache::poll() {
+    if (quarantined_) { throw std::runtime_error("prefix cache: unsettled transfer"); }
     while (!captures_.empty()) {
         PendingCapture& c        = captures_.front();
         const cudaError_t status = event_state(c.done);
@@ -659,6 +672,7 @@ void PrefixCache::forget_capture(std::uint64_t id) noexcept {
 // ---- restores --------------------------------------------------------------------------------------
 
 void PrefixCache::open_restore(cudaStream_t producer) {
+    if (quarantined_) { throw std::runtime_error("prefix cache: unsettled transfer"); }
     if (restore_.open) { throw std::logic_error("paged prefix cache: a restore is already open"); }
     cudaEvent_t start = take_event();
     try {
@@ -723,6 +737,8 @@ void PrefixCache::restore_image(pc::SnapshotRef snapshot, std::uint32_t lane) {
 
 RestoreTicket PrefixCache::submit_restore() {
     if (!restore_.open) { throw std::logic_error("paged prefix cache: no restore is open"); }
+    pc::LandingSlot slot(landing_);
+    restore_.done = take_event();
     if (!restore_.pages.empty()) {
         std::vector<const std::byte*> records;
         std::vector<std::uint32_t> groups;
@@ -742,14 +758,11 @@ RestoreTicket PrefixCache::submit_restore() {
         const pc::SnapshotView view = index_->snapshot(*restore_.image);
         image_bytes = copy_image(restore_.image_lane, view.host_slabs.first(host_.image_slabs), view.frontier, /*to_host=*/false, restore_stream_);
     }
-    restore_.done = take_event();
     CUDA_CHECK(cudaEventRecord(restore_.done, restore_stream_));
     counters_.host_restore_bytes +=
         restore_.pages.size() * host_.page.page_stride + image_bytes;
-    restore_.open              = false;
     const RestoreTicket ticket = restore_.ticket;
-    landing_.push_back(std::move(restore_));
-    restore_ = RestoreBatch{};
+    slot.publish(restore_);
     return ticket;
 }
 
@@ -767,7 +780,7 @@ void PrefixCache::finish_restore(RestoreBatch& batch) noexcept {
 }
 
 void PrefixCache::abort_restore() noexcept {
-    if (!restore_.open) { return; }
+    if (!restore_.open || quarantined_) { return; }
     for (const pc::NodeRef node : restore_.nodes) { index_->abort_device_fill(node); }
     for (const pc::NodeRef node : restore_.pins) { index_->unpin_node(node); }
     for (const pc::SnapshotRef snapshot : restore_.snapshot_pins) { index_->unpin_snapshot(snapshot); }
@@ -776,8 +789,14 @@ void PrefixCache::abort_restore() noexcept {
 }
 
 void PrefixCache::fail_restore() noexcept {
-    if (!restore_.open) { return; }
-    (void)cudaStreamSynchronize(restore_stream_);
+    if (!restore_.open || quarantined_) { return; }
+    if (!pc::settle_failed_transfer(restore_stream_)) {
+        // Tail destinations are borrowed from a lane. Its teardown must not
+        // make them available while this queue can still write them.
+        quarantined_ = true;
+        for (const auto& copy : restore_.pages) { pool_->quarantine(copy.page); }
+        return;
+    }
     abort_restore();
 }
 
@@ -839,6 +858,7 @@ std::uint32_t PrefixCache::prefetch_room() const noexcept {
 
 void PrefixCache::clear() noexcept {
     fail_restore();
+    if (quarantined_) { return; }
     try {
         drain();
     } catch (...) {}

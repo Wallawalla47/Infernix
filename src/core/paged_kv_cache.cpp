@@ -596,6 +596,12 @@ void DeviceKVPagePool::validate_distinct_pages(std::span<const DeviceKVPageHandl
     }
 }
 
+void DeviceKVPagePool::quarantine(DeviceKVPageHandle page) noexcept {
+    if (page.owner_ != this || page.index_ < 0 || static_cast<std::uint32_t>(page.index_) >= capacity_pages()) { return; }
+    const auto i = static_cast<std::size_t>(page.index_);
+    if (page_allocated_[i] && page_generations_[i] == page.generation_) { increment_generation(page_generations_[i]); }
+}
+
 void DeviceKVPagePool::release_page(std::int32_t index, std::uint32_t generation) noexcept {
     if (index < 0 || index >= static_cast<std::int32_t>(capacity_pages())) { return; }
     const std::size_t position = static_cast<std::size_t>(index);

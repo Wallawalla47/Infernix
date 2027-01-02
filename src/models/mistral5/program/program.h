@@ -646,6 +646,7 @@ private:
     // early. likely_ marks them for the call: the best-ranked ones, or
     // every one where a RouteGuess chooses among them a layer early.
     std::unique_ptr<runtime::expert_offload::ExpertStream> ahead_;
+    runtime::expert_offload::ExpertResidency::FrameLease quarantined_ring_{};
     std::unique_ptr<PinnedHostBuffer> guess_offsets_;
     std::optional<CudaCompletionEvent> guess_told_;
     std::vector<std::uint8_t> guess_none_; // plan_layer's skip marks: every expert, so it only writes the layer's table
