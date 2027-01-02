@@ -16,7 +16,7 @@ With --sweep the corpus is instead the qualification run, too large to commit:
   - every codepoint (surrogates excepted) in blocks of 64, joined bare, by spaces, by letters of both cases and by
     digits.
 
-  py -3.11 generate_tokenizer_golden.py [--sweep] <tekken.json> <golden.json>
+  python3.11 generate_tokenizer_golden.py [--sweep] <tekken.json> <golden.json>
 """
 
 from __future__ import annotations

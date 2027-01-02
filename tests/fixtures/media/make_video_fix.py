@@ -2,7 +2,7 @@
 RX-827 a longer alternate video track beside the selected one, RX-882 an obsolete "rotate" tag beside a usable display
 matrix, RX-1416 a 16-bit RGB still).
 
-py -3.11 -I tests/fixtures/media/make_video_fix.py tests/fixtures/media/video_fix.h    (ffmpeg 8.1 on PATH)
+python3.11 -I tests/fixtures/media/make_video_fix.py tests/fixtures/media/video_fix.h    (ffmpeg 8.1 on PATH)
 
 Every clip is lossless or tiny; the files are base64 in the header, as video_extra.h's are.
 """

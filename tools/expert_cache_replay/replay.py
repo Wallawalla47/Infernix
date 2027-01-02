@@ -66,13 +66,13 @@ landings; with --engine-log (a log of the same run with Debug diagnostics) again
 "expert cache:" lines, per request for a single-lane run. --headroom with --engine-log adds the same
 comparison at the trace's frames.
 
-    py -3.11 -m tools.expert_cache_replay.replay DIR [--capacities 4008,10200] [--window 1]
-    py -3.11 -m tools.expert_cache_replay.replay TRACE [TRACE ...] [--warmup-tokens N]
-    py -3.11 -m tools.expert_cache_replay.replay TRACE [TRACE ...] --headroom [--capacities 3600,4815]
+    python3.11 -m tools.expert_cache_replay.replay DIR [--capacities 4008,10200] [--window 1]
+    python3.11 -m tools.expert_cache_replay.replay TRACE [TRACE ...] [--warmup-tokens N]
+    python3.11 -m tools.expert_cache_replay.replay TRACE [TRACE ...] --headroom [--capacities 3600,4815]
         [--decision-frames 4815] [--layer-groups 0-19,20-47] [--warmup-tokens N] [--json OUT]
         [--protection [--protect-horizons 1,8] [--protect-per-layer 20]]
         [--seed none|calibrated|STATE] [--pools POOLS.json] [--engine-log LOG] [--link-divisor D]
-    py -3.11 -m tools.expert_cache_replay.replay TRACE [TRACE ...] --validate [--engine-log LOG]
+    python3.11 -m tools.expert_cache_replay.replay TRACE [TRACE ...] --validate [--engine-log LOG]
         [--seed ...] [--pools ...] [--link-divisor D] [--json OUT]
 """
 import argparse

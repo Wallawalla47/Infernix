@@ -10,7 +10,7 @@ The corpus is the shared one (tests/text/tokenizer_corpus.py) plus what separate
 would recompose (Qwen3.5 normalizes, Qwen4 does not), words that are vocabulary tokens BPE merges would split
 differently, and protocol strings inside data (`<think>`, `<|im_start|>`), which must stay ordinary text.
 
-  py -3.11 generate_qwen4_tokenizer_golden.py <checkpoint dir> <artifact or tokenizer dir> <golden.json> <resources dir>
+  python3.11 generate_qwen4_tokenizer_golden.py <checkpoint dir> <artifact or tokenizer dir> <golden.json> <resources dir>
 """
 
 from __future__ import annotations

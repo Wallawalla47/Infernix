@@ -1,7 +1,7 @@
 # The lossless route (`--lossless`)
 
-Status: in development (branch `feat/lossless`, 2026-10-21): Qwen3.5 and Qwen3.8-Flash-Next scoring and
-generation. The owner's decisions behind it are
+Status: every model family runs it, for text with `--kv-dtype bf16` and no speculation ([option](../cli.md)).
+Dated notes below record its development. The owner's decisions behind it are
 recorded in [model quality §6.1](model-quality.md#61-the-reproducible-route-and-the-fast-paths); this document
 is the authority for what the route computes and how it is qualified.
 

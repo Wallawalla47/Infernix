@@ -22,7 +22,7 @@ Rates are grouped by model, sampling temperature, requested reasoning effort and
 the counts, so a group of one request is not mistaken for a rate. Rotated files (FILE.1 ..) are read in
 the order given.
 
-  py -3.11 -I tools/quality/count_empty_replies.py LOG [LOG ...]
+  python3.11 -I tools/quality/count_empty_replies.py LOG [LOG ...]
       [--tokenizer-json [MODEL=]tokenizer.json ...] [--json]
 
 `--tokenizer-json` (an artifact's resource/text/tokenizer.json) decodes the tokens after the close, so a

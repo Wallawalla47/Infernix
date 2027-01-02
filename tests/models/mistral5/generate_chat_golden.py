@@ -19,7 +19,7 @@ The mapping (the encoder's own, docs/maintainer/mistral5_nano-design.md §15):
   - a tool declaration {"type": "function", "function": {...}} is Tool(Function(name, description, parameters));
   - "continue" makes the final assistant message a prefix (AssistantMessage(prefix=True)).
 
-  py -3.11 generate_chat_golden.py <tekken.json> <golden.json>
+  python3.11 generate_chat_golden.py <tekken.json> <golden.json>
 """
 
 from __future__ import annotations

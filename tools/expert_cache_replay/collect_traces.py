@@ -19,7 +19,7 @@ which calibrated_order.py leaves out by the request list.
 
 Usage (from the repository root, with the GPU free):
 
-    py -3.11 -m tools.expert_cache_replay.collect_traces --serve build-windows/apps/Release/infernix-serve.exe \\
+    python3.11 -m tools.expert_cache_replay.collect_traces --serve build-windows/apps/Release/infernix-serve.exe \\
         --artifact <model>-00001-of-00003.infernix --out profiles/calibration/<model> \\
         [--arms plain,mtp,dflash2] [--arm-flags mtp="--spec mtp --draft-tokens 3"] [--serve-flags "..."] \\
         [--agent-plan <plan.json>] [--max-new 2048] [--port 8090]

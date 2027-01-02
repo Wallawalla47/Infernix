@@ -11,7 +11,7 @@ the reference tower's rows.
   _preprocess_patches on: SGLang's own processor delivers CLIP-normalized frames that it maps back to [-1, 1]), stored
   as BF16. An independent FP64 statement of the tower agreed with this to 1.3e-6 relative RMS on 2026-11-22.
 
-  py -3.11 generate_vision_golden.py --checkpoint C:/models/Inkling-2-Mini --sglang DIR_OF_inkling2_vision.py OUT.json
+  python3.11 generate_vision_golden.py --checkpoint C:/models/Inkling-2-Mini --sglang DIR_OF_inkling2_vision.py OUT.json
 """
 
 from __future__ import annotations

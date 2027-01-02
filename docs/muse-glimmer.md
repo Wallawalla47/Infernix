@@ -37,7 +37,7 @@ python3 -m venv .muse-venv
 .muse-venv/bin/python -m pip install numpy
 ```
 
-On PowerShell, create the venv with `py -3.11 -m venv .muse-venv` and use
+On PowerShell, create the venv with `python3.11 -m venv .muse-venv` (or `py -3.11`) and use
 `.\.muse-venv\Scripts\python.exe` instead of `.muse-venv/bin/python`.
 The source cache and output must be on filesystems that support hard links
 within each directory. On Windows, use a local NTFS volume, not a FAT/exFAT or

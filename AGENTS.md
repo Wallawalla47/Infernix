@@ -1,241 +1,199 @@
-# AGENTS.md
+# Infernix
 
-These rules apply to the whole repository.
+Infernix is a C++/CUDA inference engine that runs agentic workloads on one NVIDIA RTX 5090 as fast as
+possible without giving up the checkpoint's quality. It is developed on Windows first; Linux and WSL2 work too.
+It began as a fork of [NInfer](https://github.com/Neroued/ninfer).
 
-## Objective and scope
+It is a local, single-owner project that trusts its own models, artifacts and workflow. Do not derive
+requirements from another deployment or trust model. The [README](README.md) has the published models, options and
+benchmarks; the [documentation map](docs/README.md) lists every guide and reference.
 
-Complete the user's explicit deliverable within the applicable product and external contracts.
-Choose a coherent solution with functional and numerical correctness, clear ownership, strong
-architecture, and maximum performance at the requested scope. Do not sacrifice these goals to
-reduce the diff or implementation effort. Evaluate complexity, maintenance cost, and verification
-risk as engineering tradeoffs, not reasons to retain a known inferior design.
+## What it does
 
-Before substantial work, identify the deliverable and its completion conditions. Work is relevant
-when it completes that deliverable, preserves an applicable contract, resolves a material
-uncertainty, or checks a realistic regression. A necessary redesign is in scope; unrelated cleanup,
-hardening, compatibility, and benchmark campaigns are not. Address incidental findings when they
-block the outcome or are inseparable from the selected implementation.
+- **One model, one GPU.** A resident model serves one to eight lanes, fixed at startup. Each round runs one compact
+  decode batch, with prompt chunks in between. Waiting requests queue in bounded FIFO order with finite bypass.
+  `/v1/decide` decisions are the only priority class. Under memory pressure a request can be paused and rebuilt by Replay.
+- **One prefix cache**, addressed by content, in VRAM and RAM and optionally saved to a file.
+- **Verified drafting.** MTP, DFlash, DFlash2, DSpark, DSpine, DSpine2 and n-gram copies propose tokens; the target
+  model verifies each one.
+- **Run-time adapters.** `--lora`, `--loop-adapter`, `--ablate` and `--dynamic-lora` read their own files beside the
+  artifact. They are never converted or stored in one.
+- **One artifact format.** The v3 container (`.infernix`, or NInfer's `.ninfer`) holds the config, weights,
+  bindings and frontend resources. [Conversion](docs/weight-conversion.md) chooses the formats.
 
-For implementation tasks, record the user's requirements, promised work, affected implementations
-and routes, and the quality dimensions to be evaluated before judging results. For comparative
-claims, also identify the baseline, workloads, metrics, aggregation method, and acceptance criteria.
-Keep this accounting current as the task develops. Explain justified changes and preserve the
-earlier findings; never narrow the scope or change the criteria after seeing unfavorable results
-to make the task appear successful. This accounting may live in the working conversation or
-existing task artifacts; it does not require a new permanent planning document.
-
-For analysis or design, deliver the explanation or design. For diagnosis, establish the cause and
-supporting evidence; implement a fix when requested. For implementation, complete the selected
-design across its affected implementations, callers, tests, tools, and active documentation.
-
-Requests for analysis or proposals for review do not authorize applying them;
-implementation authorization must cover that same scope.
-
-The current product and architecture govern ordinary work. An explicit task may change them;
-update the affected contracts and implementation together instead of treating the current design
-as an immutable prohibition. Skills provide task-specific methods, not additional deliverables or
-approval requirements beyond the user's instructions and the actual execution environment.
-
-## Product and architecture
-
-Infernix is a from-scratch C++/CUDA inference engine for maximum single-GPU performance. It implements
-`Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
-use the same architecture, binding and execution path. It also implements `Qwen4ExpForCausalLM`
-(Qwen3.8-Flash-Next, model family `qwen4`), whose routed experts are offloaded to host memory or
-the SSD behind a VRAM expert cache; the same family reads `Qwen4MoeForCausalLM` (Qwen4-35B-A3B), whose
-routed experts stay resident in VRAM when they fit; `Inkling2LoopForCausalLM` (Inkling 2 Mini, model family
-`inkling2_loop`), which stays resident in VRAM; `MuseGlimmerForConditionalGeneration` (Muse Glimmer 1.5 30B, model
-family `muse_glimmer`), which does too; and `MistralLarge5ForCausalLM` (Mistral 5 Nano 95B, model family `mistral5`), whose
-routed experts are offloaded to host memory or the SSD. The implementation targets `sm_120a` and is tuned on
-NVIDIA GeForce RTX 5090.
-
-Generation uses one GPU, one resident model, one to eight resident execution lanes fixed at startup,
-bounded FIFO ingress with finite bypass, one bounded priority class (`/v1/decide` decisions, which
-queue and prefill first within that bound and may have reserved lanes), resource-pressure preemption
-with Replay recovery, one content-addressed prefix cache, and one compact decode batch per round.
-Generation and offline CausalScoring use the same public `.infernix` Engine route. Delivered
-capabilities and commands are documented in `README.md`, the product guides, and executable
-`--help`. New mathematical architectures, execution platforms, large-scale continuous
-batching, and further priority/QoS classes require an explicit product change. Another training instance or mixture
-of existing representations does not require a checkpoint-specific execution registration.
-
-This is a local, single-owner project with trusted local models, generated artifacts, and
-local workflow. Do not derive requirements from a different deployment or trust model.
-
-Keep these ownership boundaries visible when selecting a design:
-
-- The v3 container (`.infernix`, or `.ninfer` from NInfer) is the only C++ product artifact; CLI,
-  serving, and inference benchmarks use the public Engine. Infernix has no Python model-inference
-  route or installed/exported C++ SDK. A runtime LoRA adapter (`--lora`, [LoRA adapters](docs/lora.md))
-  is read from its own Hugging Face PEFT files (`adapter_model.safetensors` and `adapter_config.json`)
-  beside the artifact; it is not converted or stored in one. The Looped Qwen3.8-27B and Qwen4-35B-A3B loop
-  adapters (`--loop-adapter`, [Looped Qwen](docs/looped-qwen.md)) are read the same way from their own
-  `ckpt_*.safetensors` and `.json`.
-- The launcher (`infernix-launcher`, `src/launcher`, web UI in `apps/launcher/web`) runs no
-  inference: it supervises one `infernix-serve` process per loaded model, proxies its HTTP
-  endpoints, switches models on request, downloads artifacts and keeps per-model launch parameters.
-  It can instead attach to an `infernix-serve` it did not start: read-only (stats, log and routing; it
-  never stops or restarts that server and loads no other model while attached), or, when asked to take
-  control of it (`--take-over`), stopping and restarting it like one it started.
-  It links neither the Engine nor CUDA; what it shows of a server comes from the server's own HTTP
-  endpoints and log. Its Ablation page sets up a model's dynamic LoRA (`--dynamic-lora` with
-  `--ablation-gate`); it runs nothing itself.
-- Core owns physical primitives and raw transfers; artifact owns generic framing and
-  materialization; Ops own closed mathematical and state-transition implementations.
-- Models own fixed mathematics, config interpretation, logical parameter binding, frontend
-  semantics and finite execution composition. Immutable Model data owns selected weights and
-  resources; native Parameters supply the actual operands to planning and Program execution.
-  Program owns mutable state, workspace, context stores and CUDA Graphs. Programs share no mutable
-  state or device allocation.
-- Converter recipes choose sources, formats, packing and per-input activation permissions. The
-  loader validates, uploads and binds the stored representation. Native preparation, resource
-  queries and execution enforce actual Op support; there is no whole-artifact capability registry.
-- Runtime owns common execution contracts and Engine publication policy; product/serving own input
-  acquisition and protocol translation. Model code does not acquire media or own transport.
-
-Detailed model/runtime responsibilities and source ownership are defined in
-[Engine architecture](docs/maintainer/engine-architecture.md). Read the relevant boundary before
-changing it. Prefer explicit implementations for supported architectures. Do not introduce generic model
-graphs, family base classes, plugin discovery, string-driven execution, hidden device allocation,
-runtime weight repacking, or placeholders for hypothetical targets without a product requirement.
-
-## Change consistency
-
-Project-owned APIs, CLIs, Python tools, fixtures, reports, formats, and documentation do not preserve
-backward compatibility. When replacing behavior, remove superseded aliases, fallbacks, transition
-branches, and their tests within the affected contract. Leave unrelated paths alone.
-
-Advertised OpenAI and Anthropic protocol behavior is an external contract. Changes update the
-affected schema tests and serving documentation together.
-
-Keep stable requirements in their existing active reference. Temporary plans are useful only for
-active work; remove them when completed or abandoned. Maintain one current authority rather than
-parallel `final`, `v2`, or `new-design` documents.
-
-## Verification and completion
-
-Select evidence to support the changed behavior and material claims. Tests should protect supported
-observable behavior, mathematical or state semantics, and realistic regressions, including plausible
-boundary failures that have not occurred yet. Avoid tests that merely mirror implementation,
-freeze private file/class organization, or increase coverage numbers.
-
-For numerical changes, identify represented public inputs, the independent mathematical oracle,
-semantic cast/quantization/state boundaries, output criteria, and relevant real model shapes. Each
-floating-point Op uses a naive FP32/FP64 oracle; exact transforms/codecs use an exact oracle. Packed
-inputs are independently decoded with their stored scales. Qualify production routes directly
-against that oracle, not another kernel or plausible model output. Private arithmetic need not
-reproduce unfused materializations unless an intermediate is an observable semantic boundary.
-[Op development](docs/maintainer/op-development.md) defines the full qualification contract.
-The reproducible route (`--reproducible`) is deterministic and request-invariant on every artifact:
-for a given engine build, artifact, options and GPU, a request (its input, sampling parameters and
-seed) always gives the same output, whatever other requests, concurrency, cache state and resource
-pressure. Its bits are not promised across engine versions: a change may alter them (a fix, a precision
-change or a speed change) while the route stays deterministic and request-invariant and every changed Op
-meets its criterion against its oracle; say so where it lands. A change that would make a request's output
-depend on other requests or on scheduling, or that only a model-level quality gate can approve, ships as a
-fast path, qualified under the
-[numerical acceptance policy](docs/maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths)
-for the kernels it changes (a configuration is the set of kernels an artifact runs, so artifacts
-with the same kernels share a qualification) and registered only where it is measured faster.
-The lossless route (`--lossless`, [definition](docs/maintainer/lossless-route.md)) computes every
-operation of the model correctly rounded, so its output depends only on the request and the
-artifact; each of its kernels is checked against an exact oracle, and no change may alter its bits.
-
-Measure performance at the claimed scope. An Op microbenchmark establishes an Op result, not an
-end-to-end improvement. Use whole-inference profiling when an in-scope end-to-end attribution is
-unresolved; use kernel profiling when an identified kernel question can change the decision. Reuse
-applicable evidence and stop collecting once the relevant alternatives can be distinguished.
-
-Choose the affected checks, rather than running this table as a checklist:
-
-| Change | Typical evidence |
+| Program | Role |
 |---|---|
-| Documentation | affected links/references and `git diff --check` |
-| C++ runtime/API | affected build targets and behavioral tests |
-| Python tooling | Python 3.11 `py_compile` and affected tests |
-| Artifact framing/binding/conversion | affected contract tests; real artifact when semantics require it |
-| CUDA mathematics | independent oracle at relevant shapes and route boundaries |
-| Memory or lifetime | affected execution; sanitizer for a concrete lifetime question |
-| Performance | measurement at the claimed scope; profiling only for unresolved attribution |
-| Serving | affected schema tests and observable request/stream behavior |
+| `infernix-serve` | HTTP server: OpenAI Chat Completions and Responses, Anthropic Messages, `/v1/decide`, `/v1/score` |
+| `infernix-launcher` | web UI and one endpoint for all models; it starts, stops and proxies `infernix-serve` and runs no inference |
+| `infernix` | command-line generation |
+| `infernix-perplexity`, `infernix-certify` | scoring, and measuring numerical quality against the exact model |
 
-Record the target, relevant hardware/toolchain, workload or command, and summarized result needed
-to interpret a material claim. Hashes, clean worktrees, full command transcripts, raw report
-inventories, and exact probabilistic outputs are not default requirements. Use exact comparison for
-exact outputs, and appropriate numerical or behavioral criteria otherwise. State checks that could
-not run and their implications.
+Model names and source folders differ. Each family has its own code in `src/models/<family>`:
+
+| Family | Architecture | Models | Weights at run time |
+|---|---|---|---|
+| `qwen3_5` | `Qwen3_5ForCausalLM`, `Qwen3_5MoeForCausalLM` | Qwen3.8-27B, Qwen3.6-27B and 35B-A3B, Ornith-1.5-122B | VRAM; the 122B's experts in RAM |
+| `qwen4` | `Qwen4ExpForCausalLM` | Qwen3.8-Flash-Next | experts in RAM or on the SSD |
+| `qwen4` | `Qwen4MoeForCausalLM` | Qwen4-35B-A3B | VRAM for NVFP4; FP8 experts in RAM |
+| `inkling2` | `Inkling2LoopForCausalLM` | Inkling 2 Mini | VRAM |
+| `mistral5` | `MistralLarge5ForCausalLM` | Mistral 5 Nano 95B | experts in RAM or on the SSD |
+| `muse_glimmer` | `MuseGlimmerForConditionalGeneration` | Muse Glimmer 1.5 30B | VRAM |
+
+Experts outside VRAM run through a VRAM expert cache and a CPU expert team. New weights for one of these
+architectures are data: they need a recipe, not new execution code or a checkpoint-specific registration.
+
+## Output routes
+
+Every numerical change belongs to one of three routes, defined in
+[model quality §6](docs/maintainer/model-quality.md#6-numerical-acceptance-policy-and-fast-paths):
+
+- **Default:** the fastest qualified kernels. A kernel whose result depends on other requests or on scheduling, or that
+  only a model-level quality gate can approve, is a registered *fast path*, enabled only where it is measured faster.
+- **`--reproducible`:** for one build, artifact, option set and GPU, a request always gives the same output,
+  whatever else is running or cached. A new version may change the bits if the route stays deterministic and
+  request-invariant and each changed Op still meets its criterion. Say so where the change lands.
+- **`--lossless`:** every operation correctly rounded, checked against an exact oracle. Speed or precision work never
+  changes its bits. Only a defect fix approved by the owner may, with a dated note in
+  [the definition](docs/maintainer/lossless-route.md).
+
+Another summation order or a fused kernel is ordinary engine rounding. Fewer bits for weights, activations, KV or the
+output head, or dropping candidate tokens, is a precision change: explain its effect on output and get the
+owner's approval for each path and model before it becomes a default.
+
+## Source map
+
+| Path | Owns | Reference |
+|---|---|---|
+| `include/infernix/` | in-tree Engine API (`engine.h`, `types.h`), model kinds, Op contracts (`ops/`) | the headers |
+| `src/core/` | tensors, arenas, CUDA Graphs, physical KV, raw transfers | [paged KV](docs/maintainer/paged-kv-cache.md) |
+| `src/artifact/` | container framing, binding, materialization, adapter file readers | [container](docs/maintainer/artifact-container.md), [formats](docs/maintainer/tensor-formats.md), [layouts](docs/maintainer/storage-layouts.md) |
+| `src/ops/` | the computations and state transitions that models call, and their kernels | [Op development](docs/maintainer/op-development.md) |
+| `src/models/<family>/` | config, loading, frontend, execution, and the Program (mutable state, workspace, graphs) | [engine architecture](docs/maintainer/engine-architecture.md), the family's design document |
+| `src/runtime/engine/` | request lifecycle, scheduler, commit and publication; `model_families.*` lists the families | [scheduling](docs/maintainer/resource-scheduling-and-context-cache.md) |
+| `src/runtime/` (rest) | contracts, prefix cache, expert offload, shared speculation | [prefix cache](docs/maintainer/hybrid-prefix-cache-spec.md), [tree verification](docs/maintainer/tree-verification.md) |
+| `src/serve/`, `src/product/`, `src/media/`, `src/text/` | protocols, input acquisition, logging, media decoding, tokenizers | [serving](docs/serving.md), [logging](docs/maintainer/logging.md) |
+| `src/launcher/`, `apps/launcher/web/` | the launcher and its React UI | [launcher](docs/launcher.md), [web UI](apps/launcher/web/README.md) |
+| `apps/` | the programs' entry points | [CLI](docs/cli.md), each program's `--help` |
+| `tools/` | conversion, artifact inspection, measurement, kernel checks | [tools](tools/README.md) |
+| `tests/`, `bench/`, `eval/` | tests, speed benchmarks, capability evaluation | [tests](tests/README.md), [bench](bench/README.md), [eval](eval/README.md) |
+| `model-cards/`, `packaging/` | Hugging Face card sources, Windows release packaging | [README build section](README.md#build-from-source) |
+
+For a new model or a new member of a family, start with the
+[bring-up playbook](docs/maintainer/model-bring-up-playbook.md). Long design documents are partly working logs: where
+they differ from a user guide, `--help` or the code, the latter are current. Before proposing an optimisation, search
+the design documents, the [fast-path registry](docs/maintainer/model-quality.md#67-fast-path-registry) and
+`RESEARCH_NOTES.md` for an earlier attempt.
+
+## Design rules
+
+- CLI, server and benchmarks reach a model only through the public `infernix::Engine`. There is no Python inference
+  route and no installed SDK. The launcher links neither the Engine nor CUDA.
+- An Op is a closed computation with a contract in `include/infernix/ops/`. It knows nothing about model names, artifact
+  names or request policy, and allocates no hidden device memory.
+- The Program owns mutable state and decides what is physically possible; the Scheduler decides order; the Engine
+  commits before it publishes. Programs share no mutable state or device allocation.
+- The converter chooses formats, packing and activation permissions. Loading validates and binds what is stored;
+  native Parameters supply the operands for planning and execution, and native code enforces what it supports. Do not
+  add a whole-artifact capability registry.
+- Prefer explicit code for supported architectures. Without a product requirement, add no generic model graph, family base
+  class, plugin discovery, string-driven execution, runtime weight repacking or placeholder for a future target.
+- New mathematical architectures, platforms, priority classes or large-scale batching are product changes: they need
+  the owner's explicit request.
+- Project-owned APIs, options, formats, tools and reports keep no backward compatibility. Remove the old path, its
+  aliases and its tests in the same change. The OpenAI and Anthropic protocols are external contracts: change them
+  together with their schema tests and [serving.md](docs/serving.md). Published artifacts must keep loading unchanged.
+
+Facts that are easy to miss:
+
+- Every source file is listed in its component's `CMakeLists.txt` or `sources.cmake`; nothing is globbed.
+- `tools/source_rules/check_source_rules.py` enforces which area may include which, and that every `INFERNIX_TMP_*`
+  switch is registered in `src/core/temporary_switches.cpp`.
+- CUDA code builds without relocatable device code, except one small archive. Turning it on slows hot kernels
+  ([why](docs/maintainer/build-system.md#cuda-compilation-boundaries)).
+- Most C++ and CUDA files differ from what `.clang-format` would write. Format only the lines you change.
+- A new server option also needs a launcher control and its `--help` text; tests check the launcher's coverage.
+- After a web UI change, run `npm run build` in `apps/launcher/web`: the C++ build embeds the packed bundle.
+
+## Build and test
+
+The toolchain is CUDA 13.4, C++20 and Python 3.11; the target is `sm_120a`. Call Python as `python3.11`, because
+plain `python` may be another version. Where Windows has no `python3.11` command, use `py -3.11`.
+
+Windows, from the repository root in PowerShell or cmd (Git Bash needs `./`; output in `build-windows\`):
+
+```powershell
+.\build_native.bat configure
+.\build_native.bat build
+.\build_native_target.bat infernix-serve infernix_ops_sampling_test
+ctest --test-dir build-windows -C Release -R infernix_sampling_test --output-on-failure
+ctest --test-dir build-windows -C Release -LE real -j 8 --output-on-failure
+```
+
+Linux (output in `build/`; the `dev` preset adds tests and benchmarks):
+
+```bash
+cmake --preset dev
+cmake --build build -j
+ctest --preset dev -LE real
+```
+
+- A full build takes 10 minutes or more, so build the targets you changed first. Lower `-j` only under real memory pressure.
+- `-L cpu` selects tests that need no GPU. `-L real -LE real_case` runs the real-model tests, which take long and skip
+  without the environment variables that name their artifacts. CTest counts a skip as a pass, so check what ran.
+- The Python suites run with `python -m pytest tests/<path>` in a Python 3.11 environment that has their dependencies.
+- CTest and the campaign runners reserve the GPU themselves. Wrap anything else that uses it, once, around the whole
+  batch: `python3.11 -m tools.gpu_session -- <command>` ([GPU sessions](tests/README.md#gpu-sessions)).
+- Name model artifacts by explicit path, never by glob or newest file. Converted artifacts go in `out/`, measurements in
+  `profiles/`, scratch work and worktrees in `.local/`; all three are ignored by Git.
+
+## Working on a task
+
+- Settle what is asked and what would show it is done. Analysis, diagnosis and review requests end with findings; change
+  code only when asked to.
+- Choose the design that is correct, fast and clearly owned, even when the diff is larger. Carry it through every affected
+  implementation, caller, test, tool and document. Leave unrelated cleanup alone.
+- The working tree may hold changes you did not make. Leave them in place, and use a worktree for larger work.
+- Downloading checkpoints, regenerating artifacts and installing dependencies need a reason in the task. Never delete a
+  converted artifact or an n-gram volume unless asked.
+- Keep one current document per subject, and update it with the code. Remove temporary plans when the work is done.
+- Commit only when asked. Use a Conventional Commit subject that says what changed, also for merges:
+  `fix(muse): plan vision FC1 workspace for padded rows`.
+
+## Verification
+
+Choose checks that could fail because of this change, and stop when they settle the question.
+
+| Change | Evidence |
+|---|---|
+| Documentation | links and references resolve, `git diff --check` |
+| C++ runtime or API | affected targets build, their behavioural tests pass |
+| Python tools | Python 3.11 `py_compile`, affected tests |
+| Artifact format, binding or conversion | contract tests; a real artifact where meaning depends on it |
+| CUDA mathematics | an independent oracle at real shapes and at every route boundary |
+| CUDA kernels | also `infernix_cuda_stack_check`, `infernix_cuda_register_check`, `infernix_pdl_wait_check` |
+| Memory or lifetime | the affected execution; `tools/op_memcheck.py` for a concrete question |
+| Performance | a measurement at the scope of the claim |
+| Serving | schema tests and observed request and stream behaviour |
+
+- Compare a floating-point Op with a naive FP32/FP64 oracle over independently decoded inputs, and an exact transform with an
+  exact oracle. Another kernel or plausible model output is not an oracle. [Op development](docs/maintainer/op-development.md)
+  has the full rules.
+- After a change to shared Engine, Program or frontend behaviour, run the conformance suite, which holds every family
+  to the same scenarios: `infernix_frontend_contract_test` (CPU) and the `infernix_conformance_*real_test` entries.
+- A regression test should fail on the old code. Test behaviour that users or callers can observe, not file layout or private
+  structure.
+- A kernel benchmark proves a kernel result. An end-to-end speed claim needs an end-to-end measurement, with the GPU to itself.
 
 ## Reporting and completion
 
-Selective reporting and evidence gaming are prohibited, even when every disclosed
-statement is individually true. For every implementation task:
+Before judging results, fix the requirements and, for a comparison, the baseline, workload, metric and pass mark. If they
+must change later, say so and keep the earlier findings.
 
-1. Cover the entire agreed deliverable, its completion status, and all affected or
-   evaluated dimensions: behavior, numerical semantics, interfaces, architecture,
-   performance, resources, and maintenance. Distinguish completed, incomplete, and
-   unverified work; never describe an unmeasured aspect as unchanged.
-
-2. Put favorable and unfavorable findings in the final reply itself, including
-   regressions, costs, rejected approaches, failures subsequently fixed, unresolved
-   issues, and verification gaps. Explain their disposition. Group repetition
-   without hiding distinct problems or exceptions. Small or unexplained adverse
-   results must remain visible; attachments cannot substitute for disclosure.
-
-3. Make comparisons representative and comparable. State the baseline, workload,
-   conditions, metrics, coverage, outcome distribution, worst changes, and exceptions.
-   Distinguish new capability, fallback replacement, and improvement to an optimized
-   implementation. Keep claims within the measured scope; neither a best case nor
-   an average may stand in for the full results.
-
-4. Apply the same evidence standard to gains and regressions. Label uncertainty;
-   do not dismiss slowdowns as noise without evidence. Explain changes to scope,
-   baselines, methods, or acceptance criteria and preserve earlier adverse findings.
-   Never change these choices to manufacture a favorable conclusion.
-
-5. Reuse sufficient evidence. Additional or repeated checks must satisfy required
-   verification, replace invalidated evidence, or resolve a concrete question that
-   could change implementation or acceptance. Once the deliverable and acceptance
-   conditions are satisfied, stop and report. Report review checks existing work
-   and findings; it must not become a new audit, sweep, or reporting-tool project.
-   Disclose remaining uncertainty without silently making it a new requirement.
-   Disclosure does not excuse unmet completion conditions.
-
-## Reference navigation
-
-Read the authority relevant to the current decision; this is not a mandatory reading list.
-
-| Decision | Entry point |
-|---|---|
-| Product capabilities and exact commands | `README.md`, executable `--help`; `docs/cli.md`, `docs/serving.md`, `docs/perplexity.md` |
-| Execution, model/runtime ownership, scheduling, transactions, graphs | `docs/maintainer/engine-architecture.md` |
-| Scheduling, permits, preemption; prefix cache; physical KV | `docs/maintainer/resource-scheduling-and-context-cache.md`; `docs/maintainer/hybrid-prefix-cache-spec.md`; `docs/maintainer/paged-kv-cache.md` |
-| Artifact, layout, codec, conversion, or model mathematics | model/artifact references and conversion guide linked from `docs/README.md` |
-| Op contracts, implementation ownership, numerical/performance qualification | `docs/maintainer/op-development.md` |
-| Test/benchmark commands and published performance | `tests/README.md`, `bench/README.md`, `docs/performance.md` |
-| In-tree C++ interface | `include/infernix/engine.h`, `include/infernix/types.h` |
-
-[Documentation map](docs/README.md) routes to narrower authorities when needed.
-
-## Local operations
-
-Use `cmake --build <build-dir> -j` by default. Adjust parallelism when actual resource pressure
-causes failures or interferes with the task, and briefly explain why.
-
-Keep one [GPU session](tests/README.md#gpu-sessions) for the whole test or benchmark batch.
-CTest and the campaign runners reserve it automatically. For standalone experiments, older
-builds and custom drivers, wrap the outer command with `py -3.11 -m tools.gpu_session --`
-on Windows or `python3.11 -m tools.gpu_session --` on Linux. Wait for its GPU children before
-returning. Leave CPU-only commands outside the reservation.
-
-Use a Python 3.11 interpreter explicitly (on Windows `py -3.11`, on Linux `python3.11` or the
-maintainer environment's interpreter); the default `python`/`python3` may be a different version.
-Use it only after selecting that environment or checking its version. Normal resources are the
-build trees (`build-windows/` from `build_native.bat`, `build/` from the CMake presets), `out/`
-for converted artifacts and their `.conversion.json` reports, and `profiles/ncu/`,
-`profiles/nsys/`, `profiles/bench/`; the toolchain is CUDA 13.
-Select model artifacts by explicit path, never glob order, modification time, or unqualified
-“latest”. Source checkpoints and large artifacts are prerequisites; download or regenerate them
-only when that work is in scope. Install or upgrade dependencies only when the task needs it.
-
-Create commits only when requested. Use Conventional Commit subjects with concise lowercase types
-such as `feat`, `fix`, `perf`, `bench`, `test`, `build`, `refactor`, `docs`, or `chore`.
+- Cover everything that was asked: what is done, what is not, and what was not checked. Never call something unchanged
+  if it was not measured.
+- Put bad news in the reply itself: regressions, costs, failures fixed on the way, rejected approaches and open problems. An
+  attached report does not replace this.
+- For a comparison, give the baseline, workload, conditions, spread and worst case. Say whether it is a new capability, the
+  replacement of a slow fallback, or a gain on an optimised path. Do not let the best case or an average stand for the whole.
+- Hold gains and regressions to the same standard. Do not call a slowdown noise without evidence.
+- When the work meets its completion conditions, stop and report. Name remaining doubts without turning them into new work.

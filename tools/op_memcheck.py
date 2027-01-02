@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """NVIDIA's memcheck over the GPU operator tests: every kernel access outside its allocation, of a build tree as it is.
 
-    py -3.11 tools/op_memcheck.py BUILD [--config Release] [--match REGEX] [--skip REGEX] [--out DIR] [--list]
+    python3.11 tools/op_memcheck.py BUILD [--config Release] [--match REGEX] [--skip REGEX] [--out DIR] [--list]
 
 Runs each CTest entry labelled `gpu` and not `real` under `compute-sanitizer --tool memcheck`, one after the other, and writes each
 report to DIR (default: BUILD/op_memcheck) as NAME.txt, the program's own output beside it as NAME.log. An entry passes when its program

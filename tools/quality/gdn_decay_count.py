@@ -8,7 +8,7 @@ Attention layer straight from a Hugging Face checkpoint (the safetensors headers
 bytes of each tensor, by HTTP range, no shard downloaded) and counts, per layer and overall, the heads
 with 1 - decay below 2^-12 at a = 0 and at a = +-2 (about the projection's spread).
 
-  py -3.11 -I tools/quality/gdn_decay_count.py [--repo Qwen/Qwen3.8-27B] [--revision main]
+  python3.11 -I tools/quality/gdn_decay_count.py [--repo Qwen/Qwen3.8-27B] [--revision main]
 """
 
 from __future__ import annotations

@@ -12,7 +12,7 @@ added token nothing, and the end-of-turn token ends the input. Infernix turns a 
 JSON, an undeclared tool) into the turn's text: such a case's expectation is the parser's message for the same stream
 with that block's opener replaced by <|content_text|>.
 
-  py -3.11 generate_output_golden.py <checkpoint dir | tokenizer resources dir> <golden.json>
+  python3.11 generate_output_golden.py <checkpoint dir | tokenizer resources dir> <golden.json>
 """
 
 from __future__ import annotations

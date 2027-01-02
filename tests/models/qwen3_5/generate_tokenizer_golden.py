@@ -7,7 +7,7 @@ off, as the Engine's frontend does for chat text), and writes
   <resources>/  the three resource files, which the C++ test (test_tokenizer_golden_real.cpp) loads
 The corpus is the shared deterministic one (tests/text/tokenizer_corpus.py).
 
-  py -3.11 generate_tokenizer_golden.py <artifact> <golden.json> <resources dir>
+  python3.11 generate_tokenizer_golden.py <artifact> <golden.json> <resources dir>
 """
 
 from __future__ import annotations

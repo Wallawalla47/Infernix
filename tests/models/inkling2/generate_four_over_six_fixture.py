@@ -10,7 +10,7 @@ of canonical_math.h in torch binary32 arithmetic (each operation rounded as vLLM
 Rows: Gaussian activations at several magnitudes, heavy tails, rows with zero blocks, an all-zero row, single
 outliers, values on E2M1 rounding boundaries, subnormal-scale blocks, and BF16 extremes.
 
-  py -3.11 generate_four_over_six_fixture.py <out.json>
+  python3.11 generate_four_over_six_fixture.py <out.json>
 """
 
 from __future__ import annotations

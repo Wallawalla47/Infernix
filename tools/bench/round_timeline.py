@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Where a decode round's time goes: an Nsight Systems trace read by CUDA graph, by layer and by kernel, for every model alike.
 
-    py -3.11 tools/bench/round_timeline.py TRACE.sqlite [--against OTHER.sqlite] [--graphs N] [--kernels N] [--min-launches N]
+    python3.11 tools/bench/round_timeline.py TRACE.sqlite [--against OTHER.sqlite] [--graphs N] [--kernels N] [--min-launches N]
 
 A trace with one entry a graph node is needed (it adds a few percent to a round, evenly):
 

@@ -1,4 +1,5 @@
 {
+  "description": "Formats the C++/CUDA lines an edit adds. commandWindows starts the hook through a Git alias, which runs from the repository root in cmd and PowerShell alike.",
   "hooks": {
     "PostToolUse": [
       {
@@ -7,8 +8,9 @@
           {
             "type": "command",
             "command": "python3 \"$(git rev-parse --show-toplevel)/.codex/hooks/clang_format.py\"",
+            "commandWindows": "git -c \"alias.codex-format=!python3 .codex/hooks/clang_format.py\" codex-format",
             "timeout": 30,
-            "statusMessage": "Formatting C++/CUDA files"
+            "statusMessage": "Formatting changed C++/CUDA lines"
           }
         ]
       }

@@ -5,7 +5,7 @@ the same file with one identifier renamed, so the continuation copies the file a
 the source where the renamed identifier occurs: n-gram copy proposals run long, then break and
 rematch, as in an agent's rewrite of a file it has just read. Raw text, no chat template.
 
-Usage: py -3.11 bench/decode_quality/copy_prompts.py <repo> <commit> <out.txt> [count] [min_chars]
+Usage: python3.11 bench/decode_quality/copy_prompts.py <repo> <commit> <out.txt> [count] [min_chars]
        [max_chars]
 
 The files are the commit's own C++, CUDA and Python sources (apps, bench, src, tests, tools) of

@@ -13,7 +13,7 @@ newlines, and whitespace before punctuation and words. With --sweep the corpus i
 excepted) in blocks of 64, each block joined bare, by spaces, by letters of both cases, by digits and by apostrophes:
 a qualification run, too large to commit.
 
-  py -3.11 generate_tokenizer_golden.py [--sweep] <checkpoint dir | artifact> <golden.json> <resources dir>
+  python3.11 generate_tokenizer_golden.py [--sweep] <checkpoint dir | artifact> <golden.json> <resources dir>
 """
 
 from __future__ import annotations

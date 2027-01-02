@@ -11,7 +11,7 @@ tokenizer.
 `prepare_corpus.py` and `extend_corpus.py` need `tokenizers`, `prepare_corpus.py` also NumPy and `pyarrow`.
 
 ```powershell
-py -3.11 tools/freq_corpus/prepare_corpus.py --raw RAW_DIR --tokenizer tokenizer.json --out CORPUS_DIR --train-tokens 12000000
+python3.11 tools/freq_corpus/prepare_corpus.py --raw RAW_DIR --tokenizer tokenizer.json --out CORPUS_DIR --train-tokens 12000000
 ```
 
 `RAW_DIR` holds the parquet shards in one folder per dataset (`allenai__WildChat-1M`, `CohereLabs__aya_dataset`,
@@ -51,7 +51,7 @@ Bind the counts to the vocabulary they were measured under. `python -m tools.con
 whose manifest records no `vocabulary_fingerprint`, or one that differs from the artifact's final tokenizer:
 
 ```powershell
-py -3.11 -m tools.freq_corpus.bind_ranking --manifest OUT/ranking.train.manifest.json --artifact MODEL.infernix
+python3.11 -m tools.freq_corpus.bind_ranking --manifest OUT/ranking.train.manifest.json --artifact MODEL.infernix
 ```
 
 `MODEL.infernix` is the artifact the ranking was measured with: the manifest records it (`measured_from`), another file is
@@ -78,7 +78,7 @@ Python 3.11 environment with NumPy and `mistral-common`. It records the
 fingerprint of its `tekken.json` in the manifests, so no binding follows.
 
 ```powershell
-py -3.11 -m tools.freq_corpus.tekken_counts --corpus CORPUS_DIR --tokenizer tekken.json --out OUT
+python3.11 -m tools.freq_corpus.tekken_counts --corpus CORPUS_DIR --tokenizer tekken.json --out OUT
 ```
 
 Each assistant message is encoded independently without BOS, EOS or chat
@@ -90,7 +90,7 @@ all special token IDs even if they have zero observations.
 ## 3. Build the rank order
 
 ```powershell
-py -3.11 tools/freq_corpus/build_rank.py --train OUT/ranking.train.counts.i64 --heldout OUT/ranking.heldout.counts.i64 --groundtruth CORPUS_DIR/groundtruth.counts.i64 --tokenizer tokenizer.json --out OUT
+python3.11 tools/freq_corpus/build_rank.py --train OUT/ranking.train.counts.i64 --heldout OUT/ranking.heldout.counts.i64 --groundtruth CORPUS_DIR/groundtruth.counts.i64 --tokenizer tokenizer.json --out OUT
 ```
 
 Each stratum's counts become frequencies, mixed with more weight on English and code (English 50 %, Chinese 20 %, code
