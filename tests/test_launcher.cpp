@@ -945,14 +945,18 @@ void test_library() {
             check(ngram_rank(q8_model, *iq4) == 3 && ngram_rank(q8_model, *p12) == 5 && ngram_rank(q8_model, *bf16) == 6,
                   "a Q8_0 artifact takes the other formats of its width");
         }
-        // BF16 P12 is a run-time volume only: an artifact naming it as its own table is not recognised.
+        // A converted Flash-Next artifact can bind a packed BF16 table as its own.
         Json p12_directory = flash_next_directory();
         p12_directory["components"]["text"]["config"]["ngram_table"] = {
             {"format", "bf16_p12"}, {"rows", 320001536}, {"row_bytes", 256}, {"volume_id", "07070707070707070707070707070707"}};
         const ParsedEntry p12_parsed = parse_artifact_directory(entry, id, p12_directory, 4096);
-        check(p12_parsed.model && p12_parsed.model->ngram_table && p12_parsed.model->ngram_table->format == "unknown" &&
-                  !ngram_rank(*p12_parsed.model, *p12),
-              "no artifact binds a BF16 P12 table");
+        check(p12_parsed.model && p12_parsed.model->ngram_table && p12_parsed.model->ngram_table->format == "bf16_p12" &&
+                  ngram_rank(*p12_parsed.model, *p12) == 0 && ngram_rank(*p12_parsed.model, *bf16) == 6,
+              "a P12 artifact prefers its own volume and accepts matching 160-wide BF16 rows");
+        p12_directory["components"]["text"]["config"]["ngram_table"]["row_bytes"] = 255;
+        const auto malformed = parse_artifact_directory(entry, id, p12_directory, 4096);
+        check(!malformed.model || !ngram_rank(*malformed.model, *p12),
+              "a P12 artifact with incomplete byte pairs cannot match a volume by id alone");
     }
 
     LibraryScan scan;
