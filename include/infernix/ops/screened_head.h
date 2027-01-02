@@ -29,7 +29,7 @@ struct ScreenedHeadPolicy {
     std::int32_t rescored  = 64; // a multiple of 32 in [32, 256]
 };
 
-// Columns the screened heads (screened_head_top, screened_head_logits) serve in one call (1..16).
+// Columns the screened heads (screened_head_top, screened_head_rows) serve in one call (1..16).
 inline constexpr std::int32_t kScreenedHeadMaxColumns = 16;
 // The head widths built for Nano, Flash-Next, Inkling 2 Mini and Qwen4-35B-A3B.
 [[nodiscard]] constexpr bool screened_head_width(std::int32_t hidden) noexcept {
@@ -42,14 +42,12 @@ inline constexpr std::int32_t kScreenedGemvHidden = 2304;
 inline constexpr std::int32_t kScreenedHeadMaxRanks = 32;
 
 /**
- * Caller-owned transient capacity of screened_head_top and screened_head_logits for every column
- * count in [1, max_columns] and every head of at most `head_rows` rows, under `policy`. Invalid
- * intervals or policies throw. `packed_hidden` is the width K of a bf16_p12 head given to
- * screened_head_logits (its listed rows are unpacked here), 0 for every other head and at kScreenedGemvHidden.
+ * Caller-owned transient capacity of screened_head_top, screened_head_candidates and screened_head_rows for every
+ * column count in [1, max_columns] and every head of at most `head_rows` rows, under `policy`. Invalid
+ * intervals or policies throw.
  */
 [[nodiscard]] std::size_t screened_head_workspace_bytes(std::int32_t head_rows, std::int32_t max_columns,
-                                                        const ScreenedHeadPolicy& policy = {},
-                                                        std::int32_t packed_hidden = 0);
+                                                        const ScreenedHeadPolicy& policy = {});
 
 /**
  * Op: Screened head top rows
@@ -128,87 +126,20 @@ void screened_head_candidates(const Tensor& x, const Weight& head, const Weight&
                               WorkspaceArena& workspace, cudaStream_t stream);
 
 /**
- * What a device word makes of a screened_head_logits call each time it runs, so one captured graph serves rounds that take an
- * argmax and rounds that draw from the best rows. word (I32 [1]) = 0: the call as described above, under its own policy.
- * word != 0: logits[r,t] = e[r,t] for r in P_t and -infinity otherwise, with P_t selected under `policy` here and at least
- * `ranks` rows (of the screen's listed ones). A draw that reads a column's best n rows alone is then the exact head's wherever
- * those n rows lie in P_t. policy.rescored is at least the call's; the workspace is screened_head_workspace_bytes' for it.
- */
-struct ScreenedHeadDraw {
-    Tensor word;
-    ScreenedHeadPolicy policy;
-    std::int32_t ranks = 1;
-};
-
-/**
- * The rows that exist for each column of a screened_head_logits call: bit r % 32 of word r / 32 of masks[., slots[t]] (I32 [W, n],
- * 32 W >= valid_rows), or every row where slots[t] (I32 [T]) is negative. P_t is chosen among the column's rows, its margin counts
- * from the best of them, and the logits of all others are -infinity. Read each time the call runs, as ScreenedHeadDraw::word.
- */
-struct ScreenedHeadRows {
-    Tensor masks;
-    Tensor slots;
-};
-
-/**
- * Op: Screened head logits
+ * Op: Screened head rows
  *
- * Math / indexing:
- *   With e, s and P_t as for screened_head_top (P_t chosen among the rows r < valid_rows, ranks 1):
- *     logits[r,t] = e[r,t] for r in P_t, s[r,t] otherwise.
- *   With `terms` (FP32 [R, T], an adapter's addend to every logit), s and P_t are those of fl32(s[r,t] + terms[r,t]), and e[r,t] is fl32(e[r,t] + terms[r,t]).
+ * Per column t, the rows P_t that may hold the exact head's best, and their exact logits. With s and P_t as for
+ * screened_head_top (P_t chosen among the rows r < valid_rows), but P_t with at least `ranks` rows (the screen's
+ * largest listed scores, at most policy.rescored).
  *
  * Logical shapes:
- *   x BF16 [K, T] with screened_head_width(K) and T in [1, 16]; head [R, K] and screen [R, K] with R a positive
- *   multiple of 16; logits FP32 [R, T]; 1 <= valid_rows <= R.
+ *   x BF16 [K, T] with screened_head_width(K) and T in [1, 16]; head and screen [R, K] with R a positive multiple
+ *   of 16; 1 <= valid_rows <= R; rows I32 [cap, T], logits FP32 [cap, T] and counts I32 [T] with
+ *   cap = policy.rescored; 1 <= ranks <= cap.
  *
  * Supported domain:
- *   head: BF16 rows (`bf16_head`, row-major [R, K]: a BF16 tensor [K, R]) with `head` empty, or a
- *   row-split q8_g32_fp16 or bf16_p12 `head` with `bf16_head` empty. screen: row-split q2_g64_fp16 of the same
- *   rows.
- *
- * Numeric:
- *   For r in P_t, logits[r,t] carries exactly projection_fp32's bits for that row and column (its
- *   route for a T-column call; for a bf16_p12 head, its unpacked BF16 rows' route; at kScreenedGemvHidden ops::linear's, and there
- *   head and logits may have up to fifteen rows fewer than the screen). The argmax over r < valid_rows of bf16(logits[., t]) equals the
- *   exact head's whenever its row lies in P_t and no screen score outside P_t exceeds it.
- *
- * Effects:
- *   Writes every element of logits; preserves every input.
- *
- * Workspace:
- *   screened_head_workspace_bytes(R, T, policy), with packed_hidden = K for a bf16_p12 head.
- *
- * Execution:
- *   A fixed launch sequence for each T: capturable in a CUDA Graph and replayable.
- */
-void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
-                          std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
-                          WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr,
-                          const Tensor* terms = nullptr, const ScreenedHeadRows* rows = nullptr); // terms or rows, not both
-
-/**
- * screened_head_logits without its estimates, for a draw over a filtered support: logits[r,t] = e[r,t] for r in P_t,
- * -infinity otherwise, and counts[t] = |P_t| (I32 [T]). counts[t] < policy.rescored says that every listed row
- * within the margin is in P_t. At policy.rescored the support may be cut, and the caller computes the whole head.
- * P_t holds at least `ranks` rows (1 to policy.rescored) where the screen lists as many: a draw that reads a column's best n
- * rows alone asks for n or more.
- * With `allowed` (I32 [W, T], 32 W >= R, bit r % 32 of word r / 32 of column t; K = 3,072 alone) only the rows
- * whose bit is set exist: P_t is chosen among them, its margin counts from the best of them, and counts[t] = 0 where none is set.
- * The other operands, the workspace and the execution are screened_head_logits'.
- */
-void screened_head_support(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
-                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, Tensor& counts,
-                           WorkspaceArena& workspace, cudaStream_t stream, std::int32_t ranks = 1, const Tensor* allowed = nullptr);
-
-/**
- * screened_head_logits' rescored rows alone, without the logits of the others: per column t, the rows
- * P_t as screened_head_logits chooses them but with at least `ranks` of them (the screen's largest
- * listed scores, at most policy.rescored), and their exact logits.
- *
- * Logical shapes:
- *   x, head and screen as for screened_head_logits; rows I32 [cap, T], logits FP32 [cap, T] and
- *   counts I32 [T] with cap = policy.rescored; 1 <= ranks <= cap.
+ *   head: BF16 rows (`bf16_head`, row-major [R, K]: a BF16 tensor [K, R]) with `head` empty, or a row-split
+ *   q8_g32_fp16 `head` with `bf16_head` empty. screen: row-split q2_g64_fp16 of the same rows.
  *
  * Math / indexing:
  *   counts[t] = |P_t|; rows[i, t] for i < counts[t] lists P_t (in list order) and logits[i, t] is its
@@ -276,7 +207,7 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
 // (Domain, at every width: head [R, K] and screen [R, K] with K = 6,656, 5,120, 3,072, 2,560, 2,304 or 2,048 (screened_head_fit_width);
 // also contiguous BF16 rows, whose values are the weights themselves;
 // an NVFP4 head's K a multiple of 64, or an nvfp4_mul nvfp4_rg16_v1 head, its coefficient the matrix's multiplier. A 3,072-, 2,560- or 2,048-wide screen is the one screened_head_top and
-// screened_head_logits read: a load-time fit of a head the artifact stores no screen/output_head for.)
+// screened_head_rows read: a load-time fit of a head the artifact stores no screen/output_head for.)
 
 /**
  * Caller-owned transient capacity of screened_head_topk for every column count in [1, max_columns]

@@ -217,9 +217,8 @@ public:
     // Bytes that may be lent now as one run: the largest of the pools' runs (backed, not lent,
     // above the quarter each pool always keeps).
     [[nodiscard]] std::uint64_t lendable_bytes() const noexcept;
-    // The pitch of the pool a lease comes from (the one with the most lendable bytes), and its layers.
+    // The pitch of the pool a lease comes from (the one with the most lendable bytes).
     [[nodiscard]] std::uint64_t lend_pitch() const noexcept;
-    [[nodiscard]] std::uint32_t lend_layers() const noexcept;
     // What serving never gives up aside, the most bytes any one pool lends with no lease out (independent of the leases
     // now out, which change the pool lendable_bytes ranks first).
     [[nodiscard]] std::uint64_t lend_capacity_bytes() const noexcept;

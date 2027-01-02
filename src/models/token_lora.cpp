@@ -126,9 +126,8 @@ std::size_t token_lora_workspace_bytes(std::int32_t rank, std::int32_t columns) 
     return rank == 0 ? 0 : (static_cast<std::size_t>(rank) * static_cast<std::size_t>(columns) * 2 + 255) / 256 * 256 + 256;
 }
 
-namespace {
-
-void head_term(const HeadLora& head, const Tensor& x, Tensor& logits, WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraLaneMask& lanes, bool alone) {
+void add_head_lora(const HeadLora& head, const Tensor& x, Tensor& logits, WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraLaneMask& lanes) {
+    if (!head.present()) { return; }
     const bool fp32         = logits.dtype == DType::FP32;
     const std::int64_t size = fp32 ? 4 : 2;
     if ((!fp32 && logits.dtype != DType::BF16) || logits.ne[0] < head.rows || logits.ne[1] != x.ne[1]) { throw std::logic_error("the output head's LoRA term: logits of another shape"); }
@@ -138,23 +137,11 @@ void head_term(const HeadLora& head, const Tensor& x, Tensor& logits, WorkspaceA
     own.lanes                 = lanes;
     ops::lora_shrink(x, own, u, stream);
     ops::LoraTermArgs args{};
-    args.columns = x.ne[1], args.rank = head.rank, args.fp32_out = fp32, args.alone = alone;
+    args.columns = x.ne[1], args.rank = head.rank, args.fp32_out = fp32;
     args.targets[0] = {.b = head.b, .u = static_cast<const std::uint16_t*>(u.data), .y = logits.data, .rows = head.rows, .y_stride = static_cast<std::int32_t>(logits.nb[1] / size),
                        .scale = head.scale, .u_stride = head.rank};
     args.count = 1;
     ops::lora_term_add(args, stream);
-}
-
-} // namespace
-
-void add_head_lora(const HeadLora& head, const Tensor& x, Tensor& logits, WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraLaneMask& lanes) {
-    if (head.present()) { head_term(head, x, logits, workspace, stream, lanes, false); }
-}
-
-void head_lora_terms(const HeadLora& head, const Tensor& x, Tensor& terms, WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraLaneMask& lanes) {
-    if (!head.present() || terms.dtype != DType::FP32) { throw std::logic_error("the output head's LoRA terms: an adapted head and an FP32 plane are needed"); }
-    if (terms.ne[0] > head.rows) { CUDA_CHECK(cudaMemsetAsync(terms.data, 0, terms.bytes(), stream)); }
-    head_term(head, x, terms, workspace, stream, lanes, true); // a column `lanes` leaves out has a zero U
 }
 
 void add_embedding_lora(const EmbeddingLora& e, const Tensor& ids, Tensor& rows, WorkspaceArena& workspace, cudaStream_t stream) {

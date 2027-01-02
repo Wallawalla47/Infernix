@@ -145,23 +145,6 @@ __device__ __forceinline__ uint2 kv_cache_vq2_decode_word(std::uint32_t code,
     return make_uint2(__vsub4(magnitude.x ^ lo, lo), __vsub4(magnitude.y ^ hi, hi));
 }
 
-// Expands staged code rows (64 bytes per key, row-major in shared memory) of `keys` keys into an
-// INT8 tile. `destination(key, word)` returns the 8-byte-aligned shared address of the word's
-// eight coordinates. Threads stride over (key, word) pairs.
-template <typename Destination>
-__device__ __forceinline__ void kv_cache_vq2_decode_tile(const std::uint8_t* staged, int keys,
-                                                         const std::int8_t* codebook,
-                                                         Destination destination, int thread,
-                                                         int threads) {
-    const auto* codes = reinterpret_cast<const std::uint16_t*>(staged);
-    for (int item = thread; item < keys * kKVCacheVq2Words; item += threads) {
-        const int key  = item / kKVCacheVq2Words;
-        const int word = item - key * kKVCacheVq2Words;
-        *reinterpret_cast<uint2*>(destination(key, word)) =
-            kv_cache_vq2_decode_word(codes[item], codebook);
-    }
-}
-
 // Distance (up to the word's constant |A|^2) of the word with scaled magnitudes A (16 * |y| /
 // sigma) to pattern p with that pair's parity `odd` (odd(p) of the contract): `pattern` its FP32 magnitudes, `norm`
 // the exact |P[p]|^2. The same expression and order are used by every encoder.

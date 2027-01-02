@@ -69,8 +69,6 @@ struct Q8PairPlan {
     Q8PairScheduleId schedule;
 };
 
-const char* q8_pair_schedule_name(Q8PairScheduleId schedule);
-
 Q8PairProblem q8_pair_problem(const Tensor& x, const Weight& first_weight,
                               const Tensor& first_out) noexcept;
 bool q8_pair_admits(const Q8PairProblem& problem) noexcept;

@@ -41,8 +41,6 @@ struct Q8GdnInputConvPlan {
     Q8GdnInputConvScheduleId schedule;
 };
 
-const char* q8_gdn_input_schedule_name(Q8GdnInputScheduleId schedule) noexcept;
-const char* q8_gdn_input_conv_schedule_name(Q8GdnInputConvScheduleId schedule) noexcept;
 bool q8_gdn_input_admits(const Q8GdnInputProblem& problem) noexcept;
 Q8GdnInputPlan q8_gdn_input_resolve_plan(const Q8GdnInputProblem& problem,
                                           bool column_invariant = false);

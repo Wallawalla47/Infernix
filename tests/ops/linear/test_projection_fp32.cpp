@@ -496,8 +496,7 @@ INFERNIX_OP_TEST(projection_fp32) {
         bf16_tall_case(40000, 2560, 47);  // the tall mapping (a vocabulary head's width)
         quantized_case(infernix::QType::Q8_G32_FP16, 1000, 2560, 17, false);
         quantized_case(infernix::QType::Q8_G32_FP16, 248320, 2560, 19, true); // the 8-bit lm_head, sampled rows
-        // Qwen4-35B-A3B's 8-bit head (K 2,048): with INFERNIX_TMP_HEAD_MMA=1 its 1-16 column calls take the tensor-core
-        // route (the test runs once with and once without it); a partial last 16-row tile too.
+        // Qwen4-35B-A3B's 8-bit head (K 2,048), a partial last 16-row tile too.
         quantized_case(infernix::QType::Q8_G32_FP16, 248320, 2048, 21, true);
         quantized_case(infernix::QType::Q8_G32_FP16, 40007, 2048, 25, false);
         quantized_case(infernix::QType::Q4_G64_FP16, 1000, 2560, 23, false);

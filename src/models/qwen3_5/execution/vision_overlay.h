@@ -51,19 +51,4 @@ encode_items_overlay(DeviceContext& device, const Parameters& parameters,
                      std::size_t first_item, VisionOverlayWindowStats* stats,
                      VisionWindowSource* window = nullptr, runtime::CancellationFlagView cancellation = {});
 
-class VisionPrefillSession;
-
-// Encode, in one overlay window, the prepared items a prefill consumes past its `reused` prompt
-// tokens and install them on `session`. Items wholly inside the reused prefix are not encoded:
-// their embeddings already live in the reused context. Item indices are absolute prepared-item
-// indices, which start at the plan's prepared_item_begin for a prompt extending a prefix.
-//
-// `cancellation` is observed before the window is taken and between items (the finite boundaries of the batch: an item's
-// stages are queued whole): once requested, the items already encoded are finished like a normal end of the batch,
-// the window is given back and runtime::BindingCancelled is thrown (RX-1077).
-void encode_overlay_suffix(DeviceContext& device, const Parameters& parameters,
-                           const qwen3_5::PreparedPromptData& prompt,
-                           const detail::VisionPrefillPlan& plan, std::uint32_t reused,
-                           VisionPrefillSession& session);
-
 } // namespace infernix::models::qwen3_5::execution

@@ -22,11 +22,4 @@ inline constexpr int kQ8MmaMinRows = 32768;
 void projection_q8_mma(const __nv_bfloat16* x, int k, int padded_k, int columns, int rows, const std::int8_t* codes,
                        const __half* scales, float* out, cudaStream_t stream);
 
-// Rescores the per-column listed rows (entries [columns][cap], counts [columns]) of a [vocab_rows, k]
-// q8_g32_fp16 weight in projection_q8_mma's exact arithmetic and writes out[column * vocab_rows + row].
-// Launched as a programmatic dependent of the selection.
-void projection_q8_mma_listed(const __nv_bfloat16* x, int k, int padded_k, int columns, int vocab_rows,
-                              const std::int8_t* codes, const __half* scales, const std::int32_t* entries,
-                              const std::int32_t* counts, std::int32_t cap, float* out, cudaStream_t stream);
-
 } // namespace infernix::ops::detail

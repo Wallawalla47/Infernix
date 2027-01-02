@@ -65,7 +65,6 @@ struct Geometry {
     // GPU chunks: each chunk_units() units.
     [[nodiscard]] INFERNIX_CSF_HD constexpr int chunk_units() const { return gate_up_blocks; }
     [[nodiscard]] INFERNIX_CSF_HD constexpr int down_per_chunk() const { return gate_up_blocks / down_blocks; }
-    [[nodiscard]] INFERNIX_CSF_HD constexpr int gate_up_chunks() const { return gate_up_rgs; }
     [[nodiscard]] INFERNIX_CSF_HD constexpr int chunks() const { return gate_up_rgs + down_rgs / down_per_chunk(); }
     [[nodiscard]] INFERNIX_CSF_HD constexpr int chunk_first_rg(int c) const {
         return c < gate_up_rgs ? c : gate_up_rgs + (c - gate_up_rgs) * down_per_chunk();

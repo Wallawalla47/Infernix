@@ -76,12 +76,7 @@ std::vector<std::string> tool_declaration_params(const GenerationRequest& req);
 // The sampler's candidates: the largest top_k the Engine takes, and what it cuts to on the models whose top_k 0 is
 // not the whole vocabulary.
 inline constexpr int kMaximumTopK = 20;
-
-// Whether a request's top_k is above the sampler's candidates, so it samples among kMaximumTopK. Clients set values
-// such as 40, 50 or 64 as a matter of course; they are narrowed rather than refused.
-[[nodiscard]] inline bool narrows_top_k(const SamplingParams& sampling) {
-    return sampling.top_k && *sampling.top_k > kMaximumTopK;
-}
+// Clients set values such as 40, 50 or 64 as a matter of course; they are narrowed to it rather than refused.
 
 // Build public request options (output budget, thinking, stop policy, sampler). The
 // sampler is resolved from the request's SamplingParams over the server defaults;

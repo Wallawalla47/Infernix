@@ -49,7 +49,6 @@ public:
     [[nodiscard]] DeviceSpan arena() const noexcept;
     [[nodiscard]] std::size_t chunk_bytes() const noexcept { return kChunkBytes; }
     [[nodiscard]] std::size_t evictable_tail_bytes() const noexcept;
-    [[nodiscard]] std::size_t overlay_capacity() const noexcept;
 
     // Capture the pinned mirror of the evictable tail after the weights upload
     // completed. Must be called exactly once before the first evict().

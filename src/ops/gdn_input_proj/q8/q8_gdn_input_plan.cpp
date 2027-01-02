@@ -42,32 +42,6 @@ bool supported_shape(const Q8GdnInputProblem& problem) noexcept {
 
 } // namespace
 
-const char* q8_gdn_input_schedule_name(Q8GdnInputScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Q8GdnInputScheduleId::DecodeR8Direct:
-        return "gdn_input_proj.q8.decode.r8.direct.k2048.split2";
-    case Q8GdnInputScheduleId::SplitKMmaDirect:
-        return "gdn_input_proj.q8.mma.splitk.direct.k2048";
-    case Q8GdnInputScheduleId::WideC128:
-        return "gdn_input_proj.q8.wide.c128";
-    case Q8GdnInputScheduleId::ColumnInvariant:
-        return "gdn_input_proj.q8.mma.splitk.column_invariant";
-    }
-    return "gdn_input_proj.q8.unknown";
-}
-
-const char* q8_gdn_input_conv_schedule_name(Q8GdnInputConvScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Q8GdnInputConvScheduleId::DecodeFused:
-        return "gdn_input_proj_conv.q8.decode.fused";
-    case Q8GdnInputConvScheduleId::SplitKMmaFused:
-        return "gdn_input_proj_conv.q8.mma.splitk.fused";
-    case Q8GdnInputConvScheduleId::Materialized:
-        return "gdn_input_proj_conv.q8.materialized";
-    }
-    return "gdn_input_proj_conv_snapshot.q8.unknown";
-}
-
 bool q8_gdn_input_admits(const Q8GdnInputProblem& problem) noexcept {
     return supported_shape(problem) && problem.cols > 0;
 }

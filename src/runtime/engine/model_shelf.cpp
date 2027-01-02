@@ -330,15 +330,6 @@ void ModelShelf::release_locked() noexcept {
     if (restore) { (void)cudaSetDevice(caller); }
 }
 
-std::uint64_t ModelShelf::kept_device_bytes() const noexcept {
-    const std::lock_guard<std::mutex> lock(mutex_);
-    if (inkling2_) { return inkling2_->device_weight_bytes(); }
-    if (qwen3_5_) { return qwen3_5_->storage_stats().device_capacity_bytes + qwen3_5_->draft_artifact_device_bytes(); }
-    if (qwen4_) { return qwen4_->device_weight_bytes(); }
-    if (mistral5_) { return mistral5_->device_weight_bytes(); }
-    return 0;
-}
-
 std::uint64_t ModelShelf::kept_pinned_bytes() const noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
     const auto pinned = [](const artifact::MaterializationStats& stats, const artifact::MaterializationStats* draft) {

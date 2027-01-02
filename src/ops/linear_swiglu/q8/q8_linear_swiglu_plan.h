@@ -43,8 +43,6 @@ struct Q8LinearSwiGluPlan {
     Q8LinearSwiGluScheduleId schedule;
 };
 
-const char* q8_linear_swiglu_schedule_name(Q8LinearSwiGluScheduleId schedule) noexcept;
-bool q8_linear_swiglu_schedule_uses_mma(Q8LinearSwiGluScheduleId schedule) noexcept;
 bool q8_linear_swiglu_admits(const Q8LinearSwiGluProblem& problem) noexcept;
 Q8LinearSwiGluPlan q8_linear_swiglu_resolve_plan(const Q8LinearSwiGluProblem& problem);
 

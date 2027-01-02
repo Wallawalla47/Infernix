@@ -107,52 +107,6 @@ bool supported_shape(const Q8LinearSwiGluProblem& problem) noexcept {
 
 } // namespace
 
-const char* q8_linear_swiglu_schedule_name(Q8LinearSwiGluScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Q8LinearSwiGluScheduleId::DecodePairR16:
-        return "linear_swiglu.q8.decode.pair.r16";
-    case Q8LinearSwiGluScheduleId::SplitKMmaExactT:
-        return "linear_swiglu.q8.splitk.mma.pair.exact_t";
-    case Q8LinearSwiGluScheduleId::MmaR32C64:
-        return "linear_swiglu.q8.mma.pair.r16.c64";
-    case Q8LinearSwiGluScheduleId::MmaR32C80:
-        return "linear_swiglu.q8.mma.pair.r16.c80";
-    case Q8LinearSwiGluScheduleId::MmaR32C96:
-        return "linear_swiglu.q8.mma.pair.r16.c96";
-    case Q8LinearSwiGluScheduleId::MmaR32C128:
-        return "linear_swiglu.q8.mma.pair.r16.c128";
-    case Q8LinearSwiGluScheduleId::MmaR64C64:
-        return "linear_swiglu.q8.mma.pair.r32.c64";
-    case Q8LinearSwiGluScheduleId::MmaR64C96:
-        return "linear_swiglu.q8.mma.pair.r32.c96";
-    case Q8LinearSwiGluScheduleId::MmaR64C128:
-        return "linear_swiglu.q8.mma.pair.r32.c128";
-    case Q8LinearSwiGluScheduleId::MmaR128C64:
-        return "linear_swiglu.q8.mma.pair.r64.c64";
-    case Q8LinearSwiGluScheduleId::MmaR128C80:
-        return "linear_swiglu.q8.mma.pair.r64.c80";
-    case Q8LinearSwiGluScheduleId::DFlash2SmallT:
-        return "linear_swiglu.q8.dflash2.small_t";
-    case Q8LinearSwiGluScheduleId::DFlash2MmaR32C64K128:
-        return "linear_swiglu.q8.dflash2.mma.r32.c64.k128";
-    case Q8LinearSwiGluScheduleId::DFlash2MmaR64C64K128:
-        return "linear_swiglu.q8.dflash2.mma.r64.c64.k128";
-    case Q8LinearSwiGluScheduleId::DFlash2MmaR64C80K128:
-        return "linear_swiglu.q8.dflash2.mma.r64.c80.k128";
-    case Q8LinearSwiGluScheduleId::DFlash2MmaR64C96K128:
-        return "linear_swiglu.q8.dflash2.mma.r64.c96.k128";
-    case Q8LinearSwiGluScheduleId::DFlash2MmaR64C128:
-        return "linear_swiglu.q8.dflash2.mma.pair.r32.c128";
-    case Q8LinearSwiGluScheduleId::StreamPair:
-        return "linear_swiglu.q8.stream.pair";
-    }
-    return "linear_swiglu.q8.unknown";
-}
-
-bool q8_linear_swiglu_schedule_uses_mma(Q8LinearSwiGluScheduleId schedule) noexcept {
-    return schedule != Q8LinearSwiGluScheduleId::DecodePairR16 && schedule != Q8LinearSwiGluScheduleId::StreamPair;
-}
-
 bool q8_linear_swiglu_admits(const Q8LinearSwiGluProblem& problem) noexcept {
     return supported_shape(problem) && problem.cols > 0;
 }

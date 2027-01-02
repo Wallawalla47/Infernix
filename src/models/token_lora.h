@@ -91,8 +91,6 @@ private:
 [[nodiscard]] std::size_t token_lora_workspace_bytes(std::int32_t rank, std::int32_t columns);
 // logits (FP32 or BF16 [rows, T]) += the head's term of its input x (BF16 [width, T]); `lanes`: --dynamic-lora's columns.
 void add_head_lora(const HeadLora& head, const Tensor& x, Tensor& logits, WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraLaneMask& lanes = {});
-// terms (FP32 [rows or more, T]) = the head's term alone, zero past its rows: what a screened head adds to its scores (ops::screened_head_logits).
-void head_lora_terms(const HeadLora& head, const Tensor& x, Tensor& terms, WorkspaceArena& workspace, cudaStream_t stream, const ops::LoraLaneMask& lanes = {});
 // rows (BF16 [width, T], an embedding's output of `ids`, I32 [T] on the device) += the embedding's term.
 void add_embedding_lora(const EmbeddingLora& embedding, const Tensor& ids, Tensor& rows, WorkspaceArena& workspace, cudaStream_t stream);
 

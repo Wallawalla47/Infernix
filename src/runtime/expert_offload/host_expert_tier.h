@@ -431,8 +431,6 @@ public:
     // A ticket demand() returns when a round has demanded more records than it can track (wait
     // then reports ENOBUFS).
     static constexpr std::uint32_t kNoTicket = 0xFFFFFFFFU;
-    // Every key can be demanded once per round (a layer call reads each of its experts once).
-    [[nodiscard]] std::uint32_t ticket_capacity() const noexcept { return ticket_capacity_; }
     // Why the agent thread stopped (an error of the read queue itself, not a failed read); empty
     // while it runs. Its pending and later demands then fail at once instead of waiting, and the
     // caller treats the tier as failed.
@@ -752,6 +750,7 @@ private:
 
     // Tickets of the current round (stable addresses; reset at each boundary).
     std::unique_ptr<Ticket[]> tickets_;
+    // Every key can be demanded once per round (a layer call reads each of its experts once).
     std::uint32_t ticket_capacity_ = 0;
     std::atomic<std::uint32_t> ticket_count_{0};
 

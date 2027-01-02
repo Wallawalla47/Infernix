@@ -172,10 +172,6 @@ std::size_t EvictableWeightPool::evictable_tail_bytes() const noexcept {
     return impl_->arena_reserved - impl_->tail_begin;
 }
 
-std::size_t EvictableWeightPool::overlay_capacity() const noexcept {
-    return impl_->overlay_reserved;
-}
-
 void EvictableWeightPool::capture_tail_mirror(cudaStream_t stream) {
     Impl& impl = *impl_;
     if (impl.mirror != nullptr) {

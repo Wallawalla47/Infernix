@@ -39,8 +39,6 @@ struct Q4LinearSwiGluPlan {
     LinearRoutes routes = LinearRoutes::Exact;
 };
 
-const char* q4_linear_swiglu_schedule_name(Q4LinearSwiGluScheduleId schedule) noexcept;
-
 bool q4_linear_swiglu_admits(const Q4LinearSwiGluProblem& problem) noexcept;
 // Without LinearRoutes::Q4W4A8 (or below its column threshold) the exact route is selected, the
 // same schedule whatever other flags are set. `column_invariant` (LinearPolicy::A16ColumnInvariant)

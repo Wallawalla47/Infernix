@@ -199,11 +199,6 @@ const char* q8_linear_add_schedule_name(Q8LinearAddScheduleId schedule) noexcept
     return "linear_add.q8.unknown";
 }
 
-bool q8_linear_add_schedule_uses_mma(Q8LinearAddScheduleId schedule) noexcept {
-    return schedule != Q8LinearAddScheduleId::DecodeR16 &&
-           schedule != Q8LinearAddScheduleId::SimtR8C4;
-}
-
 bool q8_linear_add_admits(const Q8LinearAddProblem& problem) noexcept {
     const bool shape = (problem.rows == 2048 && (problem.k == 4096 || problem.k == 6144)) ||
                        (problem.rows == 5120 && (problem.k == 6144 || problem.k == 17408));

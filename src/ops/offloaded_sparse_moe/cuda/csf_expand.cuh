@@ -41,29 +41,6 @@ __device__ __forceinline__ void load_chunk_async(const std::uint8_t* src, std::u
     asm volatile("cp.async.commit_group;\n" ::: "memory");
 }
 
-// [src, src + bytes) into shared `dst` by the CTA (Threads threads) through registers: every thread's 16-byte loads
-// are issued before any store, so the whole chunk is in flight at once. For sources in mapped host memory (the stage
-// kernel's misses): cp.async from host memory ran the stage ~14x slower than these loads (2026-11-09). Streaming
-// loads; both 16-byte aligned, bytes a multiple of 16, at most kMaxChunkBytes.
-template <int Threads>
-__device__ __forceinline__ void load_chunk_registers(const std::uint8_t* src, std::uint32_t bytes, std::uint8_t* dst) {
-    constexpr int kPerThread = (kMaxChunkBytes / 16 + Threads - 1) / Threads;
-    const auto* s       = reinterpret_cast<const uint4*>(src);
-    auto* d             = reinterpret_cast<uint4*>(dst);
-    const int vectors   = static_cast<int>(bytes / 16);
-    uint4 v[kPerThread];
-#pragma unroll
-    for (int u = 0; u < kPerThread; ++u) {
-        const int i = static_cast<int>(threadIdx.x) + u * Threads;
-        if (i < vectors) { v[u] = __ldcs(s + i); }
-    }
-#pragma unroll
-    for (int u = 0; u < kPerThread; ++u) {
-        const int i = static_cast<int>(threadIdx.x) + u * Threads;
-        if (i < vectors) { d[i] = v[u]; }
-    }
-}
-
 // CTA-wide (Threads threads): expands chunk c of a record of geometry g into `record` (the expanded record's base).
 // `words` (shared or registers) holds the record's table entries table[r0 .. r0 + chunk_rgs(c)] of the chunk's
 // row groups (r0 = chunk_first_rg(c)); `src` holds the chunk's compressed bytes [words[0], words[chunk_rgs(c)]) of

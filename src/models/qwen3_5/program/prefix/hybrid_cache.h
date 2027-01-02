@@ -217,8 +217,6 @@ public:
 
     [[nodiscard]] bool restore_open() const noexcept { return restore_.open; }
 
-    [[nodiscard]] bool restore_pending() const noexcept { return restore_.submitted; }
-
     // Hands the submitted batch to the admission that staged it without waiting for the copies:
     // `consumer` waits for the prelude (activation's own Device work reads it), and the returned
     // ticket names the per-layer events the lane's first prefill pass waits on. The batch keeps

@@ -18,10 +18,6 @@ __device__ __forceinline__ std::uint16_t swiglu(std::uint16_t g, std::uint16_t u
     return canon::f32_to_bf16_rn(canon::mul_rn(canon::mul_rn(a, canon::softcap_c(up, up_cap)), gamma));
 }
 
-// The row scale of an NVFP4 product: (amax_row * amax_w) * rcp, rcp = rcp_rn(1536 * denominator).
-__device__ __forceinline__ float nvfp4_rcp(float denominator) {
-    return canon::div_rn(1.0F, canon::mul_rn(1536.0F, denominator));
-}
 __device__ __forceinline__ float nvfp4_row_scale(float amax_row, float amax_w, float rcp) {
     return canon::mul_rn(canon::mul_rn(amax_row, amax_w), rcp);
 }
@@ -50,16 +46,11 @@ __device__ __forceinline__ void load_lane_bias(const float* bias, int experts, i
     for (int j = 0; j < kSelectPerLane; ++j) { out[j] = lane + 32 * j < experts ? bias[lane + 32 * j] : 0.0F; }
 }
 
-// Whether (key a, expert ea) precedes (key b, expert eb) in the selection order: descending key, ties to the lower index.
-__device__ __forceinline__ bool selected_before(float a, int ea, float b, int eb) {
-    return a > b || (a == b && ea < eb);
-}
-
 // One column's selection by one warp from its FP32 logits [experts] (experts <= kSelectExperts): keys
 // selection_key(sigmoid_c(l_e), bias_e); the top kTopK by key (ties to the lower index) in slots of descending key;
 // gamma_j = (s_j / sum8(s)) * route_scale over the selected sigmoids s. Lane l holds experts l + 32 j (words of the keys and
 // sigmoids in registers, `bias` as load_lane_bias gives it); slot r is the first of the remaining experts in the selection order: the
-// largest word of the warp, then the lowest expert that has it, which is selected_before's order. routed_copy (may be null): the
+// largest word of the warp, then the lowest expert that has it (descending key, ties to the lower index). routed_copy (may be null): the
 // slots again, for a caller that reads them back in the same CTA.
 __device__ __forceinline__ void select_column(const float* logits, const float (&bias)[kSelectPerLane], int experts, float route_scale,
                                               int lane, std::int32_t* routed, float* gamma,

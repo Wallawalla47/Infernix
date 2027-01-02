@@ -203,14 +203,6 @@ HostKVArena::find_layout(const HostKVPageLayout& layout) const noexcept {
     return static_cast<std::uint32_t>(it - layouts_.begin());
 }
 
-const HostKVPageLayout* HostKVArena::layout_for(const KVPageGeometry& geometry) const noexcept {
-    const auto layout =
-        std::find_if(layouts_.begin(), layouts_.end(), [&](const HostKVPageLayout& candidate) {
-            return candidate.geometry == geometry;
-        });
-    return layout == layouts_.end() ? nullptr : &*layout;
-}
-
 bool HostKVArena::can_allocate(const HostKVPageLayout& layout, std::uint32_t pages) const noexcept {
     if (pages == 0 || free_descriptors_.empty() || !find_layout(layout) ||
         layout.page_stride > std::numeric_limits<std::size_t>::max() / pages) {

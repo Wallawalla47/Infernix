@@ -107,10 +107,6 @@ struct QsaConfig {
     std::uint32_t compress_ratio = 0; // tokens pooled into one index block
 
     [[nodiscard]] std::uint32_t block_budget() const noexcept { return budget / compress_ratio; }
-    // Tokens a query attends to at most: the selected blocks plus its incomplete tail block.
-    [[nodiscard]] std::uint32_t max_selected() const noexcept {
-        return budget + compress_ratio - 1;
-    }
 };
 
 // The n-gram table volume written beside the artifact (design §12.2): FP8 E4M3FN rows with one

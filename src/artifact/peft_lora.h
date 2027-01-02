@@ -109,10 +109,6 @@ public:
     [[nodiscard]] const std::string& base_model() const noexcept { return base_model_; }
     [[nodiscard]] const std::string& peft_version() const noexcept { return peft_version_; }
     [[nodiscard]] bool rslora() const noexcept { return rslora_; }
-    // The weights file's size and last-write time (seconds since the epoch), which name its contents for the saved
-    // prefix cache's fingerprint as the artifact's do.
-    [[nodiscard]] std::uint64_t weights_bytes() const noexcept;
-    [[nodiscard]] std::int64_t weights_mtime() const noexcept { return weights_mtime_; }
     // The sum of the A and B elements of the modules, the expert pairs and the embedding.
     [[nodiscard]] std::uint64_t parameter_count() const noexcept;
     // The stored element type of the factors ("F32", "BF16" or "F16"; one type for every factor).
@@ -138,7 +134,6 @@ private:
     double default_alpha_       = 8.0;
     std::string base_model_, peft_version_, dtype_;
     bool rslora_                = false;
-    std::int64_t weights_mtime_ = 0;
     std::shared_ptr<const PeftLoraAdapter> always_on_, gated_;
 };
 

@@ -50,32 +50,6 @@ bool supported_shape(const Q4Q5GdnInputProblem& problem) noexcept {
 
 } // namespace
 
-const char* q4_q5_gdn_input_schedule_name(Q4Q5GdnInputScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Q4Q5GdnInputScheduleId::IndependentDirectFixed:
-        return "gdn_input_proj.q4_q5.independent_direct_fixed";
-    case Q4Q5GdnInputScheduleId::GroupedMixedMmaR32C32S2:
-        return "gdn_input_proj.q4_q5.grouped_mixed.mma.r32.c32.s2";
-    case Q4Q5GdnInputScheduleId::GroupedMixedMmaR32C64S4:
-        return "gdn_input_proj.q4_q5.grouped_mixed.mma.r32.c64.s4";
-    case Q4Q5GdnInputScheduleId::GroupedMixedRingC128:
-        return "gdn_input_proj.q4_q5.grouped_mixed.ring.c128";
-    case Q4Q5GdnInputScheduleId::ColumnInvariant:
-        return "gdn_input_proj.q4_q5.sliced.column_invariant";
-    }
-    return "gdn_input_proj.q4_q5.unknown";
-}
-
-const char* q4_q5_gdn_input_conv_schedule_name(Q4Q5GdnInputConvScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Q4Q5GdnInputConvScheduleId::ProjectionEpilogueFused:
-        return "gdn_input_proj_conv.q4_q5.projection_epilogue_fused";
-    case Q4Q5GdnInputConvScheduleId::Materialized:
-        return "gdn_input_proj_conv.q4_q5.materialized";
-    }
-    return "gdn_input_proj_conv.q4_q5.unknown";
-}
-
 bool q4_q5_gdn_input_admits(const Q4Q5GdnInputProblem& problem) noexcept {
     return supported_shape(problem) && problem.cols >= 1;
 }

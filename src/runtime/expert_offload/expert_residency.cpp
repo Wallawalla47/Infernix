@@ -1419,10 +1419,6 @@ ExpertResidency::LendCapacity ExpertResidency::lend_capacity(std::uint32_t frame
     return best;
 }
 
-std::uint32_t ExpertResidency::lend_layers() const noexcept {
-    return pools_.empty() ? 0U : static_cast<std::uint32_t>(pools_[lend_pool()].layers.size());
-}
-
 std::uint32_t ExpertResidency::apply_moves(Pool& pool, cudaStream_t compute) {
     auto* table = static_cast<std::int32_t*>(table_host_.data());
     move_to_.clear();

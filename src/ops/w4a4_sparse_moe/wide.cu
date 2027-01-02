@@ -150,7 +150,7 @@ __global__ void __launch_bounds__(kGatherThreads)
 }
 
 // rcp of a row scale (amax_row * amax_w) * rcp: 1 / (Unit * denominator), the activations' codes being in units of amax / Unit
-// (1,536 = 6 x 256: four-over-six, detail::nvfp4_rcp; kTermsUnit: the two-term rows).
+// (1,536 = 6 x 256: four-over-six; kTermsUnit: the two-term rows).
 template <int Unit>
 __device__ __forceinline__ float row_rcp(float denominator) {
     return canon::div_rn(1.0F, canon::mul_rn(static_cast<float>(Unit), denominator));

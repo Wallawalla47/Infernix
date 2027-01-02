@@ -787,10 +787,6 @@ std::uint64_t LoadPlan::pinned_other_bytes() const {
 
 std::uint64_t LoadPlan::pinned_drafter_bytes() const { return impl_->mtp_expert_pinned; }
 
-bool LoadPlan::has_output_head_screen() const {
-    return impl_->weights.output_head_screen.valid() || impl_->fit_head_screen;
-}
-
 std::uint64_t LoadPlan::fitted_head_screen_bytes() const {
     if (!impl_->fit_head_screen) { return 0; }
     return ops::screened_head_screen_bytes(static_cast<std::int32_t>(impl_->config.text.vocab_size),

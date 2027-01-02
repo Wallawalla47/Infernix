@@ -26,12 +26,8 @@ struct CudaMediaScatter {
 [[nodiscard]] CudaMediaScatter make_cuda_media_scatter(const AssociatedMediaPrompt& prompt,
     std::span<const std::uint32_t> counts);
 
-// Caller uploads the trusted row table and passes disjoint BF16 [rows,6656] buffers.
-// Nonprojected text rows in embeddings are left unchanged.
-void cuda_scatter_vision_embeddings(const std::uint16_t* projection, const CudaMediaScatterRow* device_rows,
-    std::uint16_t* embeddings, std::uint32_t projected_rows, std::uint32_t prompt_rows, cudaStream_t stream);
-
-// Same-stream private prefill variant: absolute destination token positions are
+// Writes each row of `projection` (BF16 [projected_rows, 6656], disjoint from `embeddings`) to its token's row of the
+// chunk's [token_rows, 6656]; other rows are left unchanged. Same stream: absolute destination token positions are
 // uploaded after the token gather, and flat source rows are already chunk-sliced.
 void cuda_scatter_vision_prefill(const std::uint16_t* projection, const std::uint32_t* absolute_positions,
     std::uint16_t* embeddings, std::uint32_t projected_rows, std::uint32_t first_position,

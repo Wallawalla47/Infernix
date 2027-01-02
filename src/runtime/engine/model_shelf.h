@@ -206,8 +206,6 @@ public:
     void keep(ModelKey key, std::unique_ptr<models::mistral5::TextTrunk> model) noexcept;
     // Frees the kept Model (EngineHost::release; a start of another architecture), at the lease's end when one holds it.
     void release() noexcept;
-    // The kept Model's device weight bytes (0 when none).
-    [[nodiscard]] std::uint64_t kept_device_bytes() const noexcept;
     // The kept Model's page-locked host bytes (0 when none), which a release gives back (EngineHost::kept_bytes).
     [[nodiscard]] std::uint64_t kept_pinned_bytes() const noexcept;
 

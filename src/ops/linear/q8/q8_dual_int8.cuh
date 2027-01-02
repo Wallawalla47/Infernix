@@ -76,13 +76,6 @@ __device__ __forceinline__ void q8_dual_mma_s8s8(int& d0, int& d1, int& d2, int&
         : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c.x), "r"(c.y), "r"(c.z), "r"(c.w));
 }
-__device__ __forceinline__ void q8_dual_mma_s8u8(int& d0, int& d1, int& d2, int& d3, unsigned a0, unsigned a1,
-                                                 unsigned a2, unsigned a3, unsigned b0, unsigned b1, uint4 c) {
-    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.u8.s32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-        : "=r"(d0), "=r"(d1), "=r"(d2), "=r"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c.x), "r"(c.y), "r"(c.z), "r"(c.w));
-}
 
 // One 64-byte row of a stage's int8 tile in four 16-byte chunks, XOR-swizzled by row pair so the eight rows an
 // ldmatrix reads at one chunk column fall in distinct banks.

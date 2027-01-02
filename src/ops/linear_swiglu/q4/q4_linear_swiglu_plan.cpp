@@ -98,24 +98,6 @@ bool selects_w4a8(LinearRoutes routes, std::int32_t cols) noexcept {
 
 } // namespace
 
-const char* q4_linear_swiglu_schedule_name(Q4LinearSwiGluScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Q4LinearSwiGluScheduleId::GemvPair:
-        return "linear_swiglu.q4.gemv.paired_rows";
-    case Q4LinearSwiGluScheduleId::SmallTTiled:
-        return "linear_swiglu.q4.mma.small_t.tiled";
-    case Q4LinearSwiGluScheduleId::Materialized:
-        return "linear_swiglu.q4.materialized";
-    case Q4LinearSwiGluScheduleId::MmaRingR64C128:
-        return "linear_swiglu.q4.mma.ring.r64.c128";
-    case Q4LinearSwiGluScheduleId::W4A8:
-        return "linear_swiglu.q4.w4a8.mma_s8";
-    case Q4LinearSwiGluScheduleId::SmallTTiledColumnInvariant:
-        return "linear_swiglu.q4.mma.small_t.column_invariant";
-    }
-    return "linear_swiglu.q4.unknown";
-}
-
 bool q4_linear_swiglu_admits(const Q4LinearSwiGluProblem& problem) noexcept {
     return supported_shape(problem) && problem.cols >= 1;
 }

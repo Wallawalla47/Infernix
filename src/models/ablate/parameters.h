@@ -33,8 +33,6 @@ struct AblateParameters {
     [[nodiscard]] ops::DirectionCut cut(std::uint32_t visit, Lane lane) const noexcept {
         return visit < cuts.size() ? cuts[visit][static_cast<std::size_t>(lane)] : ops::DirectionCut{};
     }
-    // True when the sidecar cuts this visit's lane (the forward then forms the lane's output before the residual add).
-    [[nodiscard]] bool cuts_lane(std::uint32_t visit, Lane lane) const noexcept { return cut(visit, lane).active(); }
 };
 
 // Each visit's two alphas ([visit][Lane]) in `visits`' order; one visit a layer, in order, when `visits` is empty.

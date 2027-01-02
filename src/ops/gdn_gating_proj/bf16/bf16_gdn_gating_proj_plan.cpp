@@ -316,46 +316,6 @@ std::size_t route_capacity(const std::array<RouteSpec, N>& routes, const Bf16Gdn
 
 } // namespace
 
-const char* bf16_gdn_gating_schedule_name(Bf16GdnGatingScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Bf16GdnGatingScheduleId::GemvPairedRows:
-        return "gdn_gating_proj.bf16.gemv.paired_rows";
-    case Bf16GdnGatingScheduleId::SmallTSplit10:
-        return "gdn_gating_proj.bf16.small_t.split10";
-    case Bf16GdnGatingScheduleId::SimtWarpRowC4:
-        return "gdn_gating_proj.bf16.simt.warp_row.c4";
-    case Bf16GdnGatingScheduleId::SimtWarpRowC8:
-        return "gdn_gating_proj.bf16.simt.warp_row.c8";
-    case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
-        return "gdn_gating_proj.bf16.mma.cooperative_split32";
-    case Bf16GdnGatingScheduleId::MmaCooperativeSplit16:
-        return "gdn_gating_proj.bf16.mma.cooperative_split16";
-    case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
-        return "gdn_gating_proj.bf16.mma.cooperative_split8";
-    case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
-        return "gdn_gating_proj.bf16.mma.cooperative_split4";
-    case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
-        return "gdn_gating_proj.bf16.mma.cooperative_split2";
-    case Bf16GdnGatingScheduleId::MmaUnsplit:
-        return "gdn_gating_proj.bf16.mma.unsplit";
-    }
-    return "gdn_gating_proj.bf16.unknown";
-}
-
-const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Bf16GdnNormGatingScheduleId::FusedSimt27:
-        return "gdn_norm_gating_proj.bf16.fused_simt_27";
-    case Bf16GdnNormGatingScheduleId::FusedSimt122:
-        return "gdn_norm_gating_proj.bf16.fused_simt_122";
-    case Bf16GdnNormGatingScheduleId::Composed:
-        return "gdn_norm_gating_proj.bf16.composed";
-    case Bf16GdnNormGatingScheduleId::MmaCooperativeSplit32:
-        return "gdn_norm_gating_proj.bf16.mma.cooperative_split32";
-    }
-    return "gdn_norm_gating_proj.bf16.unknown";
-}
-
 bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept {
     if (problem.cols < 1) { return false; }
     return is_27(problem) || is_35(problem) || is_122(problem);
@@ -467,16 +427,6 @@ void bf16_gdn_gating_execute_plan(const Bf16GdnGatingPlan& plan, const Tensor& x
         resolved.workspace_bytes != plan.workspace_bytes) {
         throw std::invalid_argument("BF16 GDN gating: plan does not match the exact problem");
     }
-    execute_resolved(plan, problem, x, a_weight, b_weight, A_log, dt_bias, ws, g, beta, execution);
-}
-
-void bf16_gdn_gating_execute_candidate(Bf16GdnGatingScheduleId schedule, const Tensor& x,
-                                       const Weight& a_weight, const Weight& b_weight,
-                                       const Tensor& A_log, const Tensor& dt_bias,
-                                       WorkspaceArena& ws, Tensor& g, Tensor& beta,
-                                       DeviceExecutionView execution) {
-    const Bf16GdnGatingProblem problem{g.ne[0], x.ne[0], x.ne[1]};
-    const Bf16GdnGatingPlan plan = bf16_gdn_gating_resolve_candidate(schedule, problem);
     execute_resolved(plan, problem, x, a_weight, b_weight, A_log, dt_bias, ws, g, beta, execution);
 }
 

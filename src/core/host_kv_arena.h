@@ -160,8 +160,6 @@ public:
 
     [[nodiscard]] std::size_t free_bytes() const noexcept { return arena_->free_bytes(); }
 
-    [[nodiscard]] const HostKVPageLayout* layout_for(const KVPageGeometry& geometry) const noexcept;
-
     [[nodiscard]] bool can_allocate(const HostKVPageLayout& layout,
                                     std::uint32_t pages) const noexcept;
     [[nodiscard]] std::optional<HostKVAllocation> allocate(const HostKVPageLayout& layout,

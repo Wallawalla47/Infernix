@@ -102,46 +102,6 @@ bool supported_shape(const Q8AttnInputProblem& problem) noexcept {
 
 } // namespace
 
-const char* q8_attn_input_schedule_name(Q8AttnInputScheduleId schedule) noexcept {
-    switch (schedule) {
-    case Q8AttnInputScheduleId::DecodeR8Direct:
-        return "attn_input_proj.q8.decode.r8.direct.k2048";
-    case Q8AttnInputScheduleId::SplitKMmaDirect:
-        return "attn_input_proj.q8.splitk.mma.r16.direct";
-    case Q8AttnInputScheduleId::SimtR8C4:
-        return "attn_input_proj.q8.simt.r8.c4";
-    case Q8AttnInputScheduleId::MmaR32C64:
-        return "attn_input_proj.q8.mma.r32.c64";
-    case Q8AttnInputScheduleId::MmaR32C128:
-        return "attn_input_proj.q8.mma.r32.c128";
-    case Q8AttnInputScheduleId::MmaR64C64:
-        return "attn_input_proj.q8.mma.r64.c64";
-    case Q8AttnInputScheduleId::MmaR64C96:
-        return "attn_input_proj.q8.mma.r64.c96";
-    case Q8AttnInputScheduleId::WideC128:
-        return "attn_input_proj.q8.wide.c128";
-    case Q8AttnInputScheduleId::MmaR128C64:
-        return "attn_input_proj.q8.mma.r128.c64";
-    case Q8AttnInputScheduleId::MmaR128C80:
-        return "attn_input_proj.q8.mma.r128.c80";
-    case Q8AttnInputScheduleId::DFlash2SmallT:
-        return "attn_input_proj.q8.dflash2.small_t";
-    case Q8AttnInputScheduleId::DFlash2MmaR16C64K128:
-        return "attn_input_proj.q8.dflash2.mma.r16.c64.k128";
-    case Q8AttnInputScheduleId::DFlash2MmaR32C32K128:
-        return "attn_input_proj.q8.dflash2.mma.r32.c32.k128";
-    case Q8AttnInputScheduleId::DFlash2MmaR32C64K128:
-        return "attn_input_proj.q8.dflash2.mma.r32.c64.k128";
-    case Q8AttnInputScheduleId::DFlash2MmaR32C64:
-        return "attn_input_proj.q8.dflash2.mma.r32.c64";
-    case Q8AttnInputScheduleId::DFlash2MmaR64C128:
-        return "attn_input_proj.q8.dflash2.mma.r64.c128";
-    case Q8AttnInputScheduleId::ColumnInvariant:
-        return "attn_input_proj.q8.splitk.mma.column_invariant";
-    }
-    return "attn_input_proj.q8.unknown";
-}
-
 bool q8_attn_input_admits(const Q8AttnInputProblem& problem) noexcept {
     return supported_shape(problem) && problem.cols > 0;
 }

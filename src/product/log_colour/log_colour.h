@@ -199,11 +199,6 @@ inline constexpr std::size_t kFamilySize        = kPalette.size() / kColorableFa
     return slot;
 }
 
-// The 256-colour value for a statistic's slot (used by the rich palette).
-[[nodiscard]] inline std::uint16_t colour_for(std::string_view key) {
-    return kPalette[colour_slot(key)];
-}
-
 // The SGR foreground spec (without the ESC[ ... m wrapper) for a slot, using
 // whichever palette the console supports. Rich consoles use the full 48-colour
 // palette (already split into three 16-colour blocks by family); basic consoles

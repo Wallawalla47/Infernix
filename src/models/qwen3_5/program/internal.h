@@ -291,10 +291,4 @@ struct ContractAccess {
     }
 };
 
-[[nodiscard]] inline std::uint32_t backend_frontier_at(SpeculativeBackend backend,
-                                                       std::uint32_t main_frontier) noexcept {
-    if (backend == SpeculativeBackend::Mtp) { return main_frontier == 0 ? 0U : main_frontier - 1U; }
-    return backend == SpeculativeBackend::DFlash ? main_frontier : 0U;
-}
-
 } // namespace infernix::models::qwen3_5::detail

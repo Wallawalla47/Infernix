@@ -45,7 +45,6 @@ struct Q8AttnInputPlan {
     Q8AttnInputScheduleId schedule;
 };
 
-const char* q8_attn_input_schedule_name(Q8AttnInputScheduleId schedule) noexcept;
 bool q8_attn_input_admits(const Q8AttnInputProblem& problem) noexcept;
 // column_invariant is registered for the four-output parents ([9216,2048] and [17408,3072]) only.
 Q8AttnInputPlan q8_attn_input_resolve_plan(const Q8AttnInputProblem& problem,

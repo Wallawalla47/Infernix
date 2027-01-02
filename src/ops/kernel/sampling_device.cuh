@@ -105,11 +105,6 @@ __device__ __forceinline__ bool sampling_better(float v, int i, float bv, int bi
     return v > bv || (v == bv && i < bi);
 }
 
-// True when (v,i) ranks strictly below pivot (pv,pi) in the ordering above.
-__device__ __forceinline__ bool sampling_worse_than(float v, int i, float pv, int pi) {
-    return pv > v || (pv == v && pi < i);
-}
-
 __device__ __forceinline__ unsigned long long sampling_sort_key(float v, int idx) {
     return score_id_order_key(v, idx);
 }
@@ -640,24 +635,6 @@ __device__ inline int sampling_gumbel_pick(IdxAt idx_at, ProbAt prob_at, int n, 
         }
     }
     return best;
-}
-
-// warp-wide: lane j < n holds support entry j; every lane returns the same token as
-// sampling_gumbel_pick over those entries.
-__device__ inline int sampling_gumbel_pick_warp(int token, float p, int n, unsigned long long seed, int position) {
-    const int lane = threadIdx.x & 31;
-    float best_val = lane < n ? sampling_gumbel_score(p, seed, position, token) : -CUDART_INF_F;
-    int best_lane  = lane < n ? lane : 32;
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-        const float v = __shfl_xor_sync(0xffffffffU, best_val, offset);
-        const int l   = __shfl_xor_sync(0xffffffffU, best_lane, offset);
-        if (v > best_val || (v == best_val && l < best_lane)) {
-            best_val  = v;
-            best_lane = l;
-        }
-    }
-    return __shfl_sync(0xffffffffU, token, best_lane < 32 ? best_lane : 0);
 }
 
 // The produced token's position for a draw at logical_position under `purpose` (sample()'s keys:

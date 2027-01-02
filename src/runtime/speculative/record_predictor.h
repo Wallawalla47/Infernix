@@ -102,7 +102,6 @@ private:
     // The next piece's end, or nullopt: it can still grow, or change its kind, with what follows.
     [[nodiscard]] std::optional<Piece> next_piece();
     void piece_done();
-    void find_period();
     [[nodiscard]] std::optional<std::string> value(std::size_t index, std::string_view draft, std::span<const std::size_t> ends) const;
     [[nodiscard]] std::optional<std::string> from_list(std::size_t index, Kind kind) const;
     void find_sources();

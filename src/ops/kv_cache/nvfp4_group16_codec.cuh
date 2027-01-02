@@ -161,25 +161,6 @@ kv_cache_nvfp4_quantize_group16_warp(const float* row, int lane) {
     return best;
 }
 
-__device__ __forceinline__ int4 kv_cache_nvfp4_dequant_f16x8(const std::uint8_t* codes,
-                                                             std::uint8_t scale_code) {
-    // Every finite E2M1 value times a legal nonnegative E4M3 cache scale is exactly representable
-    // in FP16 (at most four product fraction bits and magnitude <= 2688). Half2 multiplication is
-    // therefore the exact FP16 expansion boundary, not an additional approximation.
-    // Bytes by shifts, not through a byte pointer into the loaded word.
-    const std::uint32_t packed = load_vec<std::uint32_t>(codes);
-    const __half scale   = ::infernix::ops::e4m3_to_half(scale_code);
-    const __half2 scale2 = __halves2half2(scale, scale);
-    unsigned half_bits[4];
-#pragma unroll
-    for (int pair = 0; pair < 4; ++pair) {
-        const __half2 value = __hmul2(::infernix::ops::e2m1x2_to_half2(static_cast<std::uint8_t>(packed >> (8 * pair))), scale2);
-        half_bits[pair]     = *reinterpret_cast<const unsigned*>(&value);
-    }
-    return make_int4(static_cast<int>(half_bits[0]), static_cast<int>(half_bits[1]),
-                     static_cast<int>(half_bits[2]), static_cast<int>(half_bits[3]));
-}
-
 struct KVCacheNvfp4DequantizedF16x16 {
     int4 lo;
     int4 hi;

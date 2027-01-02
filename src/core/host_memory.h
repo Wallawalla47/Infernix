@@ -119,9 +119,9 @@ private:
 };
 
 namespace testing {
+void refuse_next_decommit() noexcept;
 // Makes RegisteredHostBuffer::pin refuse every registration larger than `bytes` (0: none), as a
 // driver that will not page-lock one large block would (sliced-pinning tests).
-void refuse_next_decommit() noexcept;
 void refuse_host_registrations_above(std::size_t bytes);
 } // namespace testing
 

@@ -324,10 +324,6 @@ public:
 
     [[nodiscard]] const LinearParameters* proposal_head() const noexcept { return proposal_head_; }
 
-    [[nodiscard]] const std::int32_t* proposal_head_ids() const noexcept {
-        return proposal_head_ids_;
-    }
-
     [[nodiscard]] int proposal_head_n() const noexcept { return proposal_head_n_; }
 
     // KJ-02 (the prefill-groups fast path): several lanes' passes in one call, `lanes[0]` this context. Per layer each

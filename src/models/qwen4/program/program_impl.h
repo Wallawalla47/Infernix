@@ -1834,11 +1834,6 @@ private:
 
     void release(std::uint32_t index) noexcept;
 
-    // Whether the elastic pool could grow to make `need` pages available (the quote's check).
-    bool kv_growable(std::uint32_t need) const noexcept {
-        return static_cast<std::uint64_t>(pool_->available_pages()) + kv_grow_pages() >= need;
-    }
-
     // The pages one growth could add at most: grow_kv takes up to every frame, and none while frames
     // are lent, unless only leases hybrid_reclaim can return hold them (an estimate; grow_kv
     // decides).

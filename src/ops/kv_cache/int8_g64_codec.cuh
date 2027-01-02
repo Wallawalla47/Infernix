@@ -79,18 +79,4 @@ __device__ __forceinline__ Int8QueryLimbs int8_query_limbs(float x, float inv_st
     return {static_cast<std::int8_t>(hi), static_cast<std::int8_t>(code - hi * 256)};
 }
 
-__device__ __forceinline__ int4 kv_cache_int8_dequant_i8x8_from(const std::int8_t* codes8,
-                                                                float s) {
-    const int2 raw = load_vec<int2>(codes8);
-    unsigned packed[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float x0 = static_cast<float>(signed_byte_of(raw, 2 * i)) * s;
-        const float x1 = static_cast<float>(signed_byte_of(raw, 2 * i + 1)) * s;
-        packed[i]      = pack_bf16x2(x0, x1);
-    }
-    return make_int4(static_cast<int>(packed[0]), static_cast<int>(packed[1]),
-                     static_cast<int>(packed[2]), static_cast<int>(packed[3]));
-}
-
 } // namespace infernix::ops

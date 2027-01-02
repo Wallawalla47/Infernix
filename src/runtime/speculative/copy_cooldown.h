@@ -59,8 +59,6 @@ public:
         return match.record ? match.matched >= kRecord : admits(rested, match.matched, kept);
     }
 
-    [[nodiscard]] std::uint32_t resting() const noexcept { return rest_; }
-
     bool operator==(const CopyCooldown&) const = default;
 
 private:

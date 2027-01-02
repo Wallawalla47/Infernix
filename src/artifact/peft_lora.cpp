@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -240,10 +239,6 @@ PeftLoraAdapter::PeftLoraAdapter(const std::filesystem::path& path, const PeftPa
     }
 
     file_ = std::make_unique<SafetensorsFile>(weights);
-    {
-        const auto written = std::filesystem::last_write_time(weights);
-        weights_mtime_     = std::chrono::duration_cast<std::chrono::seconds>(written.time_since_epoch()).count();
-    }
     // Pair every lora_A with its lora_B; any other tensor is a feature this route does not apply.
     std::map<std::string, std::pair<std::string, std::string>> pairs; // module -> (A, B)
     std::map<std::string, std::pair<std::string, std::string>> embeddings;
@@ -480,8 +475,6 @@ std::uint16_t peft_factor_to_bf16(float value) {
 }
 
 PeftLoraAdapter::~PeftLoraAdapter() = default;
-
-std::uint64_t PeftLoraAdapter::weights_bytes() const noexcept { return file_->file_bytes(); }
 
 std::uint64_t PeftLoraAdapter::parameter_count() const noexcept {
     if (gated_ != nullptr) { return always_on_->parameter_count() + gated_->parameter_count(); }

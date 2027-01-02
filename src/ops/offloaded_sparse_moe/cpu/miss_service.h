@@ -120,7 +120,6 @@ public:
     CpuMissService& operator=(const CpuMissService&) = delete;
 
     [[nodiscard]] MoeCpuChannel channel(int layer) const;
-    [[nodiscard]] std::uint64_t served_requests() const noexcept { return served_.load(std::memory_order_relaxed); }
     [[nodiscard]] std::uint64_t served_experts() const noexcept { return experts_.load(std::memory_order_relaxed); }
     // Why the service thread stopped serving; empty while it serves. The device's wait for an
     // answer then times out (kErrorHostSilent) on every later call, so the caller treats a failed
@@ -188,7 +187,7 @@ private:
     std::atomic<bool> sleeping_{false};      // the service thread is in (or entering) an idle_wait
     void* wake_event_ = nullptr;             // Windows: auto-reset event wake() signals
     void* idle_timer_ = nullptr;             // Windows: the idle wait's high-resolution timer
-    std::atomic<std::uint64_t> served_{0}, experts_{0};
+    std::atomic<std::uint64_t> experts_{0};
     CpuSpeed speed_;
     mutable std::mutex failure_mutex_;
     std::string failure_;

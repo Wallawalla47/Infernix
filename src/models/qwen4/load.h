@@ -46,9 +46,6 @@ public:
     // What --weights dense8 converts at load (LoadOptions::dense8), its time unset; none without the option or on a Dense8 artifact.
     [[nodiscard]] std::optional<WeightConversionSummary> dense8_conversion() const;
     [[nodiscard]] std::uint32_t public_token_count() const;
-    // Whether the LM head has its 2-bit screen: bound from the artifact (LoadOptions::lm_head_screen)
-    // or fitted at load (fits_head_screen).
-    [[nodiscard]] bool has_output_head_screen() const;
     // Device bytes of the screen the load fits (execution::Parameters, beside the weights' arena); 0 when none.
     [[nodiscard]] std::uint64_t fitted_head_screen_bytes() const;
     // Device bytes of the LM head's 5-bit copy (LoadOptions::certified_head; execution::Parameters, beside the weights): 0 where the head's loaded form has none.
