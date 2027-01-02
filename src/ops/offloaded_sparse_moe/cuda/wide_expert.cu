@@ -179,7 +179,7 @@ namespace {
 // Byte offsets of the workspace's regions; `end` is its size.
 struct Offsets {
     std::size_t job_records, cpu_flags, cpu_call, tiles, pass_tiles;
-    std::size_t h_blocks, x_plane;                      // W4A4
+    std::size_t h_blocks, x_plane, x_slot_scales;       // W4A4 (and x_slot_entries)
     std::size_t x_limbs, h_rows, x_emax, h_emax, job_ctas, job_lines, narrow_h; // W4A16
     std::size_t x_terms_plane, x_row_scale, x_slot_entries, h_terms_plane, h_row_scale; // W4A16 two-term A4
     std::size_t lossless;                              // kLossless
@@ -188,7 +188,7 @@ struct Offsets {
     bool has_nmma; // the A4 residual routes' x limbs, x_emax and job_ctas for the tensor-core narrow jobs
     bool has_a4_counts; // a W4A4 call's job_ctas for the narrow kernels' per-job waits (kMaxColumns)
     bool has_fp8_a8;    // the 8-bit wide route's MXFP8 x (x_terms_plane) at a block-FP8 bank's geometry
-    bool has_a4_columns; // a W4A4 call's x_slot_entries (Qwen4-35B-A3B's per-column A4(x) encode)
+    bool has_a4_columns; // a W4A4 call's x_slot_entries and x_slot_scales (Qwen4-35B-A3B's per-column A4(x) encode)
     std::size_t end;
 };
 
@@ -279,9 +279,12 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
         o.x_plane  = take(e * static_cast<std::size_t>(with_nmma_geometry(shape, [&]<class G>() {
                                   return W4A4Planes<G>::kXRowBytes;
                               })));
-        // The entry of each dispatched value, for the per-column A4(x) encode of a wide call (a4_layer_input: Qwen4-35B-A3B).
+        // The entry and input scale of each dispatched value, for the per-column A4(x) encode of a wide Qwen4-35B-A3B call.
         o.has_a4_columns = shape == kQwen4_35BShape;
-        if (o.has_a4_columns) { o.x_slot_entries = take(e * sizeof(std::int32_t)); }
+        if (o.has_a4_columns) {
+            o.x_slot_entries = take(e * sizeof(std::int32_t));
+            o.x_slot_scales  = take(e * sizeof(float));
+        }
         // The tensor-core narrow kernels' per-job gate/up CTA counts at decode and verify widths (candidates ZK-04).
         o.has_a4_counts = columns <= kMaxColumns;
         if (o.has_a4_counts) { o.job_ctas = take(j * sizeof(std::uint32_t)); }
@@ -543,48 +546,92 @@ __global__ void __launch_bounds__(G::kHidden / 16)
     if (dispatch.shared_first != 0x7FFFFFFF) { store(slot_entries[dispatch.shared_first + t]); }
 }
 
-// A4(x) of every dispatched entry of a W4A4 call whose routed experts share one gate input scale (a4_layer_input): one
-// CTA per column, one 16-element block per thread, each block quantized once and stored in each of the column's
-// routed entries' rows (the shared job's with its own scale: the last job's), in quantize_kernel's plane layout. The
-// rows and their bytes are quantize_kernel's (the same block, the same scale), where that kernel quantized each block
-// once per wide entry (eight times a column at top 8). Narrow entries' rows are written too: the FP4 narrow kernels
-// read the same layout, so the call needs no narrow encode.
+// The entry of each dispatched value and its expert's gate (= up) input scale, over the map the caller cleared to -1
+// (x_slot_entries_kernel's): a CTA takes whole jobs, its threads the job's entries.
+__global__ void a4_slot_rows_kernel(MoeDispatch dispatch, int entries, const ExpertScales* __restrict__ scales,
+                                    std::int32_t* __restrict__ slot_entries, float* __restrict__ slot_scales) {
+    const int jobs = *dispatch.job_count;
+    for (int j = static_cast<int>(blockIdx.x); j < jobs; j += static_cast<int>(gridDim.x)) {
+        const int expert  = dispatch.jobs[j];
+        const int end     = min(entries, dispatch.offsets[expert + 1]);
+        const float scale = scales[expert].input_gate;
+        for (int p = dispatch.offsets[expert] + static_cast<int>(threadIdx.x); p < end; p += static_cast<int>(blockDim.x)) {
+            const int value = dispatch.entries[p];
+            if (value >= 0 && value < entries) {
+                slot_entries[value] = p;
+                slot_scales[value]  = scale;
+            }
+        }
+    }
+}
+
+// One 16-element block of A4(x) in the plane's byte order: canon::quantize_a4_codes' codes and scale word on the
+// conversion instructions, a NaN taking the canonical encoders' codes (E4M3 0x7F; E2M1 7 with its sign).
+struct A4PlaneBlock {
+    unsigned low, high;
+    std::uint8_t scale;
+};
+
+__device__ __forceinline__ A4PlaneBlock a4_plane_block(const float (&v)[16], float amax, float input_scale) {
+    const float q = canon::div_rn(amax, canon::mul_rn(6.0F, input_scale));
+    A4PlaneBlock out{0, 0, q != q ? std::uint8_t{0x7F} : canon::e4m3_hw(q < 448.0F ? q : 448.0F)};
+    if (canon::e4m3_scaled(out.scale) == 0) { return out; }
+    const canon::A4Divisor by = canon::a4_divisor(canon::mul_rn(canon::e4m3_value(out.scale), input_scale));
+    const auto pair           = [&](float a, float b) {
+        unsigned codes = canon::e2m1_pair(canon::a4_quotient(a, by), canon::a4_quotient(b, by));
+        if (a != a) { codes = (codes & 0xF0U) | 7U | ((canon::f32_bits(a) >> 28) & 8U); }
+        if (b != b) { codes = (codes & 0x0FU) | ((7U | ((canon::f32_bits(b) >> 28) & 8U)) << 4); }
+        return codes;
+    };
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        out.low |= pair(v[j], v[4 + j]) << (8 * j);
+        out.high |= pair(v[8 + j], v[12 + j]) << (8 * j);
+    }
+    return out;
+}
+
+// A4(x) of every dispatched entry of a W4A4 call: one CTA per column, one 16-element block per thread, whose values and
+// maximum are read once and quantized once for each input scale that follows another among the column's entries (its
+// routed ones, then the shared one): once where a layer's experts share one scale (NVIDIA's and RadixArk's checkpoints),
+// up to top_k times where each expert has its own (QUASAR's). The rows and their bytes are quantize_kernel's, which reads
+// and quantizes each block once per wide entry. Narrow entries' rows are written too: the FP4 narrow kernels read the
+// same layout, so the call needs no narrow encode.
 template <class G>
 __global__ void __launch_bounds__(G::kGateUpBlocks)
     a4_columns_kernel(const std::uint16_t* __restrict__ x, int top_k, MoeDispatch dispatch,
-                      const ExpertScales* __restrict__ scales, const std::int32_t* __restrict__ slot_entries,
+                      const std::int32_t* __restrict__ slot_entries, const float* __restrict__ slot_scales,
                       std::uint8_t* __restrict__ plane) {
     using P        = A4Planes<G>;
     const int t    = static_cast<int>(blockIdx.x), b = static_cast<int>(threadIdx.x);
     const auto* source = reinterpret_cast<const uint4*>(x + static_cast<std::size_t>(t) * G::kHidden + 16 * b);
-    std::uint16_t v[16];
-    unpack16(source[0], source[1], v);
-    const int position = plane_block(b);
-    const auto store   = [&](const canon::A4Codes& q, int p) {
-        unsigned low = 0, high = 0;
+    std::uint16_t words[16];
+    unpack16(source[0], source[1], words);
+    float v[16];
+    float amax = 0.0F;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            low |= (static_cast<unsigned>(q.code[j]) | (static_cast<unsigned>(q.code[4 + j]) << 4)) << (8 * j);
-            high |= (static_cast<unsigned>(q.code[8 + j]) | (static_cast<unsigned>(q.code[12 + j]) << 4)) << (8 * j);
+    for (int j = 0; j < 16; ++j) {
+        v[j]          = canon::bf16_to_f32(words[j]);
+        const float a = fabsf(v[j]);
+        amax          = a > amax ? a : amax; // a NaN is passed over, as in quantize_a4_codes
+    }
+    const int position = plane_block(b);
+    A4PlaneBlock q{};
+    float encoded    = -1.0F; // the scale q was made with: no input scale is negative
+    const auto store = [&](int value) {
+        const int p = slot_entries[value];
+        if (p < 0) { return; } // a masked column's slots were not dispatched: no row of theirs is read
+        const float scale = slot_scales[value];
+        if (scale != encoded) {
+            q       = a4_plane_block(v, amax, scale);
+            encoded = scale;
         }
         std::uint8_t* row                             = plane + static_cast<std::size_t>(p) * P::kXRowBytes;
-        *reinterpret_cast<uint2*>(row + 8 * position) = make_uint2(low, high);
-        row[P::kXCodeBytes + position]                = q.scale_word;
+        *reinterpret_cast<uint2*>(row + 8 * position) = make_uint2(q.low, q.high);
+        row[P::kXCodeBytes + position]                = q.scale;
     };
-    const float routed    = scales[0].input_gate; // every routed expert's (a4_layer_input)
-    const canon::A4Codes q = canon::quantize_a4_codes(v, routed);
-    // A masked column's slots were not dispatched (-1): no row of theirs is read.
-    for (int slot = 0; slot < top_k; ++slot) {
-        const int p = slot_entries[t * top_k + slot];
-        if (p >= 0) { store(q, p); }
-    }
-    if (dispatch.shared_first != 0x7FFFFFFF) {
-        const int p = slot_entries[dispatch.shared_first + t];
-        if (p >= 0) {
-            const float own = scales[dispatch.jobs[*dispatch.job_count - 1]].input_gate; // the shared job is the last
-            store(own == routed ? q : canon::quantize_a4_codes(v, own), p);
-        }
-    }
+    for (int slot = 0; slot < top_k; ++slot) { store(t * top_k + slot); }
+    if (dispatch.shared_first != 0x7FFFFFFF) { store(dispatch.shared_first + t); }
 }
 
 // The pass's wide entries' h (BF16 rows) as terms with their row scales: one warp per entry.
@@ -738,7 +785,10 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
     } else {
         w.h_blocks = reinterpret_cast<canon::A4Block*>(p + o.h_blocks);
         w.x_plane  = reinterpret_cast<std::uint8_t*>(p + o.x_plane);
-        if (o.has_a4_columns) { w.x_slot_entries = reinterpret_cast<std::int32_t*>(p + o.x_slot_entries); }
+        if (o.has_a4_columns) {
+            w.x_slot_entries = reinterpret_cast<std::int32_t*>(p + o.x_slot_entries);
+            w.x_slot_scales  = reinterpret_cast<float*>(p + o.x_slot_scales);
+        }
         if (o.has_a4_counts) { w.job_ctas = reinterpret_cast<std::uint32_t*>(p + o.job_ctas); }
     }
     if (o.has_ring) {
@@ -765,12 +815,12 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
              std::int32_t max_jobs, std::int32_t pass_jobs, const ExpertsWorkspace& workspace, Tensor& outputs,
              cudaStream_t stream, bool x_limbs_encoded, bool all_jobs) {
     if (pass_jobs <= 0 || max_jobs <= 0) { throw std::invalid_argument("offloaded_sparse_moe wide: empty passes"); }
-    // Every job wide only where every entry's A4(x) is encoded (the a4_layer_input branch below) and the narrow
-    // kernels' bits are the wide route's: W4A4 at Qwen4-35B-A3B's geometry, its experts sharing one input scale.
-    if (all_jobs && (source.activation != ExpertActivation::kA4 || !source.a4_layer_input || !source.a4_shared_input ||
+    // Every job wide only where every entry's A4(x) is encoded (the per-column branch below) and the narrow kernels'
+    // bits are the wide route's: W4A4 at Qwen4-35B-A3B's geometry, each expert's gate and up on one input scale.
+    if (all_jobs && (source.activation != ExpertActivation::kA4 || !source.a4_shared_input ||
                      source.shape != kQwen4_35BShape || dispatch.shared_first != 0x7FFFFFFF)) {
         throw std::logic_error("offloaded_sparse_moe wide: every job takes the wide route only in a Qwen4-35B-A3B W4A4 "
-                               "call with one A4(x) a column and no shared job");
+                               "call whose experts share their gate and up input scales, with no shared job");
     }
     const int entries = outputs.ne[1];
     Call call;
@@ -871,17 +921,17 @@ Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource
     // W4A4 at a4_shape (shape_supported).
     Descriptors descriptors{};
     with_nmma_geometry(source.shape, [&]<class G>() {
-        if (source.a4_layer_input && G::kHidden == Qwen4_35BExperts::kHidden &&
+        if (source.a4_shared_input && G::kHidden == Qwen4_35BExperts::kHidden &&
             G::kIntermediate == Qwen4_35BExperts::kIntermediate) {
-            // One A4(x) a column for every entry of the call, narrow ones included (Call::x_all_entries).
+            // A column's A4(x) for every entry of the call, narrow ones included (Call::x_all_entries).
             CUDA_CHECK(cudaMemsetAsync(workspace.x_slot_entries, 0xFF,
                                        sizeof(std::int32_t) * static_cast<std::size_t>(entries), stream));
-            x_slot_entries_kernel<<<persistent_ctas(), kQuantizeThreads, 0, stream>>>(dispatch, entries,
-                                                                                   workspace.x_slot_entries);
-            check_launch("x slot entries");
+            a4_slot_rows_kernel<<<persistent_ctas(), kQuantizeThreads, 0, stream>>>(
+                dispatch, entries, source.scales, workspace.x_slot_entries, workspace.x_slot_scales);
+            check_launch("A4 x slot rows");
             a4_columns_kernel<G><<<x.ne[1], G::kGateUpBlocks, 0, stream>>>(
-                static_cast<const std::uint16_t*>(x.data), top_k, dispatch, source.scales, workspace.x_slot_entries,
-                workspace.x_plane);
+                static_cast<const std::uint16_t*>(x.data), top_k, dispatch, workspace.x_slot_entries,
+                workspace.x_slot_scales, workspace.x_plane);
             check_launch("A4 x columns");
             call.x_all_entries = true;
         } else {

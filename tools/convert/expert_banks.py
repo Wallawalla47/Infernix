@@ -3,8 +3,8 @@
 A bank ``[experts, hidden, intermediate]`` imports each expert's gate, up and down NVFP4 matrices
 bit-exactly into ``nvfp4_expert_rg16_v1`` records (design docs/maintainer/qwen3_8-flash-next-design.md
 §6.2). The sources are ModelOpt exports (``weight``, ``weight_scale``, ``weight_scale_2`` and, for a
-W4A4 bank, ``input_scale``) or weight-only compressed-tensors exports (``weight_packed``,
-``weight_global_scale``). A *single* bank is one gated expert stored as a one-record bank: a
+W4A4 bank, ``input_scale``) or compressed-tensors exports (``weight_packed``, ``weight_global_scale``
+and, for a W4A4 bank, ``input_global_scale``). A *single* bank is one gated expert stored as a one-record bank: a
 Qwen3.5 shared expert, which the routed-expert kernels run as a resident job. Fused BF16
 sources are converted separately to NVFP4 or block FP8.
 """
@@ -26,10 +26,10 @@ from .sources.safetensors import SafetensorsSource
 
 @dataclass(frozen=True, slots=True)
 class ExpertBankSource:
-    """One layer's NVFP4 experts; only ``import_expert_bank`` can read it. ``packed`` selects the
-    weight-only compressed-tensors export (``weight_packed`` / ``weight_global_scale``, no activation
-    scales: a W4A16 bank) instead of ModelOpt's. A ModelOpt bank is W4A4 when its matrices carry
-    ``input_scale`` and W4A16 when they do not (``weight_only``)."""
+    """One layer's NVFP4 experts; only ``import_expert_bank`` can read it. ``packed`` selects a
+    compressed-tensors export (``weight_packed`` / ``weight_global_scale``) instead of ModelOpt's. A bank is
+    W4A4 when its matrices carry an activation scale (``activation_scale``) and W4A16 when they do not
+    (``weight_only``)."""
 
     shape: tuple[int, int, int]
     label: str
@@ -50,17 +50,21 @@ class ExpertBankSource:
         return f"{self.prefix}{expert}.{role}_proj"
 
     @property
+    def activation_scale(self) -> str:
+        """The name of a matrix's activation scale: ModelOpt's multiplier or compressed-tensors' divisor."""
+        return "input_global_scale" if self.packed else "input_scale"
+
+    @property
     def weight_only(self) -> bool:
         """Whether the bank has no activation scales (a W4A16 bank). Every expert's three matrices must agree: a
-        bank where some carry ``input_scale`` and others do not is refused."""
-        if self.packed:
-            return True
+        bank where some carry one and others do not is refused."""
         experts = 1 if self.single else self.shape[0]
+        name = self.activation_scale
         scaled = {
-            self.store.has(self.leaf(e, role) + ".input_scale") for e in range(experts) for role in ("gate", "up", "down")
+            self.store.has(f"{self.leaf(e, role)}.{name}") for e in range(experts) for role in ("gate", "up", "down")
         }
         if len(scaled) != 1:
-            raise ValueError(f"{self.label}: some experts' matrices carry an input_scale and others do not")
+            raise ValueError(f"{self.label}: some experts' matrices carry an {name} and others do not")
         return not scaled.pop()
 
     def values(self, begin: int = 0, end: int | None = None) -> torch.Tensor:
@@ -70,7 +74,7 @@ class ExpertBankSource:
 def weight_only_bank(source) -> bool:
     """Whether a routed-expert parameter's source is a weight-only compressed-tensors (W4A16) bank."""
 
-    return isinstance(source, ExpertBankSource) and source.packed
+    return isinstance(source, ExpertBankSource) and source.packed and source.weight_only
 
 
 _BANK_CHUNK = 32  # experts encoded per step; bounds conversion memory at ~0.4 GB (Qwen4 records)

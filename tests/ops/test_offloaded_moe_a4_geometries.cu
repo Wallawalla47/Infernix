@@ -8,9 +8,10 @@
 // 24, 65, 160, 1,024, 4,096 and 16,384 columns (wide jobs on the grouped mxf4nvf4 GEMM, from 4,096 columns on the
 // 64-token warp tiles). Narrow jobs take the tensor-core narrow kernels (at 2048/512 in calls of any width, at
 // Flash-Next's in calls of at most 8 columns, the one-column kernels beside wide jobs); a bank whose experts' gate and
-// up scales differ in places takes the one-column kernels at every width. A 35B bank whose routed experts share one gate and
-// one down input scale (the checkpoint's layout; MoeExpertSource::a4_layer_input, the shared expert keeping its own) takes
-// the per-column A4(x) encode, under the same criteria.
+// up scales differ in places takes the one-column kernels at every width. A 35B bank whose every expert shares its gate and
+// up input scale takes the per-column A4(x) encode, under the same criteria: with a scale of its own for every expert
+// (QUASAR's checkpoint), and with one gate and one down scale for the routed experts of a layer (NVIDIA's and
+// RadixArk's; the shared expert keeping its own).
 //
 // Oracle: each expert's records decoded independently (doubled E2M1 code times the scaled E4M3 block scale, the
 // rg16 unit layout read byte by byte), x and h quantized by the canonical A4 rule (canon::quantize_a4_block, ModelOpt's
@@ -40,13 +41,19 @@
 //   W  (Qwen4-35B-A3B, shared-scale bank, calls of more than eight columns) the FP4 narrow entries equal, bit for bit,
 //      the same call's outputs with every job on the wide grouped GEMM (MoeDispatch::route_offsets giving every
 //      expert a reference count above kMaxColumns): an expert's bits do not follow its column count.
+//   X  (Qwen4-35B-A3B, shared-scale banks, calls of more than eight columns) every dispatched entry's A4(x) row as the
+//      per-column encode stores it equals, byte for byte, the canonical codes and scale words of its column at its
+//      own expert's input scale;
+//   Q  the shared-reciprocal quotients that encode takes (canon::a4_quotient) get the E2M1 codes of the correctly
+//      rounded divisions, for every significand of a BF16 value and of a divisor, and at the edges of their range.
 // The shared expert's entries are sampled apart (kSharedSamples), so the shared job is checked at every width. The
-// 35B layer-scale bank also runs its wide widths without a shared job (the engine's calls: the shared expert is dense
-// beside the call), where every narrow job joins the wide tiles and no narrow kernel runs (N, G, D, E, R and W hold).
+// 35B shared-scale banks also run wide widths without a shared job (the engine's calls: the shared expert is dense
+// beside the call), where every narrow job joins the wide tiles and no narrow kernel runs (N, G, D, E, R, W and X hold).
 
 #include "ops/op_family.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "ops/common/canonical_math.h"
+#include "ops/common/four_over_six.cuh"
 #include "ops/offloaded_moe_fixtures.h"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 #include "ops/op_tester.h"
@@ -260,11 +267,60 @@ std::vector<float> routing_logits(std::mt19937& rng, int columns) {
     return logits;
 }
 
+// Q: a4_quotient's codes against div_rn's, over every significand of the divisor in [1, 2) and every BF16 value whose
+// quotient lies in [2^-6, 2^5): the codes' boundaries lie in [1/4, 5], and a power-of-two scale of either operand changes
+// no rounding while the products stay normal (a4_divisor's range). blockIdx.x: a BF16 value; threads: divisors.
+__global__ void quotient_kernel(unsigned long long* differing) {
+    const int magnitude = static_cast<int>(blockIdx.x);                                         // 128 significands x 12 exponents
+    const std::uint16_t word = static_cast<std::uint16_t>(((127 - 6) << 7) + magnitude);
+    const float x            = infernix::ops::canon::bf16_to_f32(word);
+    unsigned long long bad   = 0;
+    for (unsigned m = threadIdx.x; m < (1U << 23); m += blockDim.x) {
+        const float d     = __uint_as_float(0x3F800000U | m);
+        const auto by     = infernix::ops::canon::a4_divisor(d);
+        const unsigned a  = infernix::ops::canon::e2m1_pair(infernix::ops::canon::a4_quotient(x, by),
+                                                            infernix::ops::canon::a4_quotient(-x, by));
+        const unsigned c  = infernix::ops::canon::e2m1_pair(infernix::ops::canon::div_rn(x, d), infernix::ops::canon::div_rn(-x, d));
+        bad += a != c;
+    }
+    if (bad != 0) { atomicAdd(differing, bad); }
+}
+
+// And at the edges: every BF16 value against divisors at, inside and outside a4_divisor's range.
+__global__ void quotient_edges_kernel(unsigned long long* differing) {
+    const float divisors[] = {0x1p-140F, 0x1p-100F, 0x1.8p-61F, 0x1p-60F, 0x1.fffffep-60F, 0x1.5p-13F, 1.0F, 0x1.fffffep59F,
+                              0x1p60F,   0x1.1p60F, 0x1p100F,   0x1.fffffep127F};
+    for (unsigned w = blockIdx.x * blockDim.x + threadIdx.x; w < 65536; w += gridDim.x * blockDim.x) {
+        const float x = infernix::ops::canon::bf16_to_f32(static_cast<std::uint16_t>(w));
+        if (x != x) { continue; } // a NaN's code is the caller's
+        for (const float d : divisors) {
+            const auto by    = infernix::ops::canon::a4_divisor(d);
+            const unsigned a = infernix::ops::canon::e2m1_pair(infernix::ops::canon::a4_quotient(x, by), 0.0F);
+            const unsigned c = infernix::ops::canon::e2m1_pair(infernix::ops::canon::div_rn(x, d), 0.0F);
+            if (a != c) { atomicAdd(differing, 1ULL); }
+        }
+    }
+}
+
+void check_quotients() {
+    unsigned long long* d_bad = nullptr;
+    cuda_check(cudaMalloc(&d_bad, 2 * sizeof(unsigned long long)), "cudaMalloc");
+    cuda_check(cudaMemset(d_bad, 0, 2 * sizeof(unsigned long long)), "cudaMemset");
+    quotient_kernel<<<128 * 11, 256>>>(d_bad);
+    quotient_edges_kernel<<<256, 256>>>(d_bad + 1);
+    cuda_check(cudaDeviceSynchronize(), "quotients");
+    const auto bad = host_copy(d_bad, 2);
+    std::printf("== Q the shared-reciprocal quotients: %llu of %llu codes differ from the divisions', %llu at the range's edges\n",
+                bad[0], 128ULL * 11 << 23, bad[1]);
+    check(bad[0] == 0 && bad[1] == 0, "Q every shared-reciprocal quotient takes the division's E2M1 code");
+    cudaFree(d_bad);
+}
+
 struct Bank {
     std::vector<fixtures::Expert> experts; // the routed experts, then the shared one
     std::vector<Decoded> decoded;
     bool split = false;                    // some experts' gate and up input scales differ
-    bool layer = false;                    // every routed expert shares one gate and one down input scale (a4_layer_input)
+    bool layer = false;                    // every routed expert shares one gate and one down input scale
     std::uint8_t* d_bank          = nullptr; // every routed record at the bank's stride (frames and the resident bank)
     std::int32_t* d_frames        = nullptr; // every routed expert in frame e
     std::int32_t* d_no_frames     = nullptr;
@@ -401,6 +457,7 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
                               {"resident, rerun", true, false}};
     std::vector<std::uint16_t> first;
     std::vector<std::uint8_t> h_plane; // the first run's h block rows (wide entries: their A4(h) rows)
+    std::vector<std::uint8_t> x_plane; // and its A4(x) rows, where the per-column encode wrote every entry's
     const std::size_t h_row = static_cast<std::size_t>(moe::wide::W4A4Planes<G>::kHRowStride);
     for (const Config& config : configs) {
         cuda_check(cudaMemset(d_out, 0xFF, out_elements * sizeof(std::uint16_t)), "cudaMemset");
@@ -415,7 +472,6 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         source.activation      = moe::ExpertActivation::kA4;
         source.shape           = kShape;
         source.a4_shared_input = !bank.split;
-        source.a4_layer_input  = bank.layer;
         source.shared_expert   = shared_job ? kExperts : -1;
         source.shared_record   = shared_job ? bank.d_shared_record : nullptr;
         Tensor tx(d_x, DType::BF16, {H, columns});
@@ -426,6 +482,9 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         if (first.empty()) {
             first   = std::move(got);
             h_plane = host_copy(reinterpret_cast<const std::uint8_t*>(layout.h_blocks), h_row * entries);
+            if (fp4_narrow && columns > moe::kMaxColumns) {
+                x_plane = host_copy(layout.x_plane, static_cast<std::size_t>(moe::wide::W4A4Planes<G>::kXRowBytes) * entries);
+            }
             std::printf("   resident fnv1a %016llx\n", static_cast<unsigned long long>(fnv1a(first)));
             continue;
         }
@@ -433,6 +492,36 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         for (std::size_t i = 0; i < got.size(); ++i) { differing += got[i] != first[i]; }
         std::printf("   R %-18s: %ld outputs differ from the resident run\n", config.name, differing);
         check(differing == 0, where + ": outputs bit-identical on a rerun, from frames and staged (" + config.name + ")");
+    }
+
+    // X: a wide call's A4(x) rows, as the per-column encode stores them for every dispatched entry (narrow ones too).
+    if (!x_plane.empty()) {
+        using P = moe::wide::W4A4Planes<G>;
+        std::atomic<int> next_column{0};
+        std::atomic<long> differing{0};
+        const auto rows = [&] {
+            for (int i = next_column++; i < entries; i = next_column++) {
+                const float scale = bank.experts[static_cast<std::size_t>(expert_of[static_cast<std::size_t>(i)])].scales.input_gate;
+                const std::uint16_t* xc = &x[static_cast<std::size_t>(token_of[static_cast<std::size_t>(i)]) * H];
+                const std::uint8_t* row = &x_plane[static_cast<std::size_t>(position_of[static_cast<std::size_t>(i)]) * P::kXRowBytes];
+                long bad = 0;
+                for (int b = 0; b < H / 16; ++b) {
+                    const auto want    = infernix::ops::canon::quantize_a4_codes(xc + 16 * b, scale);
+                    const int position = moe::wide::plane_block(b);
+                    for (int j = 0; j < 8; ++j) {
+                        const int first = 8 * (j / 4) + j % 4;
+                        bad += row[8 * position + j] != (want.code[first] | (want.code[first + 4] << 4));
+                    }
+                    bad += row[H / 2 + position] != want.scale_word;
+                }
+                if (bad != 0) { ++differing; }
+            }
+        };
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < std::max(1U, std::thread::hardware_concurrency()); ++t) { threads.emplace_back(rows); }
+        for (auto& thread : threads) { thread.join(); }
+        std::printf("   X A4(x) rows differing from the canonical rule: %ld of %d\n", differing.load(), entries);
+        check(differing == 0, where + ": X every dispatched entry's A4(x) row is the canonical one at its expert's scale");
     }
 
     // The samples: wide routed entries spread over the call, wide shared entries, narrow entries (every one in a call of
@@ -560,7 +649,6 @@ void run(Bank& bank, int columns, std::mt19937& rng, const std::string& geometry
         source.activation      = moe::ExpertActivation::kA4;
         source.shape           = kShape;
         source.a4_shared_input = true;
-        source.a4_layer_input  = bank.layer;
         source.shared_expert   = shared_job ? kExperts : -1;
         source.shared_record   = shared_job ? bank.d_shared_record : nullptr;
         Tensor tx(d_x, DType::BF16, {H, columns});
@@ -598,6 +686,9 @@ void run_geometry(const char* name, std::uint32_t seed, std::initializer_list<in
     constexpr moe::ExpertShape kShape = moe::kShapeOf<G>;
     Bank bank = make_bank(rng, kShape, false);
     for (const int columns : widths) { run<G>(bank, columns, rng, name); }
+    for (const int columns : layer_widths) { // the engine's 35B calls over experts with scales of their own
+        if (columns > moe::kMaxColumns) { run<G>(bank, columns, rng, name, false); }
+    }
     free_bank(bank);
     Bank split = make_bank(rng, kShape, true);
     for (const int columns : split_widths) { run<G>(split, columns, rng, name); }
@@ -621,6 +712,7 @@ INFERNIX_OP_TEST(offloaded_moe_a4_geometries) {
         return 77;
     }
     try {
+        check_quotients();
         // Flash-Next: the oracle against the qualified kernels (narrow, one-column and both warp-tile schedules).
         run_geometry<moe::FlashNextExperts>("Flash-Next", 20261205, {1, 5, 8, 24, 160, 4096}, {3, 24});
         run_geometry<moe::Qwen4_35BExperts>("35B", 20261206, {1, 2, 3, 4, 5, 6, 7, 8, 24, 65, 160, 1024, 4096, 16384},

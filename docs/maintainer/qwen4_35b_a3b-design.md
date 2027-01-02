@@ -1108,12 +1108,14 @@ and battery.
     output hashes equalled the int64 kernels' at every width on the bench's records.
   - **Wide route.** The grouped `mxf4nvf4.block_scale` m16n8k64 pipeline (L13) at G = 2048/512: 8 gate/up and 16 down
     128-row blocks, 16 and 4 K tiles; 64-token warp tiles from 512 columns an expert. The A4(h) row reuses the entry's
-    h block row (896 bytes), the A4(x) row is 1,152 bytes. The checkpoint has one gate (= up) input scale for all routed
-    experts of a layer (and one down scale), so a column's A4(x) is the same in its eight routed entries: such a layer
-    (`MoeExpertSource::a4_layer_input`, set at load from the scales; the shared expert keeps its own scale) quantizes
-    A4(x) once per column and stores it in every dispatched entry's row, narrow ones included, so the FP4 narrow
-    kernels skip their encode (the per-entry encode quantized each block once per wide entry: 113 us a layer at
-    pp4096, nsys; the same bytes). The gate/up epilogue encodes A4(h) on the conversion instructions (the canonical
+    h block row (896 bytes), the A4(x) row is 1,152 bytes. A bank whose experts each have one gate (= up) input scale
+    (`a4_shared_input`) writes the A4(x) rows by column: one CTA reads a column once and writes the row of each of
+    its dispatched entries at that entry's own expert's scale, quantizing again only where the scale differs from the
+    entry before it. Narrow entries' rows are written too, so the FP4 narrow kernels skip their encode. NVIDIA's and
+    RadixArk's checkpoints have one scale for a layer's routed experts, so a column is quantized once; QUASAR's has one
+    per expert, so it is quantized up to eight times from the one read (until 2027-01-01 the by-column encode needed
+    the layer-wide scale, and a per-expert bank took the per-entry encode, 113 us a layer at pp4096 by nsys; the same
+    bytes either way). The gate/up epilogue encodes A4(h) on the conversion instructions (the canonical
     E4M3 and E2M1 encoders' codes for every non-NaN binary32, NaN mapped to theirs) and skips the 16-column MMA tiles
     past a tile's valid columns; Flash-Next's instances keep their code.
   - **Bits.** Wide, and narrow on a shared-scale bank, in FP32 tensor-core order (one arithmetic at every width);
@@ -1160,6 +1162,51 @@ and battery.
     27,338 and 25,847 in the same window. `--prefill-chunk 8192` / `16384` with the option: pp16384 25,333 / 25,766
     (+0.5 % / +2.2 % against the default 4,096 chunk), pp4096 26,273 / 25,758 (-1.3 % / -3.2 %); the old kernels gain
     the same at pp16384 (+0.9 % / +2.5 %).
+  - **A scale per expert (QUASAR's checkpoint, 2027-01-01).** 132 to 198 of a layer's 256 gate input scales differ. Each
+    code of the by-column encode is a multiplication by the scale's shared reciprocal with one FMA correction
+    (`canon::a4_quotient`), compared with the division on 11.8e9 quotients and at the range's edges (criterion Q of
+    `infernix_offloaded_moe_a4_geometries_test`: none differs); criterion X compares every A4(x) row with the canonical
+    one at its own expert's scale. The engine's 25,500 scored prompt positions are the same with the per-entry encode and
+    with this one, byte for byte. Op bench (`--geometry 35b --activation a4 --staging-slots 0 --placement frames
+    --distinct 256`, medians of two interleaved runs, us):
+
+    | Columns | own scales, before | after | layer scale (`--layer-input-scales`), before | after |
+    |---|---|---|---|---|
+    | 128 | 370 / 356 | 286 / 286 | 286 / 288 | 280 / 282 |
+    | 1,024 | 412 / 409 | 358 / 327 | 327 / 329 | 369 / 319 |
+    | 4,096 | 693 / 692 | 583 / 584 | 581 / 582 | 566 / 574 |
+    | 16,384 | 2,021 / 1,992 | 1,931 / 1,779 | 1,791 / 1,785 | 1,808 / 1,819 |
+
+    So an expert's own scale costs what a layer's does, and the layer-wide case reads 1 to 3 % less at 4,096 columns and
+    1 to 2 % more at 16,384. Below 128 columns the runs of one build vary by more than the builds differ. End to end
+    (QUASAR, INT8 KV, `-p 4096,16384 -r 4`, three processes an arm): 28,034 -> 28,746 tok/s at pp4096 and 27,529 -> 28,203
+    at pp16384 (+2.5 %), against NVIDIA's artifact with the option at 28,860 and 28,336 (memory at 15,801 MHz).
+  - **QUASAR's weights against NVIDIA's and its card's claims (2027-01-02).** Reference: Qwen's BF16 release in FP32 by
+    Hugging Face Transformers 5.27.1, with the routed experts of each checkpoint exchanged into it (no Infernix code).
+    - *The card reproduces.* WikiText-2, 48 chunks of 2,048 tokens, 4-bit inputs: BF16 perplexity 7.18 (card 7.19),
+      RadixArk KL 0.0868 (0.0869) and perplexity 7.27 (7.27), QUASAR 0.0806 (0.0816) and 6.88 (6.87) with one input
+      scale a layer, the widest of its experts' (what vLLM's TRT-LLM and CUTLASS backends do); with each expert's own,
+      0.0838. NVIDIA's checkpoint, which the card leaves out: 0.0882. Without input quantization the order turns: QUASAR
+      0.0558, NVIDIA 0.0543, RadixArk 0.0539 (QUASAR +2.9 % [+0.0005, +0.0027] and +3.6 %).
+    - *NVIDIA's weights are not trained.* On layers 0, 13, 26 and 39 every code of NVIDIA's (and RadixArk's) is the
+      nearest to Qwen's BF16 weight at the stored scale, but for ties (0.02 %); of QUASAR's, 1.9 to 2.9 % are not.
+      Relative weight error: NVIDIA 8.1 to 8.2 %, RadixArk 8.5 to 9.1 %, QUASAR 8.6 to 9.5 %.
+    - *Chat.* 32 WildChat conversations of 2,048 tokens, 4-bit inputs: QUASAR's KL is 10 % below RadixArk's (the card:
+      12 %, on a set it does not name) and 14 % below NVIDIA's. About three quarters of every checkpoint's KL there
+      comes from the third of the tokens that the user wrote, which the model never writes: BF16's perplexity on them is
+      171, QUASAR's 75. On the assistant's tokens the KL gaps to NVIDIA are -8.0 % with 4-bit inputs and -2.2 % without
+      quantized inputs, neither resolved.
+    - *Long contexts.* Five plain documents of 32,768 tokens (source, manual, novel, WikiText; 71,645 tokens), the same
+      tokens scored after 2,048 to 4,095 tokens and after everything before them (up to 32,767): QUASAR - NVIDIA without
+      quantized inputs +3.9 % and +3.7 %, with 4-bit inputs -4.2 % and -3.4 %; no change in KL resolved. Two long user
+      messages, scored as plain text and then inside the user's turn: BF16's perplexity 3.2 and about 280, KL 0.035 and
+      0.75 for QUASAR, 0.034 and 0.87 for NVIDIA. So its advantage in chat formats follows the turn and not the length.
+      Assistant text at these lengths is only 1,943 tokens (no difference resolved).
+    - *Repeatability.* One chunk scored again with another batch size: its mean KL repeats to 0.0001 without quantized
+      inputs, but moves by up to 9 % with 4-bit ones (QUASAR 0.0841 and 0.0768), since rounding flips amplify the FP32
+      differences. The 4-bit gaps therefore rest on many chunks; the intervals, taken over chunks, contain this noise.
+    - *With `--weights dense8`* (72,165 tokens, INT8 KV, 8-bit prompts): KL 0.0563 against 0.0548 for NVIDIA's Dense8
+      artifact (+0.0015 [+0.0002, +0.0029]), 0.0491 against 0.0495 on 4,096-token passages (not resolved).
   - **Real tests with the option (Dense8, INT8 KV, 2026-12-05).** Passed: `resume_width` (reproducible route), `prefill_width`
     (1,024 / 3,072 / 6,144-token chunks give equal readouts), the
     reproducible half of `resume_cold` (resumed equals cold), `preemption`, the forward test's `--decode-widths`

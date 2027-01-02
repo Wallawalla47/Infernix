@@ -111,6 +111,47 @@ drafter Qwen published before 2026-12-07; the published artifacts take Qwen's re
 from a source whose index maps the `mtp.*` tensors to Qwen's BF16 shards. Against Qwen's FP8 model computed losslessly
 (the README's WikiText-2 measure), NVIDIA's experts read 0.7-2.5 % higher KL than RadixArk's on the same routes.
 
+### QUASAR's NVFP4 checkpoint
+
+```bat
+python3.11 -m tools.convert --model Qwen4-35B-A3B-QUASAR-NVFP4 --recipe qwen4_35b_a3b_nvfp4 ^
+  --components text,vision,mtp,dflash2 --source dflash2=RadixArk-Qwen4-35B-A3B-Dflash2 --proposal --screen-heads ^
+  --ngram-reuse Qwen4-35B-A3B-NVFP4-Infernix.ngram ^
+  --name Qwen4-35B-A3B-QUASAR-NVFP4-Infernix --out Qwen4-35B-A3B-QUASAR-NVFP4-Infernix.infernix
+```
+
+[QUASAR-QAT/Qwen4-35B-A3B-QUASAR-NVFP4](https://huggingface.co/QUASAR-QAT/Qwen4-35B-A3B-QUASAR-NVFP4) (revision
+`f4b982a6`) has RadixArk's layout with routed experts from quantization-aware training. Its other weights are RadixArk's
+and NVIDIA's (every other object of the text model and vision tower equals the NVIDIA artifact's), it carries Qwen's
+MTP drafter of 2026-12-07, and its n-gram table equals the published FP8 volume in all 160,003,584 rows, so the
+artifact binds that volume.
+
+- The experts keep their NVFP4 codes and block scales. The file is in `compressed-tensors`' format, whose per-matrix
+  scales divide; the artifact stores the multiplier, the FP32 value nearest to 1/g, and 1/multiplier gives back g for
+  all 30,720 matrices, so nothing is lost.
+- **Activation scales.** QUASAR gives each expert its own input scales (132 to 198 different values among a layer's 256
+  gate scales), where RadixArk and NVIDIA give a layer one. The engine quantizes each prompt column at the scale of
+  every expert it goes to.
+- **Precision** as with NVIDIA's weights: prompts take 16-bit activations as stored and 8-bit ones with `--weights
+  dense8`; `--expert-a4-activations` runs them with the 4-bit inputs the checkpoint is published for. Replies run BF16
+  activations under every option.
+- **Against NVIDIA's artifact** (2027-01-02, INT8 KV, RTX 5090 with memory at 13,801 MHz). KL and top-1 agreement from
+  Qwen's BF16 release computed in FP32 by Hugging Face Transformers, over 72,165 tokens of WikiText, chat, code and
+  reasoning; prompt speed at 16,384 tokens:
+
+  | Prompt activations | QUASAR: KL, top-1, tok/s | NVIDIA: KL, top-1, tok/s |
+  |---|---|---|
+  | 16-bit (default) | 0.0530, 93.27 %, 24,370 | 0.0515, 93.75 %, 24,355 |
+  | 8-bit (`--a8-activations`) | 0.0533, 93.32 %, 25,667 | 0.0514, 93.73 %, 25,648 |
+  | 4-bit (`--expert-a4-activations`) | 0.0761, 92.06 %, 27,452 | 0.0792, 92.17 %, 27,595 |
+
+  QUASAR's training pays with 4-bit inputs only, where it lies 4 to 6 % closer to Qwen's model than NVIDIA's; with 8 or
+  16 bits it lies 3 to 4 % further on these texts and about level on passages of 4,096 tokens. The two read prompts
+  equally fast. The card's larger margins are against other checkpoints, with 4-bit inputs in replies too, and on chat
+  largely on the user's own messages ([design](maintainer/qwen4_35b_a3b-design.md#94-moe-d3)). With `--weights dense8`
+  (8-bit prompts by default) it reads 16,384-token prompts at 33,356 tok/s, NVIDIA's Dense8 artifact at 33,362, with KL
+  0.0563 and top-1 93.25 % against 0.0548 and 93.50 %.
+
 ### The FP8 artifact (Qwen's official FP8 checkpoint)
 
 ```bat
@@ -716,7 +757,7 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   | Dense8, `--lossless` | 4.7184 | 0.0176 | 95.1 % |
 
 - `--expert-a4-activations` (opt-in) runs the routed experts' prompt calls W4A4: x and h quantized to NVFP4 with
-  RadixArk's calibrated static input scales, as the checkpoint's ModelOpt export specifies, in place of the default's
+  the checkpoint's calibrated static input scales, as its export specifies, in place of the default's
   three A4 terms. Decode and verification keep the default's 16-bit experts (since 2026-12-05), so the prompt's state
   comes from W4A4 and the generated tokens' experts are the default's. W4A4 in every call was measured first and
   decoded too little faster to keep (decode phase, 16 x (512 + 256) tokens, DFlash2 auto: one lane 0.3-0.6 % slower

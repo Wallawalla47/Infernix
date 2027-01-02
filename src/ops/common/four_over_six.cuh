@@ -33,6 +33,25 @@ __device__ __forceinline__ std::uint8_t e4m3_hw(float x) {
     return static_cast<std::uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
 }
 
+// The E2M1 quotients of a block's elements by one divisor: fl32(x / d) from the reciprocal the elements share, one FMA
+// correction after the first estimate. e2m1_pair gives these quotients the codes it gives div_rn's for every BF16 x and
+// every normal d (test_offloaded_moe_a4_geometries' criterion Q: each significand of both). An estimate at or below 2^-4
+// (code 0, its sign kept), or from 8 on (saturated, or not finite), is returned as it is.
+struct A4Divisor {
+    float d, reciprocal; // reciprocal 0: d lies outside the range where the products below are normal
+};
+
+__device__ __forceinline__ A4Divisor a4_divisor(float d) {
+    return {d, d >= 0x1p-60F && d <= 0x1p60F ? __frcp_rn(d) : 0.0F};
+}
+
+__device__ __forceinline__ float a4_quotient(float x, const A4Divisor& by) {
+    if (by.reciprocal == 0.0F) { return div_rn(x, by.d); }
+    const float q = mul_rn(x, by.reciprocal);
+    const float a = fabsf(q);
+    return a > 0x1p-4F && a < 8.0F ? fma_rn(fma_rn(-q, by.d, x), by.reciprocal, q) : q;
+}
+
 // The signed E2M1 value of a code (its 3 magnitude bits read as a binary32 of exponent field mag >> 1 and top mantissa bit
 // mag & 1: the E2M1 value times 2^-126, the subnormal 0.5 included), exact.
 __device__ __forceinline__ float e2m1_signed_value(unsigned code) {

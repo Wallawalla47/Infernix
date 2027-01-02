@@ -249,10 +249,18 @@ infernix::PromptInput chat(const std::string& text, const std::string& earlier_r
     return input;
 }
 
+// Each more than 64 tokens with the template: with resident experts a shorter first turn is not split for the opener's
+// snapshot (ProgramImpl::plan_prefill's short_start), and its next turn would resume nothing.
 const char* const kChatTexts[] = {
-    "List three facts about lighthouses, one line each.",
-    "Explain in two sentences why bridges have expansion joints, and give one example of a famous bridge.",
-    "Write a short haiku about a harbour at dawn, then name the season it suggests and say why in one sentence."};
+    "List three facts about lighthouses, one line each. The first should be about how their light was made before "
+    "electricity, the second about how a sailor tells one lighthouse from the next at night, and the third about who "
+    "looked after them. Use plain words that a child of ten would know, and no numbers.",
+    "Explain in two sentences why bridges have expansion joints, and give one example of a famous bridge. Say what the "
+    "deck is made of, what happens to it between a cold winter night and a hot summer afternoon, and what would go "
+    "wrong if the builders had left no gap at all between its parts.",
+    "Write a short haiku about a harbour at dawn, then name the season it suggests and say why in one sentence. The "
+    "poem should mention the boats, the colour of the water and one sound, should not use the word morning, and should "
+    "end on an image of somebody who has been waiting there since before it was light."};
 
 int failures = 0;
 bool coupled = false; // differences are counted, not failed (the Engine runs the prefill-groups fast path)

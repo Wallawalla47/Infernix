@@ -3045,10 +3045,10 @@ void compute_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpe
     }
     if (use_wide) {
         // The tensor-core narrow kernels' prepare (prepare_x) encoded every token's x limbs already.
-        // Qwen4-35B-A3B's W4A4 call with one A4(x) a column, from kAllJobsMinColumns columns: its narrow jobs join the
+        // Qwen4-35B-A3B's W4A4 call encoded by the column, from kAllJobsMinColumns columns: its narrow jobs join the
         // wide tiles (the FP4 narrow kernels compute the wide route's bits, a4_nmma_call), so no narrow kernel runs.
         // Below that a call's experts are mostly narrow and the narrow kernels are the faster pass.
-        const bool all_jobs = !cpu && fetch == nullptr && source.a4_layer_input &&
+        const bool all_jobs = !cpu && fetch == nullptr && source.a4_shared_input &&
                               source.shape == moe::kQwen4_35BShape && dispatch.shared_first == 0x7FFFFFFF &&
                               route_columns >= moe::wide::kAllJobsMinColumns &&
                               a4_nmma_call(source, static_cast<int>(x.ne[1]), layout);

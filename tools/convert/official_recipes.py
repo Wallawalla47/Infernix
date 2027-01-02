@@ -905,9 +905,10 @@ def qwen4_35b_a3b_nvfp4(model, recipe, sources):
     ``nvfp4_mul`` banks in ``nvfp4_expert_rg16_v1``, the FP8 n-gram table written to its own volume, and every BF16
     tensor kept in its dtype, as recipe A builds Qwen3.8-Flash-Next (the same mathematics at other widths). The banks
     keep their activation scales and permit 4-bit activations; ``expert_a4_activations: optional`` makes 16-bit
-    expert activations the default (``--expert-a4-activations`` opts into the checkpoint's W4A4), since nothing says
-    the model was trained in 4-bit. Only the drafters are re-quantized: the MTP drafter's fused BF16 experts as
-    ``q4_g64_fp16``, and a bundled DFlash2 drafter (``--components ...,dflash2 --source dflash2=PATH``, RadixArk's
+    expert activations the default (``--expert-a4-activations`` opts into the checkpoint's W4A4). NVIDIA's checkpoint and
+    QUASAR's (quantization-aware training, a scale for each expert) take this recipe too. Only the drafters are
+    re-quantized: the MTP drafter's fused BF16 experts as ``q4_g64_fp16``, and a bundled DFlash2 drafter
+    (``--components ...,dflash2 --source dflash2=PATH``, RadixArk's
     Qwen4-35B-A3B-Dflash2) as Inkling 2 Mini's recommended companion stores its drafter: each layer's MLP (gate/up and
     down) NVFP4 at 16-bit activations (``_dflash2_nvfp4_mlp``), the other projections Q8 and the kernel projections,
     selector projection, norms and codebooks BF16 (``_dflash_drafters``). A drafter changes acceptance, never

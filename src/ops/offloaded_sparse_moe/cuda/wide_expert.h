@@ -323,7 +323,8 @@ struct ExpertsWorkspace {
     float* x_row_scale;           // [columns]
     std::int32_t* x_slot_entries; // [entries]: the entry of each dispatch value (column * top_k + slot, then
                                   // shared_first + column): the x terms' rows a column writes; a Qwen4-35B-A3B W4A4
-                                  // call's per-column A4(x) rows (MoeExpertSource::a4_layer_input) likewise
+                                  // call's per-column A4(x) rows likewise
+    float* x_slot_scales;         // [entries]: with them, the gate input scale of each dispatch value's expert
     std::uint8_t* h_terms_plane;  // [entries][h_terms_row_bytes(shape, h terms)]
     float* h_row_scale;           // [entries]
     // kLossless: lossless_experts_bytes(shape, max_jobs, entries) (moe_layer.cu's lossless_expert.cuh)
@@ -427,8 +428,8 @@ struct Call {
     const void* descriptors                   = nullptr;
     std::int32_t passes                       = 0;
     std::int32_t mean_job_columns             = 0; // routed entries / routed jobs (kWarpTile64MinColumns' rule)
-    // W4A4: prepare wrote every dispatched entry's A4(x) row (narrow entries' too: MoeExpertSource::a4_layer_input), so
-    // the FP4 narrow kernels need no encode of their own in this call.
+    // W4A4: prepare wrote every dispatched entry's A4(x) row (narrow entries' too: the per-column encode), so the FP4
+    // narrow kernels need no encode of their own in this call.
     bool x_all_entries                        = false;
     // Every job takes the wide route (prepare's all_jobs): the call's narrow kernels have nothing to compute.
     bool all_jobs                             = false;
@@ -459,7 +460,7 @@ struct Call {
 // Plans the call's wide work tiles in passes of `pass_jobs` jobs (the passes moe_experts stages),
 // quantizes x for every wide entry and stages the TMA descriptors (W4A4), or encodes every token's
 // x limbs (W4A16; `x_limbs_encoded`: the tensor-core narrow kernels' prepare already did, in the same
-// encoding). `all_jobs` (Qwen4-35B-A3B's W4A4 calls with a4_layer_input, whose FP4 narrow kernels compute the wide
+// encoding). `all_jobs` (Qwen4-35B-A3B's W4A4 calls with a4_shared_input, whose FP4 narrow kernels compute the wide
 // route's bits): every job's tiles, whatever its column count, so the call runs no narrow kernel. Enqueued on `stream`.
 [[nodiscard]] Call prepare(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source,
                            std::int32_t top_k, std::int32_t max_jobs, std::int32_t pass_jobs,

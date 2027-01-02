@@ -32,6 +32,7 @@ from .qwen3_5 import _Builder, _f32, _fixed, _positive, _rope_source, vision_con
 from .resources import load_resources
 from .sources.logical import LogicalSource
 from .sources.modelopt import (
+    fp32_reciprocal,
     dequantize_fp8_block128,
     fp8_block_matrix_raw,
     fp8_block_matrix_words,
@@ -309,9 +310,13 @@ def import_fp8_expert_bank(request: PrepareRequest) -> PreparedMethod:
     return request.job(produce=produce)
 
 
-def _expert_input_scales(store: SafetensorsSource, prefix: str, experts: int, *, single: bool = False) -> LogicalSource:
+def _expert_input_scales(store: SafetensorsSource, prefix: str, experts: int, *, single: bool = False,
+                         packed: bool = False) -> LogicalSource:
     """FP32 ``[experts, 3]`` activation global scales in (gate, up, down) order, as stored; ``single``: one gated
-    expert's (``{prefix}gate_proj.input_scale``, a shared expert bank's [1, 3])."""
+    expert's (``{prefix}gate_proj.input_scale``, a shared expert bank's [1, 3]). ``packed``: a compressed-tensors
+    export's ``input_global_scale`` divisors, as their FP32 reciprocals."""
+
+    field = "input_global_scale" if packed else "input_scale"
 
     cache: list[torch.Tensor] = []
 
@@ -320,7 +325,7 @@ def _expert_input_scales(store: SafetensorsSource, prefix: str, experts: int, *,
             words = []
             for e in range(experts):
                 for role in ("gate", "up", "down"):
-                    name = f"{prefix}{role}_proj.input_scale" if single else f"{prefix}{e}.{role}_proj.input_scale"
+                    name = f"{prefix}{role}_proj.{field}" if single else f"{prefix}{e}.{role}_proj.{field}"
                     info = store.describe(name)
                     if info.dtype != "F32" or prod(info.shape) != 1:
                         raise ValueError(f"{name}: expected one FP32 scalar")
@@ -328,11 +333,11 @@ def _expert_input_scales(store: SafetensorsSource, prefix: str, experts: int, *,
                     # The runtime binds activation calibration only when positive and finite (src/models/qwen4/load.cpp).
                     if not bool(torch.isfinite(word)) or float(word) <= 0:
                         raise ValueError(f"{name}: an activation scale must be positive and finite, not {float(word)!r}")
-                    words.append(word)
+                    words.append(fp32_reciprocal(store, name) if packed else word)
             cache.append(torch.stack(words))
         return cache[0][begin:end]
 
-    return LogicalSource((experts, 3), f"{store.path}:{prefix}*.input_scale", read)
+    return LogicalSource((experts, 3), f"{store.path}:{prefix}*.{field}", read)
 
 
 # ---------------------------------------------------------------------------- builder
@@ -504,13 +509,14 @@ class _Qwen4Builder(_Builder):
             self.model.add(Parameter(p + "experts", (e, h, ir), bank, None, (ffn_input,), "fp8_e4m3fn_b128",
                                      residency="text"))
             return
-        # ModelOpt W4A4 banks carry each matrix's activation scale; a weight-only compressed-tensors
-        # bank (weight_packed) has none and is W4A16 (design §16.2.1).
+        # A W4A4 bank carries each matrix's activation scale; a weight-only one has none and is W4A16
+        # (design §16.2.1). compressed-tensors exports (weight_packed) come in both kinds.
         packed = store.has(sp + "experts.0.gate_proj.weight_packed")
         bank = ExpertBankSource((e, h, ir), f"{store.path}:{sp}experts", store, sp + "experts.", packed=packed)
         self.model.add(Parameter(p + "experts", (e, h, ir), bank, None, (ffn_input,), "nvfp4_mul", residency="text"))
-        if not bank.weight_only:  # a weight-only ModelOpt bank (no input_scale tensors) has no scales to bind
-            self.model.add(Parameter(p + "expert_input_scales", (e, 3), _expert_input_scales(store, sp + "experts.", e),
+        if not bank.weight_only:  # a weight-only bank has no scales to bind
+            self.model.add(Parameter(p + "expert_input_scales", (e, 3),
+                                     _expert_input_scales(store, sp + "experts.", e, packed=packed),
                                      None, (), "fp32", residency="text"))
         if shared_bank:
             if shared != ir or packed:

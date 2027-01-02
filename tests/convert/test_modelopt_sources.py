@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
 
 from tools.artifact.codecs.nvfp4_expert import decode_nvfp4_expert_bank_words
-from tools.convert.sources.modelopt import fp8_block_matrix_words, nvfp4_expert_bank
+from tools.convert.sources.modelopt import fp8_block_matrix_words, nvfp4_expert_bank, nvfp4_packed_matrix_words
 from tools.convert.sources.safetensors import SafetensorsSource
 
 
@@ -88,3 +89,37 @@ def test_an_mxfp8_weight_must_have_exactly_the_declared_shape(tmp_path):
     with SafetensorsSource(wide) as store:
         with pytest.raises(ValueError, match="F8_E4M3"):
             mxfp8_matrix_source(store, "m", (n, k))
+
+
+@pytest.mark.parametrize("w4a4", [False, True])
+def test_a_compressed_tensors_matrix_stores_its_divisors_as_multipliers(tmp_path, w4a4):
+    g = torch.Generator().manual_seed(5)
+    n, k = 32, 64
+    codes = torch.randint(0, 256, (n, k // 2), generator=g, dtype=torch.uint8)
+    scales = torch.randint(0, 0x7F, (n, k // 16), generator=g, dtype=torch.uint8)
+    tensors = {"m.weight_packed": codes, "m.weight_scale": scales.view(torch.float8_e4m3fn),
+               "m.weight_global_scale": torch.tensor([3058.0], dtype=torch.float32)}
+    if w4a4:
+        tensors["m.input_global_scale"] = torch.tensor([739.4269], dtype=torch.float32)
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    with SafetensorsSource(tmp_path) as store:
+        words = nvfp4_packed_matrix_words(store, "m", (n, k))
+    assert torch.equal(words.codes, codes) and torch.equal(words.scales, scales)
+    assert words.weight_scale_2.item() == np.float32(1) / np.float32(3058.0)
+    if w4a4:
+        assert words.input_scale.item() == np.float32(1) / np.float32(739.4269)
+    else:
+        assert words.input_scale is None
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("inf"), float("nan"), 1e-45])
+@pytest.mark.parametrize("field", ["weight_global_scale", "input_global_scale"])
+def test_a_compressed_tensors_divisor_needs_a_finite_reciprocal(tmp_path, field, bad):
+    tensors = {"m.weight_packed": torch.zeros(16, 8, dtype=torch.uint8),
+               "m.weight_scale": torch.zeros(16, 1, dtype=torch.uint8).view(torch.float8_e4m3fn),
+               "m.weight_global_scale": torch.ones(1), "m.input_global_scale": torch.ones(1)}
+    tensors["m." + field] = torch.tensor([bad], dtype=torch.float32)
+    save_file(tensors, str(tmp_path / "model.safetensors"))
+    with SafetensorsSource(tmp_path) as store:
+        with pytest.raises(ValueError, match=field):
+            nvfp4_packed_matrix_words(store, "m", (16, 16))

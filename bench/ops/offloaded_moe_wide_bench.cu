@@ -43,12 +43,13 @@
 // resident pass. --graph times the call as the engine runs it: captured in a CUDA graph (its passes' programmatic
 // dependencies are captured edges; eager launches serialize every kernel) and replayed, with the call's x encoding
 // (moe_experts_prepare, which the engine runs on a side stream beside the router) done before the timed interval.
-// --columns-per-expert C routes uniformly instead (every used expert gets exactly C columns while
-// 10 T / C <= 512); --split-scales gives every expert distinct gate and up input scales, which keeps
-// experts of more than eight columns off the wide route (W4A4 only). --layer-input-scales gives every expert the first one's
-// input scales (Qwen4-35B-A3B's checkpoint: one gate/up and one down value a layer; at --geometry 35b the call then
-// quantizes A4(x) once per column, MoeExpertSource::a4_layer_input). --distinct N draws N distinct records (default 16,
-// repeated over the experts, so most weight reads hit L2); the expert count (256 at 35b) reads every record from DRAM.
+// --columns-per-expert C routes uniformly instead (every used expert gets exactly C columns while 10 T / C <= 512);
+// --split-scales gives every expert distinct gate and up input scales, which keeps experts of more than eight
+// columns off the wide route (W4A4 only). --layer-input-scales gives every expert the first one's input scales
+// (NVIDIA's and RadixArk's Qwen4-35B-A3B checkpoints: one gate/up and one down value a layer, so a --geometry 35b
+// call quantizes A4(x) once per column), else each expert has its own (QUASAR's). --distinct N draws N distinct
+// records (default 16, repeated over the experts, so most weight reads hit L2); the expert count (256 at 35b) reads
+// every record from DRAM.
 
 #include "infernix/ops/offloaded_sparse_moe.h"
 
@@ -99,7 +100,7 @@ struct Options {
     int fill_workspace    = -1;     // --fill-workspace <byte>: the workspace set to that byte before each width's calls
     int columns_per_expert = 0;     // > 0: uniform routing, every used expert has exactly this many columns
     bool split_scales      = false; // distinct gate and up input scales: no expert takes the wide route
-    bool layer_input       = false; // one gate/up and one down input scale for every expert (Qwen4-35B-A3B's checkpoint)
+    bool layer_input       = false; // one gate/up and one down input scale for every expert (NVIDIA's Qwen4-35B-A3B)
     std::string geometry   = "flash-next"; // --geometry: flash-next, 122b or 35b
     bool ggml              = false; // --bank ggml: GGUF records
     QType ggml_gate_up     = QType::GGML_IQ3_S;
@@ -525,7 +526,6 @@ void run_point(Fixture& fixture, int tokens, const Options& options, bench::L2Fl
         // W4A4 experts sharing their input scales (the default here, as in NVIDIA's exports) take the tensor-core
         // narrow kernels in calls of at most eight columns (--split-scales: the one-column kernels).
         source.a4_shared_input = !options.a16 && !options.split_scales;
-        source.a4_layer_input  = source.a4_shared_input && options.layer_input && options.geometry == "35b";
         source.narrow_a16           = options.narrow_a16;
         Tensor tx(x.p, DType::BF16, {g_geometry.shape.hidden, tokens});
         Tensor out(outputs.p, DType::BF16, {g_geometry.shape.hidden, entries});

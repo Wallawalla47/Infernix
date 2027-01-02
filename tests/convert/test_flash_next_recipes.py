@@ -4,6 +4,8 @@ the dense projection classes that dominate per-token weight reads and leaves the
 C (weight-only exports) is selected by its W4A16 banks."""
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -104,10 +106,13 @@ def test_recipe_b_adds_q8_for_the_dense_classes_only() -> None:
         assert (chosen.format, chosen.method) == (Q8, grouped_absmax), name
 
 
-def _weight_only_model() -> Model:
+UNSCALED = SimpleNamespace(has=lambda name: False)  # a store whose matrices carry no activation scale
+
+
+def _packed_model(store) -> Model:
     model = _model()
     del model.parameters[BANK]
-    bank = ExpertBankSource((2, 4, 64), BANK, None, "experts.", packed=True)
+    bank = ExpertBankSource((2, 4, 64), BANK, store, "experts.", packed=True)
     model.add(Parameter(BANK, (2, 4, 64), bank, inputs=("input",)))
     return model
 
@@ -116,7 +121,7 @@ def test_weight_only_experts_take_recipe_c_and_modelopt_ones_recipes_a_and_b() -
     # A weight-only bank has no activation scales: recipes A and B (W4A4) refuse it, recipe C (W4A16)
     # refuses a ModelOpt bank.
     for recipe_function in (qwen3_8_flash_next_nvfp4, qwen3_8_flash_next_nvfp4_dense8):
-        model = _weight_only_model()
+        model = _packed_model(UNSCALED)
         with pytest.raises(ValueError, match="recipe C"):
             recipe_function(model, Recipe(model), {})
     model = _model()
@@ -244,7 +249,7 @@ def test_fp4_local_recipe_keeps_the_mxfp8_words_and_defaults_the_experts_to_a16(
             chosen = _only(selections, name)
             assert (chosen.format, chosen.method) == ("bf16", cast_direct), name
     with pytest.raises(ValueError, match="ModelOpt NVFP4 experts"):
-        weight_only = model(ExpertBankSource((2, 4, 64), BANK, None, "experts.", packed=True))
+        weight_only = model(ExpertBankSource((2, 4, 64), BANK, UNSCALED, "experts.", packed=True))
         qwen3_8_flash_next_fp4_local(weight_only, Recipe(weight_only), {"base": None})
     with pytest.raises(ValueError, match="NVFP4 n-gram table"):
         fp8_table = model(ExpertBankSource((2, 4, 64), BANK, None, "experts."), table="fp8_e4m3fn")
@@ -505,3 +510,17 @@ def test_dflash2_companion_recipe_refuses_other_models() -> None:
     # An external Use names a parameter of the target, never one of the companion's own.
     with pytest.raises(ValueError, match="external Use"):
         Recipe(_companion(external_uses=(("dflash2/feature_projection", "dflash2/final_hidden"),)))
+
+
+def test_a_compressed_tensors_w4a4_bank_takes_recipe_a_and_not_recipe_c() -> None:
+    # QUASAR's Qwen4-35B-A3B NVFP4 export: weight_packed matrices that carry activation scales.
+    scaled = SimpleNamespace(has=lambda name: name.endswith(".input_global_scale"))
+    model = _packed_model(scaled)
+    recipe = Recipe(model)
+    qwen3_8_flash_next_nvfp4(model, recipe, {})
+    chosen = _only(recipe.selections, BANK)
+    assert (chosen.format, chosen.layout, chosen.method) == ("nvfp4_mul", "nvfp4_expert_rg16_v1", import_expert_bank)
+    assert recipe.policies[(BANK, "input")] == "AllowA4"
+    model = _packed_model(scaled)
+    with pytest.raises(ValueError, match="weight-only"):
+        qwen3_8_flash_next_nvfp4_orcarouter(model, Recipe(model), {"base": None})
