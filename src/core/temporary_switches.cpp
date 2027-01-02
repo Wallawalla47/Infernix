@@ -43,8 +43,8 @@ constexpr Registration kSwitches[] = {
     // (runtime/expert_offload/expert_offload.cpp, cpu_probe_detail; candidates §11.2 OR-08).
     {"INFERNIX_TMP_CPU_PROBE_DETAIL", Scope::All, Kind::Flag, "2026-10-25"},
     // The expert offload stack's placement switches (offload()).
-    {"INFERNIX_TMP_LINK_SHARE", Scope::All, Kind::Value, "2026-10-25"},
-    {"INFERNIX_TMP_CPU_PLACEMENT", Scope::All, Kind::Value, "2026-10-25"},
+    {"INFERNIX_TMP_LINK_SHARE", Scope::Offloaded, Kind::Value, "2026-10-25"},
+    {"INFERNIX_TMP_CPU_PLACEMENT", Scope::Offloaded, Kind::Value, "2026-10-25"},
     {"INFERNIX_TMP_STAGING_SLOTS", Scope::All, Kind::Value, "2026-10-25"},
 
     // Debug diagnostic: the prefill projection inputs' FP16 headroom scan, written to this path
@@ -54,12 +54,12 @@ constexpr Registration kSwitches[] = {
     // n experts per layer and lane each eviction spares while another resident is left
     // (runtime/expert_offload/route_predictor.h; candidates §13 PUB-22; A/B only after its replay
     // gains 3 points). Same bits (placement only).
-    {"INFERNIX_TMP_ROUTE_PROTECT", Scope::All, Kind::Value, "2026-10-25"},
+    {"INFERNIX_TMP_ROUTE_PROTECT", Scope::Offloaded, Kind::Value, "2026-10-25"},
     // =<rounds>: the replay bench (candidates §8.5 CF-03). The expert residency freezes after that many
     // rounds (its loads landed, then no admission, eviction, landing or prompt seed); Flash-Next's MTP
     // width cost keeps its prior, so greedy rounds repeat across runs; its release log reports the
     // decode rounds' device time and the CPU waits inside it (core/round_clock.h). Same bits.
-    {"INFERNIX_TMP_REPLAY_BENCH", Scope::All, Kind::Value, "2026-10-25"},
+    {"INFERNIX_TMP_REPLAY_BENCH", Scope::Offloaded, Kind::Value, "2026-10-25"},
     // Flash-Next elastic KV: the idle shrink also runs while requests decode (after kKvIdleShrink without
     // an admission or release), releasing idle conversations' host-backed device blocks so the free top
     // returns to the expert frames (models/qwen4/program/expert_state.cpp apply_vram_target;
@@ -89,7 +89,7 @@ constexpr Registration kSwitches[] = {
     {"INFERNIX_TMP_CONTINUING_PROMPT", Scope::All, Kind::Value, "2026-10-25"},
     // Diagnostic (2026-10-29): =<MB/s>; the artifact read queues (core/direct_read_queue.cpp) hold each finished read
     // until a device of that rate would have delivered it, to measure the SSD tier on a slower drive. Same bits.
-    {"INFERNIX_TMP_SSD_MBPS", Scope::All, Kind::Value, "2026-10-29"},
+    {"INFERNIX_TMP_SSD_MBPS", Scope::Offloaded, Kind::Value, "2026-10-29"},
 };
 constexpr std::size_t kCount = std::size(kSwitches);
 
@@ -269,19 +269,23 @@ std::string describe(Scope scope) {
     if ((static_cast<unsigned>(scope) & static_cast<unsigned>(Scope::Qwen3_5)) != 0) {
         (void)gw_shape();
     }
-    // The offloaded-expert switches act on the Qwen families alone: Inkling 2 neither parses nor reports them.
-    const bool offload_families = (static_cast<unsigned>(scope) & static_cast<unsigned>(Scope::All)) != 0;
-    if (offload_families) { (void)continuing_prompt(); }
+    const auto listed = [scope](const Registration& r) {
+        return (static_cast<unsigned>(r.scope) & static_cast<unsigned>(scope)) != 0;
+    };
+    // The continuing-turn switch acts on the Qwen families alone.
+    if (listed(kSwitches[index_of("INFERNIX_TMP_CONTINUING_PROMPT")])) { (void)continuing_prompt(); }
+    // A model refuses the offload switches it reads and no others: Inkling 2 reads none.
+    for (const auto& error : offload().errors) {
+        if (listed(kSwitches[index_of(std::string_view(error).substr(0, error.find('=')))])) {
+            throw std::invalid_argument(error + ": not a valid value (core/temporary_switches.h)");
+        }
+    }
     std::string out;
     for (std::size_t i = 0; i < kCount; ++i) {
-        if ((static_cast<unsigned>(kSwitches[i].scope) & static_cast<unsigned>(scope)) == 0) { continue; }
+        if (!listed(kSwitches[i])) { continue; }
         if (kSwitches[i].kind == Kind::Flag) { (void)flag(kSwitches[i].name); }
         if (!out.empty()) { out += " | "; }
         out += std::string(kSwitches[i].name) + "=" + (values[i] ? *values[i] : std::string("unset"));
-    }
-    if (const OffloadSwitches& offloaded = offload(); offload_families && !offloaded.errors.empty()) {
-        out += "; ignored (invalid):";
-        for (const auto& error : offloaded.errors) { out += " " + error; }
     }
     return out;
 }

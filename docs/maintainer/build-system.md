@@ -118,7 +118,7 @@ the launcher without a UI.
 | `artifact/` | `infernix_artifact` |
 | `text/` | `infernix_text`, including bundled utf8proc C source |
 | `media/` | `infernix_media_decode`, `infernix_media_pdf` |
-| `ops/` | `infernix_ops`, `infernix_nvfp4_non_rdc` |
+| `ops/` | `infernix_ops`, `infernix_ops_relocatable` |
 | `models/` | `infernix_model_loading`, `infernix_model_runtime` |
 | `runtime/` | `infernix_runtime_support`, `infernix_engine` and its `infernix::engine` alias |
 | `product/` | media acquisition, prompt input and logging libraries |

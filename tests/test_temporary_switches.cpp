@@ -1,7 +1,10 @@
-// INFERNIX_TMP_CONTINUING_PROMPT (core/temporary_switches.h): describe(), which every Qwen-family Engine start calls,
-// parses it, so a malformed value fails the start instead of the first offloaded prompt pass, and a fraction in (0, 1]
-// is read as given (unset: 0); Inkling 2's list leaves it out. The CTest entries set the variable; the argument is
-// "malformed" or the fraction expected.
+// The switch table (core/temporary_switches.h) as Engine starts see it through describe():
+// - INFERNIX_TMP_CONTINUING_PROMPT: a malformed value fails a Qwen-family start instead of the first offloaded
+//   prompt pass, and a fraction in (0, 1] is read as given (unset: 0).
+// - Mistral 5 Nano's list names the offload switches its Program reads, and a malformed offload value fails its
+//   start and a Qwen family's.
+// - Inkling 2's list leaves all of these out, whatever their values.
+// The CTest entries set the variables; the argument is "malformed", "offload-malformed" or the fraction expected.
 
 #include "core/temporary_switches.h"
 
@@ -12,7 +15,7 @@
 int main(int argc, char** argv) {
     namespace switches = infernix::temporary_switches;
     if (argc != 2) {
-        std::cerr << "usage: infernix_temporary_switches_test malformed|<expected fraction>\n";
+        std::cerr << "usage: infernix_temporary_switches_test malformed|offload-malformed|<expected fraction>\n";
         return 2;
     }
     const std::string expected = argv[1];
@@ -29,6 +32,31 @@ int main(int argc, char** argv) {
         }
     } catch (const std::invalid_argument& error) {
         std::cerr << "describe(Inkling2) refused an offload switch's value: " << error.what() << '\n';
+        return 1;
+    }
+    if (expected == "offload-malformed") {
+        for (const auto scope : {switches::Scope::Mistral5, switches::Scope::All}) {
+            try {
+                const std::string listed = switches::describe(scope);
+                std::cerr << "describe() accepted a malformed offload switch: " << listed << '\n';
+                return 1;
+            } catch (const std::invalid_argument&) {}
+        }
+        std::cout << "PASS temporary switches\n";
+        return 0;
+    }
+    // Nano's start reads no continuing-turn fraction and no staging slot count.
+    const std::string nano = switches::describe(switches::Scope::Mistral5);
+    for (const char* name : {"INFERNIX_TMP_LINK_SHARE=", "INFERNIX_TMP_CPU_PLACEMENT=", "INFERNIX_TMP_ROUTE_PROTECT=",
+                             "INFERNIX_TMP_REPLAY_BENCH=", "INFERNIX_TMP_SSD_MBPS="}) {
+        if (nano.find(name) == std::string::npos) {
+            std::cerr << "Mistral 5 Nano's switches lack " << name << ": " << nano << '\n';
+            return 1;
+        }
+    }
+    if (nano.find("INFERNIX_TMP_STAGING_SLOTS") != std::string::npos ||
+        nano.find("INFERNIX_TMP_CONTINUING_PROMPT") != std::string::npos) {
+        std::cerr << "Mistral 5 Nano lists a switch it does not read: " << nano << '\n';
         return 1;
     }
     try {

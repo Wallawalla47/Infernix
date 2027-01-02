@@ -181,7 +181,7 @@ struct EnginePlanVram {
     // and kv_bytes are its floor, which the fit counts, and this the most tokens it can reach (the graph reserve's
     // unspent part backing pages). Empty elsewhere: kv_tokens is the start's.
     std::optional<std::uint32_t> kv_tokens_max;
-    // An elastic KV pool (Qwen4 with offloaded experts, no --kv-top-up): kv_bytes is the pool at --max-context, the
+    // An elastic KV pool (Qwen4 with offloaded experts): kv_bytes is the pool at --max-context, the
     // ceiling it can grow to by borrowing from the expert cache, while the start maps only this (the base pages, what
     // planned_bytes counts). Empty elsewhere: kv_bytes is what the start maps.
     std::optional<std::uint64_t> kv_mapped_bytes;

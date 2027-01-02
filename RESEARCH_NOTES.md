@@ -6,7 +6,7 @@ tried and on what evidence, instead of rebuilding the same candidate. Every numb
 boundary was: a complete public Op, a kernel inside it, or a one-side probe. The reports under
 `docs/performance/` own published results; this file does not replace them.
 
-## The two Q5 parent shapes
+## The two Q5 parent shapes (removed)
 
 These two shapes sit next to each other in `ops/linear/q5/q5_rowsplit_gemm_simt.cuh` and are easy to
 describe wrongly, which has already happened once in this branch's own documents. Both are used by the two
@@ -62,7 +62,7 @@ number lives: the one-side probe rows are the R7 round's probe logs
 The current band ends were decided in the review round from a complete-Op comparison with its raw CSVs in
 this bundle (`data/raw_s2/`, `data/raw_s2b/`), not from the numbers above.
 
-## Q5 split4 band ends, per parent
+## Q5 split4 band ends, per parent (removed)
 
 The split4 shape is the Q5 parent mechanism for the low column counts of both fused projections, and the
 two parents end their bands at different counts because their row counts differ (12288 against 7168):
@@ -263,7 +263,7 @@ but the record kernel slowed from 9.7 to 11.2 us behind the prefetch traffic and
 3.4 us node sits on the dependency chain. The remaining upside, under 1 % per round, needs the
 prefetch fused into the GDN kernels across Op ownership, and was not pursued.
 
-## 8-bit P×V in the fast INT8 prompt kernel (opt-in, `--int8-prefill-8bit-pv`)
+## 8-bit P×V in the fast INT8 prompt kernel (the opt-in `--int8-prefill-8bit-pv` is removed)
 
 The fast INT8 prompt kernel accumulates P×V on FP16 Tensor Cores (FP32 accumulation, 209.5
 TFLOPS on RTX 5090). The opt-in variant multiplies P' = P × (V group scale), quantized per row,

@@ -15,9 +15,11 @@
 model = "Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix-00001-of-00003.infernix"
 ngram-volume = "Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix.ngram"
 kv-dtype = "int8"
-spec = "mtp"
+# DFlash2 when its drafter, Qwen3.8-Flash-Next-DFlash2-Infernix.infernix, is the only one in the model's folder
+# (or draft-model names it), else the model's MTP drafter (docs/cli.md#recommended-settings-per-model).
+spec = "auto"
 draft-tokens = "auto"
-lm-head-draft = true
+# draft-model = "Qwen3.8-Flash-Next-DFlash2-Infernix.infernix"
 
 [serve]
 max-context = 262144

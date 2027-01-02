@@ -95,6 +95,14 @@ foreach(name value IN ZIP_LISTS malformed_names malformed_values)
   set_tests_properties(infernix_temporary_switches_${name}_test PROPERTIES
     ENVIRONMENT "INFERNIX_TMP_CONTINUING_PROMPT=${value}")
 endforeach()
+# A malformed offload switch fails the start of each model that reads it.
+set(offload_names link_share cpu_placement)
+set(offload_values INFERNIX_TMP_LINK_SHARE=banana INFERNIX_TMP_CPU_PLACEMENT=sideways)
+foreach(name value IN ZIP_LISTS offload_names offload_values)
+  add_test(NAME infernix_temporary_switches_${name}_test COMMAND infernix_temporary_switches_test offload-malformed)
+  set_property(TEST infernix_temporary_switches_${name}_test APPEND PROPERTY LABELS cpu)
+  set_tests_properties(infernix_temporary_switches_${name}_test PROPERTIES ENVIRONMENT "${value}")
+endforeach()
 
 # The prefill expert stream's gated plans with copy-ahead (candidates BX-09): slots, tables and record bytes; CSF banks'
 # records expanded in their slots; CSF banks of layers bound to one parent compressed once (RX-1074).

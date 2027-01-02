@@ -1,10 +1,8 @@
 # Qwen3.8-Flash-Next on one RTX 5090: design
 
-**Status: design proposal, partly implemented.** [§19.1](#191-implementation-status-and-handoff) lists what exists
-and what needs the target machine. This is a temporary planning document for the
-Qwen3.8-Flash-Next product change. When the implementation lands, its stable content moves into
-the active authorities named in [§20](#20-documentation-and-authority-changes) and this file is
-removed.
+**Status: design document of the Qwen3.8-Flash-Next product change.** It was written as the plan and is partly a
+working log: [§19.1](#191-implementation-status-and-handoff) lists what existed at its date. Where it differs from
+the [guide](../qwen3_8-flash-next.md), `--help` or the code, those are current.
 
 **Revision 2026-10-03.** This version was revised after an expert review for implementability and
 peak performance on the target hardware, and after three requirement changes: NVIDIA's quantized
@@ -12242,7 +12240,7 @@ weight, against Basalt's 2.5 with a scale per 32), from `lm_head`'s source value
 its own factor in every group; the stretch removes that row-to-row bias (Basalt's `fit_group<true>`).
 They are the artifact's last objects; the loader binds a copy only for the path that reads it.
 
-**The Op** (`ops::screened_head_top` and `ops::screened_head_logits`, `src/ops/screened_head/`):
+**The Op** (`ops::screened_head_top`, `_candidates` and `_rows`, `src/ops/screened_head/`):
 - **Screen.** One persistent CTA per SM over 16-row items, four warps splitting K, a four-stage
   cp.async ring of 11.5 KB items (the codes in 656-byte rows so a quad's words fall on distinct
   banks), int8 m16n8k32 MMAs: the row-split packing's four codes per byte become A fragments with two
@@ -12258,10 +12256,8 @@ They are the artifact's last objects; the loader binds a copy only for the path 
 - **Selection.** One CTA per column: the rows within 5 logits of the best screen score, at most 64,
   the best first and at least the ranks needed, by 8-bit radix selection on (score, row) keys when the
   count is out of bounds; deterministic.
-- **Exact rows.** The proposal head's and an 8-bit head's rows by warps in `projection_fp32`'s narrow
-  order; a BF16 head's through `projection_fp32`'s own tensor-core tile over the listed rows (the
-  sliced-K kernel's `weight_row` / `skip_tile` hooks), so a rescored (row, column) carries the exact
-  head's bits.
+- **Exact rows.** A warp per listed row and column: the proposal head's and an 8-bit head's rows in
+  `projection_fp32`'s narrow order, a BF16 head's in FP32 over the warp's 16-byte chunks.
 - **Drafts.** The top form returns the top 1 or 4 rows by their exact BF16 logits (argmax and
   `top_logprobs`' tie rule) with log-probabilities whose normalizer counts the other rows at their
   screen scores raised by v / 2: the fit leaves e = s + eps with eps about independent of s, so

@@ -817,7 +817,7 @@ tables, registrations, tile plans and tests in the census. All new fast-path reg
 | Item | On the 35B | Where |
 |---|---|---|
 | Static ablation | `--ablate`, attention and MLP lanes of every layer, cut inside the HC injects | Phase 6 |
-| Dynamic ablation | `--dynamic-ablation on`: the per-request gate at user-turn ends, sticky conversations, saved turn scores, prefix-cache separation; `tools/ablate` fitting; a published refusal-cut sidecar with a gate | Phase 6, sidecar in Phase 7 |
+| Dynamic ablation | `--dynamic-ablation on`: the per-request gate at user-turn ends, sticky conversations, saved turn scores, prefix-cache separation; `tools/ablate` fitting; a published refusal gate (`ablation/gate-v1/gate.safetensors`) | Phase 6, gate in Phase 7 |
 | LoRA | `--lora` HF PEFT up to rank 128 on every route and artifact (resident or offloaded), with drafting; terms in the projection epilogues (ranks ≤ 64 on prompts); not the router or routed experts | Phase 4 hooks, Phase 6 |
 | Loop adapter | `--loop-adapter`, `--loop-passes`, `--loop-prompt-split` where offered, with ablation and LoRA in any mix (two-part LoRA B) | Phase 6 (if one is published for the model) |
 

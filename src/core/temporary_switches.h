@@ -26,6 +26,7 @@ enum class Scope : std::uint8_t {
     All      = 3, // both Qwen families (the shared expert offload stack and what only they run)
     Inkling2 = 4, // Inkling2LoopForCausalLM
     Mistral5 = 8,
+    Offloaded = 11, // both Qwen families and Mistral 5 Nano (the expert offload parts Nano's Program runs too)
     MuseGlimmer = 16,
     Every    = 31, // every family (core code each Program runs, such as the decode graphs' builder)
 };
@@ -39,8 +40,8 @@ enum class Scope : std::uint8_t {
 // A finite number in [lo, hi], `fallback` when unset.
 [[nodiscard]] double number(std::string_view name, double fallback, double lo, double hi);
 
-// The registered switches `scope` lists, as NAME=value (unset: "unset") separated by " | ", followed
-// by the expert offload switches' ignored values when there are any (OffloadSwitches::errors).
+// The registered switches `scope` lists, as NAME=value (unset: "unset") separated by " | ". Throws
+// std::invalid_argument on a malformed flag or offload switch among them (OffloadSwitches::errors).
 [[nodiscard]] std::string describe(Scope scope = Scope::All);
 
 // ---------------------------------------------------------------------------------------------
@@ -60,12 +61,14 @@ struct GwShape {
 };
 [[nodiscard]] GwShape gw_shape();
 
-// The expert offload stack's switches (Qwen3.8-Flash-Next's Program and runtime::expert_offload's
-// ExpertOffload, which serves Qwen3.5's offloaded Programs). They change where a miss is served, which
+// The expert offload stack's switches (Qwen3.8-Flash-Next's Program, runtime::expert_offload's
+// ExpertOffload, which serves Qwen3.5's offloaded Programs, and Mistral 5 Nano's CPU assist, which reads the
+// link share and the CPU placement). They change where a miss is served, which
 // threads run where, which experts the cache admits and how many staging slots a call gets: placement
 // only, so every output bit is unchanged (Flash-Next design §16.2: a CPU-served expert equals the
-// GPU's). Unlike the other switches, a malformed value is ignored (the default runs) and listed by
-// describe(); runtime/expert_offload/expert_offload.h applies them (link_share_256, cpu_placement).
+// GPU's). Their readers never throw (some are noexcept): a malformed value is recorded in `errors`, and
+// describe() fails the start of a model that lists the switch. runtime/expert_offload/expert_offload.h applies
+// them (link_share_256, cpu_placement).
 //
 //   INFERNIX_TMP_LINK_SHARE       auto | <share in (0, 1]> | divisor   Strata's measured link share instead
 //                                 of the default split (Flash-Next §19.3.12): the link keeps
@@ -92,7 +95,7 @@ struct OffloadSwitches {
 
     std::int32_t staging_slots = 0; // 0: the width rule
 
-    // The values that could not be parsed (NAME=value), which run the default.
+    // The values that could not be parsed (NAME=value).
     std::vector<std::string> errors;
 };
 [[nodiscard]] const OffloadSwitches& offload();

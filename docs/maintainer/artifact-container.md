@@ -227,7 +227,7 @@ directly. A complete JSON example is in section 12.
 ### 4.2 Component record
 
 The keys of `components` are component IDs. `text` is the main model; the currently optional components
-use `vision`, `mtp`, `dflash` and `dflash2`. New actual architectures or backends can use the same record
+use `vision`, `mtp`, `dflash`, `dflash2`, `dspark`, `dspine` and `dspine2`. New actual architectures or backends can use the same record
 structure, with the corresponding compiled code interpreting their ID and config.
 
 | Field | Type / required | Meaning |
@@ -391,6 +391,7 @@ the fixed group size, scale type and decoding rules are defined directly by that
 | q8_g32_fp16 | Codes `[-127,127]`, G32, FP16 multiplier |
 | nvfp4 | E2M1 codes, G16 E4M3FN block scale, FP32 weight divisor |
 | fp8_e4m3fn_row_bf16 | E4M3FN codes, one BF16 multiplier per row |
+| fp8_e4m3fn_row_f32 | E4M3FN codes, one FP32 multiplier per row |
 
 The FP16/BF16 at the end of a quantized name denotes the scale type. Activation compute permissions are
 expressed in uses.
@@ -409,7 +410,7 @@ the same, and the generation method is recorded in the recipe/provenance.
 | contiguous_le_v1 | bf16/fp32/int32, rank 0..16 | 256 |
 | row_split_k128_v1 | q2_g64_fp16, q4_g64_fp16, q5_g64_fp16, q6_g64_fp16, q8_g32_fp16, positive rank-2 `[N,K]` | 256 |
 | block_scale_k16_m128x4_v1 | nvfp4, `N%128=0`, `K%64=0` | 256 |
-| row_scale_v1 | fp8_e4m3fn_row_bf16, positive rank-2 `[N,K]` | 256 |
+| row_scale_v1 | fp8_e4m3fn_row_bf16 or fp8_e4m3fn_row_f32, positive rank-2 `[N,K]` | 256 |
 | raw_bytes_v1 | Resource, non-empty byte string | 1 |
 
 Byte packing, planes, internal padding, swizzle and the encoded-size formulas are defined by the

@@ -1512,33 +1512,32 @@ its last pass used to run as two: the head to the opener, then the tail. Now tha
 ### 8.1 Program API
 
 ```cpp
-struct SourceCandidate {                    // the binding source shared with checkpoint mode
-    // ... checkpoint fields ...
-    std::shared_ptr<const detail::HybridQuoteImpl> hybrid;   // set for a hybrid source
-    PrefixReusePath reuse_path;             // HybridEndpoint | HybridSnapshot for a hybrid hit
+struct SourceCandidate {                    // a quote of the path and snapshot to resume from, or a root start
+    std::uint32_t reused_tokens;
+    std::shared_ptr<const detail::HybridQuoteImpl> hybrid;
+    PrefixReusePath reuse_path;             // Root unless a cached path was chosen
+    std::uint32_t cached_block_tokens;      // cached full blocks, reusable or not (diagnostics)
 };
 [[nodiscard]] std::vector<SourceCandidate> hybrid_sources(const RequestBasePlan&,
                                                           const ResumeState* resume);      // §6.1-6.3
 [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage shortage);                // §9.5
 [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&,
-                                                           const ResumeState* resume,
-                                                           bool spare_only);               // §6.6
+                                                           bool spare_only = false);       // §6.6
 [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
 void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
                        std::span<const ResumeState* const> resumes);                     // §9.6
 [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;                         // §9.6
 void set_hybrid_cost(const runtime::prefix_cache::CacheCostModel&);                       // §6.2
 void set_hybrid_coalesce_wait_limit(double seconds);                                     // §12.2
-[[nodiscard]] HybridCachePersistence attach_hybrid_cache_file(...);                      // §5.5
-[[nodiscard]] std::optional<HybridCachePersistence> hybrid_shutdown_save() const;
+[[nodiscard]] runtime::prefix_cache::PersistResult attach_hybrid_cache_file(...);        // §5.5
+[[nodiscard]] std::optional<runtime::prefix_cache::PersistResult> hybrid_shutdown_save() const;
 [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
 void shutdown_cleanup() noexcept;           // orderly stop: write through, save, then clean up
 // Shared: start_binding (dispatches on SourceCandidate::hybrid), poll_context, reserve_units,
-// start_pause, advance_prefill, advance_replay, decode, commit, finish, abort.
+// start_pause, advance_prefill, advance_prefill_group, advance_replay, decode, commit, finish, abort.
 ```
 
-A hybrid request plans no capture groups, so the Program never offers a checkpoint capture; taps are
-internal to prefill. `finish` publishes the endpoint into the tree and returns no checkpoint;
+Taps are internal to prefill. `finish` publishes the endpoint into the tree;
 `abort` publishes it too when the lane's committed state is consistent.
 
 ### 8.2 Engine
@@ -1833,7 +1832,7 @@ the subtree size.
 
 ### 9.5 Active guarantee
 
-- Active growth is the Engine's incremental unit reservation, shared with checkpoint mode: each
+- Active growth is the Engine's incremental unit reservation: each
   prefill, decode or replay unit reserves its pages before it runs.
 - Cached pages never count against it: a shortage first evicts from the device LRU
   (`hybrid_reclaim`), so active growth always wins over cache. Only when nothing is evictable does
@@ -2194,8 +2193,10 @@ struct ContextCacheOptions {
     bool enabled;                                           // --no-prefix-reuse disables
     HybridPrefixCacheOptions hybrid;
     std::optional<std::size_t> host_capacity_bytes;         // --host-context-mib: Host slab pool (unset: auto)
+    std::optional<std::size_t> host_growth_capacity_bytes;  // resolved by the Engine: the most an automatic Host tier grows to
     std::uint64_t ssd_capacity_bytes;                       // --ssd-context-gib: SSD tier (§5.7), 0 = off
     std::filesystem::path ssd_directory;                    // --ssd-context-dir: its scratch file's place
+    std::uint64_t ssd_write_bytes_per_hour;                 // --ssd-context-gib-per-hour: 0 = the default (8 GiB an hour)
 };
 ```
 
@@ -2205,12 +2206,12 @@ prefill_chunk` and a Host tier present when the budget is nonzero:
 
 | value | default | reason |
 |---|---|---|
-| `host_capacity_bytes` | 8 GiB (`kDefaultHybridHostCacheBytes`); 0 disables the Host tier | the original cache's Host KV default |
+| `host_capacity_bytes` | `auto`: all the RAM the model's plan leaves beyond `--ram-free-mib`, at least 1 GiB; 0 disables the Host tier | the experts and the n-gram table are planned first |
 | `device_snapshot_slots` | `1` with a Host tier, `C + 2` without | the staging slot; snapshots restore from the Host tier and the freed VRAM is KV capacity (§16.13); without Host the slots are the only snapshot storage |
 | `max_new_taps` | 8 with a Host tier, 2 without | without Host, taps would evict other conversations' snapshots |
 | `tap_ladder_tokens` | `max(4096, 2·chunk)` | ladder taps land on chunk boundaries; a finer ladder only duplicates them |
 | `tap_min_gap_tokens` | `max(1024, chunk)` | the same |
-| `next_turn_prefill_quiet` | 150 ms (`kDefaultNextTurnPrefillQuiet`), `0..3600000` ms | TensorFold's measured quiet period (§7.9) |
+| `next_turn_prefill_quiet` | 150 ms (`kDefaultNextTurnPrefillQuiet`), `0..3600000` ms; 0 on Qwen3.8-Flash-Next, Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5 (and on Inkling 2 with `--lossless`) | TensorFold's measured quiet period (§7.9) |
 | `ssd_capacity_bytes` | 0 (off) | it writes to the drive whenever the Host tier fills (§5.7): an opt-in |
 | KV capacity (`infernix-serve`) | `--kv-capacity auto` unless given | free VRAM becomes Device block cache |
 

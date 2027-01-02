@@ -145,8 +145,9 @@ is nested in `weights-materialize`; shared Host context pinning and CUDA Graph p
 `program-initialize`. Nested durations explain
 their parent and must not be added to it. Disabled zero-capacity phases are omitted. Byte progress is
 reported as submitted work, while only a synchronized terminal event reports completed bytes.
-The normal pretty view retains weight materialization, enabled Host pinning, CUDA Graph preparation,
-and the merged Engine-ready summary. Internal staging, planning, frontend, Program aggregate, and
+The normal pretty view retains weight and drafter-weight materialization, the Program aggregate,
+prefix-cache loading and the merged Engine-ready summary; Host pinning and CUDA Graph preparation show
+only as the terminal's transient line while they run. Internal staging, planning, frontend and
 finalization phases remain `debug`; elapsed time alone does not make an internal milestone useful to
 an operator. Every failed phase remains an error regardless of its ordinary visibility.
 

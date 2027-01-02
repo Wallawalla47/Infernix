@@ -42,6 +42,7 @@ The scaled FP8 weight formats are:
 | Canonical name | Code | Scale granularity | Scale |
 |---|---|---|---|
 | `fp8_e4m3fn_row_bf16` | E4M3FN, 8 bits/weight | one multiplier per logical row | BF16 |
+| `fp8_e4m3fn_row_f32` | E4M3FN, 8 bits/weight | one multiplier per logical row | FP32 |
 | `fp8_e4m3fn_b128` | E4M3FN, 8 bits/weight | one multiplier per 128 x 128 tile (Section 3.7) | BF16 |
 | `fp8_e4m3fn_g32_e8m0` | E4M3FN, 8 bits/weight | one power of two per 32 K elements of a row (Section 3.8, MXFP8) | UE8M0 |
 
@@ -81,7 +82,7 @@ The registry keeps the following concerns separate.
 
 A **persistent numeric format** defines the logical words needed to recover a numeric tensor from
 an artifact. The closed registry contains direct scalar formats, grouped signed-integer formats,
-the block-scaled `nvfp4` format, and the row-scaled `fp8_e4m3fn_row_bf16` format. It does not
+the block-scaled `nvfp4` format, and the row-scaled `fp8_e4m3fn_row_bf16` and `fp8_e4m3fn_row_f32` formats. It does not
 identify a tensor's model role, physical byte layout, or supported consumer.
 
 ### 2.2 Direct scalar format
@@ -160,8 +161,8 @@ One format may have more than one deliberately supported layout, but every layou
 exactly the same direct words or logical codes and scales. The currently registered layouts are
 `contiguous_le_v1` for direct words, `row_split_k128_v1` for grouped signed-integer formats, and
 `block_scale_k16_m128x4_v1` for `nvfp4` (and dense `nvfp4_mul`), and `row_scale_v1` for
-`fp8_e4m3fn_row_bf16`. Their byte order, plane packing, padding, swizzle, divisor placement, and
-alignment rules belong to the layout registry, not to these nine numeric formats.
+`fp8_e4m3fn_row_bf16` and `fp8_e4m3fn_row_f32`. Their byte order, plane packing, padding, swizzle, divisor
+placement, and alignment rules belong to the layout registry, not to the numeric formats.
 
 ### 2.7 Compute profile and kernel support
 
@@ -337,6 +338,14 @@ The format does not define how a floating-point source is assigned a scale or ro
 A recipe either preserves already selected code and scale words exactly or names its
 conversion method. Activation quantization and activation scales are separate compute or runtime-state
 concerns and are not persistent fields of this format.
+
+#### `fp8_e4m3fn_row_f32`
+
+`fp8_e4m3fn_row_f32` is the same format with one FP32 multiplier per row: the code words, their validity and the
+reconstruction are those above, with `s32 = s[n]`. A valid multiplier has sign bit zero and is finite; a row whose
+multiplier is positive zero holds only signed-zero codes. It keeps a source's FP32 scale exactly (ModelOpt's
+per-tensor `weight_scale`, written into every row of its matrix). It is a separate format, not a variant of
+`fp8_e4m3fn_row_bf16`.
 
 ### 3.5 `nvfp4_mul`
 
@@ -723,7 +732,7 @@ A conforming producer must:
   legal signed codes, including never emitting Q8 `-128`;
 - for `nvfp4`, emit only valid E2M1 code words, nonnegative finite E4M3FN scale words, and one finite
   positive FP32 weight divisor under Section 3.3;
-- for `fp8_e4m3fn_row_bf16`, emit only finite E4M3FN code words and valid BF16 row multipliers,
+- for `fp8_e4m3fn_row_bf16` and `fp8_e4m3fn_row_f32`, emit only finite E4M3FN code words and valid row multipliers,
   with signed-zero codes as the only legal codes in a positive-zero-scale row under Section 3.4;
 - record enough conversion provenance for the artifact producer to identify how the values
   were derived;
@@ -751,7 +760,7 @@ The `.ninfer` container and each registered storage layout must:
   implementation;
 - for `nvfp4`, reconstruct every E2M1 code word, natural E4M3FN scale word, and the matrix FP32
   divisor under Section 3.3;
-- for `fp8_e4m3fn_row_bf16`, reconstruct every E4M3FN code word and its owning BF16 row multiplier
+- for `fp8_e4m3fn_row_bf16` and `fp8_e4m3fn_row_f32`, reconstruct every E4M3FN code word and its owning row multiplier
   under Section 3.4;
 - define its canonical physical-padding contents and producer responsibilities, if it materializes
   padding;
@@ -802,9 +811,9 @@ enum spellings or private kernel layout. The retained codec and encoder evidence
   padding, consecutive row views, and arbitrary row gathers;
 - all 16 E2M1 words, all 256 E4M3FN words, NVFP4 scale/divisor validity, the exact divisor-based
   reconstruction equation, and known block-scale swizzle offsets;
-- finite E4M3FN weight-code validity, BF16 row-scale validity, signed-zero rows, exact code/scale
+- finite E4M3FN weight-code validity, row-scale validity, signed-zero rows, exact code/scale
   plane round trips, and the row-multiplier reconstruction equation for
-  `fp8_e4m3fn_row_bf16`;
+  `fp8_e4m3fn_row_bf16` and `fp8_e4m3fn_row_f32`;
 - canonical binary16 scale rounding, reciprocal-multiply rather than direct division, positive and
   negative ties-to-even, minimum-subnormal rescue, and rejection of non-finite or overflowing source
   groups;

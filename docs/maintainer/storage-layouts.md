@@ -14,7 +14,7 @@ The storage registry contains exactly these identities:
 | `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32` | rank `0..16` | 256 bytes |
 | `row_split_k128_v1` | tensor layout | `q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`, `q8_g128_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4`, `nvfp4_mul` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
-| `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
+| `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16`, `fp8_e4m3fn_row_f32` | rank 2 `[N,K]` | 256 bytes |
 | `g32_scale_rows16_v1` | tensor layout | `fp8_e4m3fn_g32_e8m0` | rank 2 `[N,K]`, `N % 16 == 0`, `K % 32 == 0` | 256 bytes |
 | `nvfp4_expert_rg16_v1` | tensor layout | `nvfp4_mul` | rank 3 `[E,H,I]`, `H % 16 == 0`, `I % 16 == 0` | 4096 bytes |
 | `nvfp4_rg16_v1` | tensor layout | `nvfp4_mul` | rank 2 `[N,K]`, `N % 16 == 0`, `K % 16 == 0` | 256 bytes |
@@ -316,13 +316,13 @@ matrix, and exact divisor word. It never decodes and re-encodes either floating-
 
 ## 5. `row_scale_v1`
 
-`row_scale_v1` stores only rank-two `fp8_e4m3fn_row_bf16` matrices `[N,K]` with positive
+`row_scale_v1` stores only rank-two `fp8_e4m3fn_row_bf16` and `fp8_e4m3fn_row_f32` matrices `[N,K]` with positive
 dimensions. It adds no logical or physical matrix padding. Let:
 
 ```text
 code_plane_bytes   = N * K
 scale_plane_offset = align_up(code_plane_bytes, 256)
-scale_plane_bytes  = N * 2
+scale_plane_bytes  = N * scale_word_bytes    (2 for BF16, 4 for FP32)
 payload_bytes      = scale_plane_offset + scale_plane_bytes
 ```
 
@@ -330,12 +330,13 @@ The payload begins with one row-major E4M3FN byte per logical weight. Coordinate
 at code-plane offset `n * K + k`. Zero bytes fill the interval from `code_plane_bytes` to
 `scale_plane_offset`.
 
-The scale plane contains one little-endian BF16 word per logical row in increasing `n` order. Scale
-word `n` begins at `scale_plane_offset + 2 * n`. The layout neither converts the BF16 multiplier nor
+The scale plane contains one little-endian word per logical row in increasing `n` order: BF16 for
+`fp8_e4m3fn_row_bf16`, FP32 for `fp8_e4m3fn_row_f32`. Scale word `n` begins at
+`scale_plane_offset + scale_word_bytes * n`. The layout neither converts the multiplier nor
 combines it with its E4M3FN row. Code and scale validity and represented-weight reconstruction are
-defined by `fp8_e4m3fn_row_bf16` in [`tensor-formats.md`](tensor-formats.md).
+defined by the format in [`tensor-formats.md`](tensor-formats.md).
 
-A logical row view consists of its `K` consecutive code bytes and its one BF16 scale word; those two
+A logical row view consists of its `K` consecutive code bytes and its one scale word; those two
 spans are not one assumed-contiguous payload range. A standalone consecutive slice or row gather is
 encoded by concatenating the selected code rows, recomputing the scale-plane alignment for the new
 row count, and appending the selected scale words in the same row order. It does not decode or
@@ -571,7 +572,7 @@ Layout decoding yields only persistent logical words:
   `0..K-1`, discarding physical columns `K..K_pad-1`;
 - `block_scale_k16_m128x4_v1` yields the packed E2M1 words, natural E4M3FN group-scale words, and
   matrix-level FP32 weight divisor (`nvfp4`) or multiplier (`nvfp4_mul`);
-- `row_scale_v1` yields the natural row-major E4M3FN code words and one BF16 multiplier per logical
+- `row_scale_v1` yields the natural row-major E4M3FN code words and one multiplier (BF16 or FP32) per logical
   row;
 - `nvfp4_expert_rg16_v1` yields, per expert, the gate, up and down E2M1 code words and E4M3FN
   scale words in natural `[rows, K]` order (undoing the unit packing and row interleave), and the

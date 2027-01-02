@@ -1,6 +1,6 @@
 #pragma once
 
-// The fast paths: routes whose arithmetic differs from the default route's, and their names. A part of infernix/types.h.
+// The fast paths: routes whose arithmetic differs from the --reproducible route's, and their names. A part of infernix/types.h.
 
 #include <array>
 #include <cstdint>
@@ -9,15 +9,17 @@
 
 namespace infernix {
 
-// A fast path: a route whose arithmetic differs from the default route's, run only under
-// EngineOptions::fast_paths and only for the configurations it is qualified for
+// A fast path: a route whose arithmetic differs from the reproducible route's. EngineOptions::fast_paths (on by
+// default; --reproducible turns it off) runs each one registered for the loaded configuration
 // (docs/maintainer/model-quality.md section 6.7 lists each with its evidence).
 enum class FastPath : std::uint8_t {
     // Prompt attention runs P*V in 8 bits where the KV format's prompt kernel has that form: the
     // fast INT8 kernel rounds each probability times its key's V group scale to a u8 code per
     // 64-key tile; the fast NVFP4 kernel (over more than 768 visible keys) and K8V4's tiled kernel
     // round probabilities and decoded V to E4M3; the K4V2 prompt kernel uses its integer
-    // form over the tile's INT8 V rows. The default route runs FP16 P*V. Muse Glimmer 1.5's kernel over INT8 KV is as the fast INT8 one.
+    // form over the tile's INT8 V rows. Without it these kernels run FP16 P*V. Muse Glimmer 1.5's kernel over INT8 KV is as the
+    // fast INT8 one. Registered, so on by default, for Qwen3.5 configurations that include the NVFP4 and groupwise 27B,
+    // the 35B-A3B and the offloaded 122Bs (6.7).
     PromptPv8,
     // INT8 KV with 24 query heads: single-column decode rows split their keys from 64 rather than
     // 128 (a different softmax merge order).
@@ -155,11 +157,13 @@ enum class FastPath : std::uint8_t {
     // the rows (adaptive-speculation's mechanism for the MTP drafter). Without it two rows decode
     // plain, as three or more do.
     DFlash2Pairs,
-    // Qwen4-35B-A3B with its routed experts resident and the bundled DFlash2 drafter: rounds of two to four decoding
-    // rows speculate, one proposal for every row and one verify call of at most 8 columns (the narrow routes' widest
-    // call), each round's draft count per row chosen from the rows' calibrated draft probabilities against the
-    // measured cost of such rounds (none, a plain round, where drafting does not pay). It takes over two-row rounds
-    // from dflash2-pairs. The shared width couples the rows. Without it rounds of three or more rows decode plain.
+    // Qwen4-35B-A3B with the bundled DFlash2 drafter: rounds of several decoding rows speculate, one proposal for every
+    // row and one verify call, the drafts chosen from the rows' calibrated draft probabilities against the measured cost
+    // of such rounds (none, a plain round, where drafting does not pay). With resident experts and --draft-tokens auto
+    // two to eight rows share up to 16 columns, every row its own number of drafts; with a fixed --draft-tokens up to
+    // four rows share 8 columns; with offloaded experts up to seven rows (eight where the verify call allows), one draft
+    // a row past four. It takes over two-row rounds from dflash2-pairs. The shared round couples the rows. Without it
+    // rounds of three or more rows decode plain.
     DFlash2Rows,
     // The qwen4 family with its MTP drafter (--spec mtp): rounds of two or more decoding rows speculate within
     // dflash2-rows' row and column bounds, every row drafting one chain length chosen before drafting from the rows'
@@ -251,10 +255,12 @@ enum class FastPath : std::uint8_t {
     // Inkling 2 prompt calls (BF16 and INT8 KV): P x V accumulates each 64-key unit in FP16 before it joins the row's FP32
     // sum, where the default route accumulates in FP32 throughout. Columns stay independent of their call.
     PromptPv16,
-    // Inkling 2 and Muse Glimmer 1.5 prompt calls over INT8 KV (full-attention visits, global layers): the scores' products on int8 tensor cores over the pool's own key
-    // codes, each row's query quantized to int8 per 64 values, where the default route decodes the keys to BF16.
+    // Prompt calls over INT8 KV (Inkling 2's full-attention visits, Muse Glimmer 1.5's global layers, every Qwen3.5
+    // configuration's prompt kernel): the scores' products on int8 tensor cores over the pool's own key codes, each row's
+    // query quantized to int8 per 64 values. Without it Inkling 2 and Muse Glimmer 1.5 decode the keys to BF16, and
+    // Qwen3.5 takes the query as 16-bit integers in two INT8 limbs.
     PromptInt8Scores,
-    // Qwen4-35B-A3B and Qwen3.6-35B-A3B (candidate there: its [2048,4096] output projections) with Q8 dense weights: the wide
+    // Qwen4-35B-A3B and Qwen3.6-35B-A3B (there its [2048,4096] output projections) with Q8 dense weights: the wide
     // dense projections of prefill calls (ops::LinearRoutes::Q8DualInt8)
     // run on int8 tensor cores with each activation as a 16-bit fixed point per 32 values (two int8 limbs under a
     // power-of-two scale: exact for every value within 2^8 of its group's largest) and each 32-value group's exact

@@ -1,10 +1,10 @@
-# Qwen3.5-122B-A10B with offloaded experts on one RTX 5090: implementation plan
+# Qwen3.5-122B-A10B with offloaded experts on one RTX 5090: design
 
-**Status: in progress (2026-10-22): runs end to end on the RTX 5090 (§0), on main a0527d1d.** This is a temporary planning document for running
+**Status: design document, written as the implementation plan (2026-10-22; §0 holds the first measurements).**
+Where it differs from the [guide](../qwen3_5-122b.md), `--help` or the code, those are current. It is about running
 [ornith-ai/Ornith-1.5-122B-NVFP4](https://huggingface.co/ornith-ai/Ornith-1.5-122B-NVFP4) (revision
 `f049036f`), a training instance of `Qwen3_5MoeForCausalLM` at the Qwen3.5-122B-A10B geometry, with
-its routed experts in host RAM behind a VRAM expert cache, as Qwen3.8-Flash-Next runs. When the work
-lands, the stable content moves into the active authorities listed in §17 and this file is removed.
+its routed experts in host RAM behind a VRAM expert cache, as Qwen3.8-Flash-Next runs.
 
 The owner's terms (2026-10-21/22):
 

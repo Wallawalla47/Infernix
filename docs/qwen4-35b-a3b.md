@@ -277,7 +277,7 @@ too slow for that wait reads its rows before the GPU starts it. See
 
 ```bat
 infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4-35B-A3B-NVFP4-Infernix.ngram ^
-  --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --lm-head-draft
+  --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto --lm-head-draft --ngram-draft-tokens auto
 ```
 
 - `--max-context auto` takes the largest context one request can hold in the free VRAM; the lanes share that pool.
@@ -297,6 +297,7 @@ infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Q
   (`feature_tap: mixer_input`). `--draft-tokens auto` verifies as many of its 7 drafts as their calibrated
   probabilities make worthwhile; `--lm-head-draft` drafts from the artifact's proposal head (the 131,072 most frequent
   tokens), which a start that drafts also takes without it (`--no-lm-head-draft`: the full head).
+- `--ngram-draft-tokens auto` also verifies copies of earlier text, which a named `--spec` leaves off.
 - Add `--vision` for images and video.
 
 ## Experts in RAM
@@ -870,9 +871,9 @@ reference parser (`qwen4_detector.py`) is listed in [serving](serving.md#openai-
 `--ablate FILE` cuts a direction out of the `attn` and `mlp` lanes of any of the 40 layers (a direction 2,048 wide)
 inside the hyper-connection injects, and `--dynamic-ablation on` applies a sidecar's cut only to the requests its gate
 sends to it, read at the end of each user message ([Ablation sidecars](ablate.md#dynamic-ablation)). `tools/ablate`
-fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A refusal-cut sidecar with its gate
-(gate layers 20-25), fitted on Dense8, is in the NVFP4, NVFP4-Dense8, FP8 and Swift FP8 repositories
-(`ablation/refusal-cut-v1-qwen4-35b-a3b/`; its fitting and measured refusals are on the model cards). Both also run
+fits both for this model ([Fitting an ablation sidecar](ablate-fitting.md)). A standalone refusal gate for
+[Dynamic LoRA](lora.md#dynamic-lora), `ablation/gate-v1/gate.safetensors`, is in the NVFP4, NVFP4-Dense8, FP8 and
+Swift FP8 repositories ([downloads](../README.md#dynamic-ablation)); it cuts nothing by itself. Both options also run
 with the [loop adapter](#loop-adapter): a sidecar names the 40 stored layers, a single alpha cuts every pass of a
 looped layer and a list gives one alpha a pass, and the gate reads its layers' last pass
 ([Ablation sidecars](ablate.md)). Both run on the FP8 artifact's offloaded experts as on the resident ones: there

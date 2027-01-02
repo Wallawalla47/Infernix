@@ -135,7 +135,8 @@ inline const char* expert_ram_layout_name(ExpertRamLayout layout) {
 
 // The layout without --expert-ram-layout, by model: Qwen3.8-Flash-Next exclusive (Full's decode speed with 4-6 GiB
 // less RAM, design §19.3.7, 2026-10-29), the Qwen3.5-122B-A10B full (exclusive's 3.9 GiB less RAM cost 1.0 % of its
-// decode after a 32K prompt and 0.4 % of prefill, 2026-10-30; its design §11.3).
-inline constexpr const char* kExpertRamLayoutDefaults = "exclusive for Qwen3.8-Flash-Next, full for the 122B and Mistral 5";
+// decode after a 32K prompt and 0.4 % of prefill, 2026-10-30; its design §11.3), Qwen4-35B-A3B exclusive, but full for FP8
+// experts that decode in place where RAM holds every one.
+inline constexpr const char* kExpertRamLayoutDefaults = "exclusive for Qwen3.8-Flash-Next and Qwen4-35B-A3B, whose FP8 experts take full where RAM holds them; full for the 122B and Mistral 5";
 
 } // namespace infernix

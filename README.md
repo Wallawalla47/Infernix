@@ -350,14 +350,14 @@ The routed experts (60.75 GiB) live in system RAM behind a VRAM cache ([guide](d
 | **[Ornith-1.5-122B-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Ornith-1.5-122B-NVFP4-Infernix)** | [ornith-ai/Ornith-1.5-122B-NVFP4](https://huggingface.co/ornith-ai/Ornith-1.5-122B-NVFP4) | The checkpoint's weights as stored, with its MTP drafter, the [DFlash2 drafter](https://huggingface.co/incoai/Ornith-1.5-122B-DFlash2), vision and a proposal head |
 | **[Ornith-1.5-122B-UNCENSORED-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Ornith-1.5-122B-UNCENSORED-NVFP4-Infernix)** | [dealignai/Ornith-1.5-122B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Ornith-1.5-122B-UNCENSORED-NVFP4) | The refusal-removed export, with the same drafters, vision and proposal head |
 
-### Adapters and sidecars
+### Adapters
 
-Each loads at startup beside the unchanged artifact, and the launcher's **Configure** page has a field for each. The
-commands below download with `hf` (`pip install -U huggingface_hub`).
+Each loads at startup beside the unchanged artifact. In the launcher, **Dynamic LoRA** has a page of its own and the others a
+field on **Configure**. The commands below download with `hf` (`pip install -U huggingface_hub`).
 
 #### Dynamic ablation
 
-**Prefer dynamic LoRA when your model has a matching gate and adapter.** The gate checks each
+**A gate and a LoRA adapter.** The gate checks each
 templated user turn. If it fires, Infernix replays the prompt with the adapter before replying and
 remembers that decision for follow-ups. Replay adds first-token latency. Raw prompts stay stock.
 
@@ -365,10 +365,10 @@ remembers that decision for follow-ups. Replay adds first-token latency. Raw pro
 |---|---|---|
 | Muse Glimmer 1.5 30B | [NVFP4](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) · [INT8](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [meepen, 59.3 MiB](https://huggingface.co/meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora) for NVFP4 · [MuXodious, 7.4 MiB](https://huggingface.co/MuXodious/Muse-Glimmer-1.5-30B-SCA-LoRA) for INT8 |
 | Mistral 5 Nano | [Nano](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [Heretic rank 2, 1.4 MiB](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/tree/main/ablation/Mistral-5-Nano-Heretic-r2-004), in the model's own repository ([how to use it](#mistral-5-nano-with-heretic)) · [abliter8-ai NemoChonk, 2.22 MiB](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA) · built for a different quantization |
-| Qwen4-35B-A3B | [Qwen4 gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/resolve/main/ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors) | [JoseCarlosGarcia95, 0.95 MiB](https://huggingface.co/JoseCarlosGarcia95/Qwen4-35B-A3B-Abliterated-LoRA) for NVFP4 Dense8 · [caglios, 66.4 MiB](https://huggingface.co/caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora) for other conversions |
-| Inkling 2 Mini | [Inkling gate](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/resolve/main/ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors) | [OpenUncensored, 0.83 MiB](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA) |
-| Qwen3.8-Flash-Next | [NVFP4 Dense8](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) · [QAD](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) | [loraforge, 303 MiB](https://huggingface.co/loraforge/qwen3.8-flash-next-orcarouter-r1) |
-| Qwen3.8-27B QAD | [27B QAD gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/resolve/main/ablation/refusal-cut-v1-q38-27b-qad/refusal-cut-v1-q38-27b-qad.safetensors) | [PhalaCloud, 12.4 MiB](https://huggingface.co/PhalaCloud/Qwen3.8-27B-Uncensored-LoRA) |
+| Qwen4-35B-A3B | [Qwen4 gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [JoseCarlosGarcia95, 0.95 MiB](https://huggingface.co/JoseCarlosGarcia95/Qwen4-35B-A3B-Abliterated-LoRA) for NVFP4 Dense8 · [caglios, 66.4 MiB](https://huggingface.co/caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora) for other conversions |
+| Inkling 2 Mini | [Inkling gate](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [OpenUncensored, 0.83 MiB](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA) |
+| Qwen3.8-Flash-Next | [NVFP4 Dense8](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) · [QAD](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [loraforge, 303 MiB](https://huggingface.co/loraforge/qwen3.8-flash-next-orcarouter-r1) |
+| Qwen3.8-27B QAD | [27B QAD gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/resolve/main/ablation/gate-v1/gate.safetensors) | [PhalaCloud, 12.4 MiB](https://huggingface.co/PhalaCloud/Qwen3.8-27B-Uncensored-LoRA) |
 | Other Qwen3.5-family models | Local fitted gate required | Bring a matching PEFT adapter |
 
 **More conversions** — Select the gate for the file you actually run.
@@ -390,7 +390,6 @@ infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact.infernix --dynami
 
 Use a [supported LoRA](docs/lora.md#dynamic-lora) for your exact base and a gate fitted
 with your conversion and chat template. Check the artifact ID even if the filenames match.
-Some linked files also contain a direction cut. Only the gate is read.
 You can also [export a standalone gate](docs/ablate-fitting.md#export-a-gate) from a fitted run.
 Leave `--ablate` and `--dynamic-ablation` unset with this pair. A LoRA for every request, such as a coding-agent adapter,
 can run beside it with `--lora`: selected conversations then run with both ([details](docs/lora.md#an-always-on-adapter-beside-it)).
@@ -414,8 +413,8 @@ It is [stakeval0's Heretic adapter](https://huggingface.co/stakeval0/Mistral-5-N
 also of unsafe requests. I have not measured its effect on refusals or on the quality of the answers. The gate is not exact either: in
 [its test](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/blob/main/ablation/gate-v1/README.md) it missed about half of the unsafe prompts of XSTest and picked 27 of 100 harmless ones of JailbreakBench.
 
-If you lack a compatible adapter, [dynamic direction cuts](docs/ablate.md#dynamic-ablation) remain available with
-`--ablate FILE --dynamic-ablation on`.
+On the command line, `--ablate FILE --dynamic-ablation on` still applies a [direction cut](docs/ablate.md#dynamic-ablation) that you
+[fit yourself](docs/ablate-fitting.md). I no longer publish those files, and the launcher no longer offers them.
 
 #### Loop adapters
 
