@@ -4,7 +4,7 @@
 #include "core/scoped_threads.h"
 #include "media/decode/decode.h"
 #include "media/decode/resize.h"
-#include "models/digest.h"
+#include "core/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 
 #include <algorithm>

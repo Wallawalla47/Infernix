@@ -2,7 +2,6 @@
 #include "models/qwen3_5/frontend/resources.h"
 
 #include "models/qwen3_5/frontend/chat_template.h"
-#include "models/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/test_access.h"

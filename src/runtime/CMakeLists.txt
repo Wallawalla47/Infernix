@@ -24,7 +24,7 @@ add_library(infernix_runtime_support STATIC
   speculative/record_predictor.cpp
 )
 infernix_internal_includes(infernix_runtime_support)
-target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infernix::json infernix_text)
+target_link_libraries(infernix_runtime_support PUBLIC infernix_core PRIVATE infernix::json infernix_utf8proc)
 
 # Public Engine and common contracts; model execution remains in the model layer.
 # Which model kinds each launch option applies to (include/infernix/option_table.h): the Engine's starts and

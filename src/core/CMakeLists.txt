@@ -14,6 +14,7 @@ add_library(infernix_core STATIC
   vmm_arena.cu
   device.cu
   content_hash.cpp
+  digest.cpp
   direct_read_queue.cpp
   direct_scratch_file.cpp
   dtype.cpp

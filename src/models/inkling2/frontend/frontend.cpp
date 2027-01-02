@@ -1,6 +1,6 @@
 #include "models/inkling2/frontend/frontend.h"
 
-#include "models/digest.h"
+#include "core/digest.h"
 #include "models/inkling2/frontend/constraints.h"
 #include "models/media_cache.h"
 #include "models/output_text.h"

@@ -1,4 +1,4 @@
-#include "models/digest.h"
+#include "core/digest.h"
 
 #include "core/scoped_threads.h"
 
@@ -26,7 +26,7 @@
 #    endif
 #endif
 
-namespace infernix::models {
+namespace infernix {
 namespace {
 
 alignas(16) constexpr std::array<std::uint32_t, 64> kRound{
@@ -249,4 +249,4 @@ std::string sha256_hex(const Sha256Digest& digest) {
     return result;
 }
 
-} // namespace infernix::models
+} // namespace infernix

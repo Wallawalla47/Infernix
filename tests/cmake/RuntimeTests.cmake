@@ -129,10 +129,10 @@ add_test(NAME infernix_regex_choice_oracle_test
     ${Python3_EXECUTABLE} -B ${PROJECT_SOURCE_DIR}/tests/text/test_regex_choice.py)
 set_property(TEST infernix_regex_choice_oracle_test APPEND PROPERTY LABELS cpu)
 
-# SHA-256 with and without the CPU's instructions for it (models/digest.h).
+# SHA-256 with and without the CPU's instructions for it (core/digest.h).
 infernix_add_test(infernix_digest_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_digest.cpp"
-  LIBRARIES infernix_model_runtime)
+  LIBRARIES infernix_core)
 # The beginning that scoring windows share (models/score_beginning.h).
 infernix_add_test(infernix_score_beginning_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_score_beginning.cpp"

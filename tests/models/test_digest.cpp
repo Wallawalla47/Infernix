@@ -1,6 +1,6 @@
-// SHA-256 (models/digest.h), by which the media and prefix caches know a picture: published vectors, the CPU's SHA instructions
+// SHA-256 (core/digest.h), by which the media and prefix caches know a picture: published vectors, the CPU's SHA instructions
 // against the plain rounds at every length around a block, and several inputs side by side.
-#include "models/digest.h"
+#include "core/digest.h"
 
 #include <chrono>
 #include <cstdint>
@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-using namespace infernix::models;
+using namespace infernix;
 
 namespace {
 int failures = 0;

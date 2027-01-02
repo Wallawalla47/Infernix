@@ -10,7 +10,7 @@
 // resumes from it, and a checkpoint of other inputs is refused. A second run on the same PREFIX is refused while one
 // holds PREFIX.lock.
 
-#include "models/digest.h"
+#include "core/digest.h"
 #include "infernix/engine.h"
 
 #include "bench_io.h"
@@ -383,7 +383,7 @@ int run(const Options& o) {
         {"counts_file", with_suffix(o.output, ".counts.i64").filename().string()},
         {"counts_layout", "int64 LE; row 0 = total[vocab]; rows 1..5 = strata[vocab] in strata_order"},
         {"counts_version", 1},
-        {"counts_sha256", infernix::models::sha256_hex(infernix::models::sha256(std::span<const std::uint8_t>(
+        {"counts_sha256", infernix::sha256_hex(infernix::sha256(std::span<const std::uint8_t>(
                                reinterpret_cast<const std::uint8_t*>(counts.data()), counts.size() * sizeof(std::int64_t))))},
         {"counts_rows", rows},
         {"vocab", o.vocab},

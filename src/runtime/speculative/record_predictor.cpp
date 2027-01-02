@@ -1,6 +1,6 @@
 #include "runtime/speculative/record_predictor.h"
 
-#include "text/unicode.h"
+#include <utf8proc/utf8proc.h>
 
 #include <algorithm>
 #include <array>
@@ -12,6 +12,21 @@
 
 namespace infernix::runtime::speculative {
 namespace {
+
+bool valid_utf8(std::string_view text) noexcept {
+    while (!text.empty()) {
+        if (static_cast<unsigned char>(text.front()) < 0x80) {
+            text.remove_prefix(1);
+            continue;
+        }
+        utf8proc_int32_t cp{};
+        const auto n = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t*>(text.data()),
+                                        static_cast<utf8proc_ssize_t>(text.size()), &cp);
+        if (n <= 0) { return false; }
+        text.remove_prefix(static_cast<std::size_t>(n));
+    }
+    return true;
+}
 
 constexpr std::size_t kLeastPieces = 3, kMostPieces = 512; // a record's
 constexpr std::size_t kMostRecords = 20;                   // looked back
@@ -898,7 +913,7 @@ NgramMatch RecordPredictor::propose(std::size_t most) {
     // A prediction may complete a partial scalar, or itself end in a fragment.
     // Decline only this draft when the combined input cannot be tokenized.
     const std::string input = text_.substr(begin) + ahead;
-    if (!text::unicode_internal::valid_utf8(input)) { return out; }
+    if (!valid_utf8(input)) { return out; }
     std::vector<TokenId> ids = sources_->encode(input);
     std::size_t bytes = 0, first = 0;
     for (; first < ids.size() && bytes < context; ++first) { bytes += sources_->bytes(ids[first]).size(); }

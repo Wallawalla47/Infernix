@@ -44,21 +44,6 @@ std::string normalize_nfc(std::string_view text) {
     return std::string(reinterpret_cast<const char*>(mapped.get()), static_cast<std::size_t>(result));
 }
 
-bool valid_utf8(std::string_view text) noexcept {
-    while (!text.empty()) {
-        if (static_cast<unsigned char>(text.front()) < 0x80) {
-            text.remove_prefix(1);
-            continue;
-        }
-        utf8proc_int32_t cp{};
-        const auto n = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t*>(text.data()),
-                                        static_cast<utf8proc_ssize_t>(text.size()), &cp);
-        if (n <= 0) { return false; }
-        text.remove_prefix(static_cast<std::size_t>(n));
-    }
-    return true;
-}
-
 CodepointSpan utf8_codepoint_at(std::string_view text, std::size_t offset,
                                 std::string_view context) {
     if (offset >= text.size()) {

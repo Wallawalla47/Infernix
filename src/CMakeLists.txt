@@ -1,4 +1,8 @@
 # Components own targets and dependencies; source manifests remain explicit.
+add_library(infernix_utf8proc STATIC ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c)
+target_include_directories(infernix_utf8proc PUBLIC ${PROJECT_SOURCE_DIR}/third_party)
+target_compile_definitions(infernix_utf8proc PUBLIC UTF8PROC_STATIC)
+
 add_subdirectory(core)
 add_subdirectory(artifact)
 add_subdirectory(text)

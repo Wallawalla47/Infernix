@@ -7,7 +7,7 @@
 
 #include <cuda_runtime.h>
 
-#include "models/digest.h"
+#include "core/digest.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -64,7 +64,7 @@ void destroy_on(int device, std::unique_ptr<Model>& model) noexcept {
 } // namespace
 
 std::string text_sha256(std::string_view text) {
-    return models::sha256_hex(models::sha256(text));
+    return sha256_hex(sha256(text));
 }
 
 // Commit to the validated operands, including normalized direction rows and
@@ -103,7 +103,7 @@ std::string content_sha256(const std::filesystem::path& path) {
     if (!in) { return {}; }
     std::ostringstream text;
     text << in.rdbuf();
-    return models::sha256_hex(models::sha256(std::string_view(text.str())));
+    return sha256_hex(sha256(std::string_view(text.str())));
 }
 
 LoraFiles::LoraFiles(const artifact::PeftLoraAdapter& adapter) : config_text(adapter.config_text()) {

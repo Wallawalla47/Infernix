@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace infernix::models {
+namespace infernix {
 
 using Sha256Digest = std::array<std::uint8_t, 32>;
 
@@ -27,4 +27,4 @@ namespace testing {
 void sha256_plain_rounds(bool plain) noexcept;
 } // namespace testing
 
-} // namespace infernix::models
+} // namespace infernix
