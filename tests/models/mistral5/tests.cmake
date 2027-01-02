@@ -215,6 +215,10 @@ add_test(NAME infernix_mistral5_window_prefix_real_test COMMAND infernix_mistral
 set_tests_properties(infernix_mistral5_window_prefix_real_test PROPERTIES
   LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400)
 
+add_test(NAME infernix_mistral5_pair_cache_real_test COMMAND infernix_mistral5_prefix_cache_real_test --pairs)
+set_tests_properties(infernix_mistral5_pair_cache_real_test PROPERTIES
+  LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400)
+
 add_test(NAME infernix_mistral5_reply_cache_real_test COMMAND infernix_mistral5_prefix_cache_real_test --replies)
 set_tests_properties(infernix_mistral5_reply_cache_real_test PROPERTIES
   LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400)

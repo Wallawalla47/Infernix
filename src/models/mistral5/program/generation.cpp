@@ -302,7 +302,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     // Grouped lanes and adjacent boundaries agree on expert arithmetic.
     // A single-lane server's paired call leads with a full 16K chunk.
     const int unit = segments.empty() ? n : segments.front().columns;
-    if (prompt_math) { call.prompt_experts = prompt_experts(unit); }
+    if (prompt_math) { call.prompt_experts = call_experts(unit); }
     call.bf16_prompt_mma = plan_.bf16_prompt_mma && prompt_math;
     call.q8_dual_int8 = plan_.q8_dual_int8;
     auto expert_call = expert_.scope();
@@ -607,7 +607,7 @@ void Program::run_mapped(std::span<const SequenceHandle> rows, const SparseMqaCa
         if (wide) {
             int widest = 0;
             for (const auto& part : segments) { widest = std::max(widest, part.columns); }
-            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, prompt_experts(unit),
+            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, call_experts(unit),
                                           plan_.bf16_prompt_mma, plan_.q8_dual_int8, widest);
         }
         const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) : 0;

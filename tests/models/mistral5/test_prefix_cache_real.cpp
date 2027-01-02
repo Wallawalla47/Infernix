@@ -8,6 +8,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -378,6 +379,69 @@ void exercise_replies(const char* file, bool mtp) {
     require(after.preemptions > before.preemptions, "the pool did not force a pause");
 }
 
+// Tools and system instructions end at two shared boundaries that one expert pass may reach, and the user turn behind them
+// runs in calls of its own. Those choose their arithmetic by themselves: with mxfp4-bf16-short-prompt the turn is mixed, so its
+// snapshot at the prompt's last token ends a call. The logits must be those of a prompt computed without any snapshot, up to
+// the sums' rounding, and the next request must resume at that token.
+void exercise_pairs(const char* file, bool mtp) {
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 2;
+    o.max_context = 8192;
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(16384);
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.context_cache.enabled = true;
+    o.context_cache.host_capacity_bytes = 1536ULL << 20;
+    o.fast_paths = true;
+    o.dense_weights = DenseWeights::Dense8;
+    o.fast_path_candidates = {FastPath::Mxfp4Bf16ShortPrompt};
+    if (mtp) {
+        o.speculative.backend = SpeculativeBackend::Mtp;
+        o.speculative.draft_tokens = 3;
+    }
+    Engine engine(o);
+    const auto words = [](const char* line, int lines) {
+        std::string text;
+        for (int i = 0; i < lines; ++i) { text += line + std::to_string(i * 37 % 1009) + ". "; }
+        return text;
+    };
+    PromptInput chat;
+    chat.options.tool_jsons = {R"({"type":"function","function":{"name":"search","description":")" +
+                               words("Searches the archive shelf numbered ", 200) +
+                               R"(","parameters":{"type":"object","properties":{"query":{"type":"string"}}}}})"};
+    chat.messages.push_back({.role = ChatRole::System, .parts = {{.text = words("Keep to the rule filed under number ", 200)}}});
+    chat.messages.push_back({.role = ChatRole::User, .parts = {{.text = words("The parcel weighs in kilograms ", 50) +
+                                                                        "What is the capital of France?"}}});
+    const auto prompt = engine.prepare(chat);
+    const std::vector<TokenId> ids(prompt.token_ids().begin(), prompt.token_ids().end());
+    const auto run = [&](bool reuse) {
+        auto forced = request(reuse, 3);
+        forced.tool_choice.constraints = ToolConstraintMode::Automatic; // the grammar of a tool turn takes no raw output
+        forced.execution.constraint.steps = {{ids[2]}, {ids[3]}, {ids[4]}};
+        forced.execution.constraint.capture_logits = true;
+        return engine.generate(engine.prepare(chat), forced);
+    };
+    const auto cold = run(false), first = run(true), resumed = run(true);
+    require(!cold.reused_prompt_tokens && !first.reused_prompt_tokens, "cold prompts");
+    double worst = 0.0;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const auto& a = cold.constrained_draws[i].logits;
+        for (const auto* other : {&first, &resumed}) {
+            const auto& b = other->constrained_draws[i].logits;
+            require(a.size() == b.size() && !a.empty(), "captured logits");
+            double sum = 0.0;
+            for (std::size_t t = 0; t < a.size(); ++t) { sum += std::pow(static_cast<double>(a[t]) - b[t], 2); }
+            worst = std::max(worst, std::sqrt(sum / static_cast<double>(a.size())));
+        }
+    }
+    std::printf("pairs, MTP=%d: %zu tokens, resumed at %u, logits within %.4f rms\n", mtp, ids.size(), resumed.reused_prompt_tokens, worst);
+    require(ids.size() > 3000, "the prompt is too short for a pair");
+    require(resumed.reused_prompt_tokens + 2 >= ids.size(), "the prompt's last snapshot was lost");
+    // 0.42 measured: the cold prompt takes the mixed sums in every call, a pair the BF16 ones. A turn that took its pair's sums
+    // gave 3.2, and the next request found no snapshot.
+    require(worst < 1.0, "a snapshot behind a pair changed the prompt's state");
+}
+
 void verify_trace(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     const auto read = [&](auto& buffer) {
@@ -595,6 +659,11 @@ int main(int argc, char** argv) {
                 exercise_window(file, KvCacheStorage::Nvfp4Group16, "nvfp4", mtp);
                 exercise_window(file, KvCacheStorage::Fp8KeyNvfp4Value, "k8v4", mtp);
             }
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pairs") {
+            exercise_pairs(file, false);
+            exercise_pairs(file, true);
             return 0;
         }
         exercise(file, false);

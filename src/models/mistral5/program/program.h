@@ -607,11 +607,14 @@ private:
     int cpu_prompt_columns_ = 0;
     std::unique_ptr<PinnedHostBuffer> prompt_costs_;
     const ops::offloaded_moe::MissCostParams* prompt_costs_device_ = nullptr;
-    [[nodiscard]] PromptExperts prompt_experts(int n) const noexcept {
-        const auto route = plan_.prompt_route(n, cpu_prompt_columns_);
+    // The sums of a prompt call of n tokens by itself: what every choice of a call's width, tap or companions reads.
+    [[nodiscard]] PromptExperts prompt_experts(int n) const noexcept { return plan_.prompt_route(n, cpu_prompt_columns_); }
+    // Those of the call under way, which a pair keeps in BF16.
+    [[nodiscard]] PromptExperts call_experts(int n) const noexcept {
+        const auto route = prompt_experts(n);
         return paired_ && route == PromptExperts::Mixed ? PromptExperts::Bf16 : route;
     }
-    bool paired_ = false; // the call under way is one of a pair's, or both (pair_boundaries)
+    bool paired_ = false; // the prompt call under way is one of a pair's, or both (pair_boundaries); stale between calls
     [[nodiscard]] ops::MoeCpuChannel prompt_channel(std::size_t bank, int columns, PromptExperts experts) const;
     [[nodiscard]] const ops::offloaded_moe::MissCostParams* prompt_prices(int columns) const;
     std::filesystem::path expert_file_;
